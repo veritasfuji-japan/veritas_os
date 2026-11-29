@@ -1,7 +1,7 @@
 """Test-only operator for a disposable Keycloak staging worker."""
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 import json
 import os
 from pathlib import Path
@@ -18,6 +18,7 @@ from veritas_os.api.keycloak_staging_rehearsal import (
     KeycloakStagingRehearsalBlocked,
     StagingRehearsalAttempt,
 )
+from veritas_os.core import shared_halt
 from veritas_os.policy.keycloak_lab_executor import KeycloakLabExecutionError
 from veritas_os.policy.keycloak_role_grant_binding import KeycloakLabDeployment
 from veritas_os.security.hash import sha256_hex
@@ -55,8 +56,14 @@ async def run_staging_attempt(
     deployment: KeycloakLabDeployment,
     load_attempt: Callable[[], StagingRehearsalAttempt],
     directory: Path,
+    *,
+    deployment_id: str | None = None,
+    before_resume: Callable[[dict], Awaitable[bool]] | None = None,
 ) -> str:
-    """Run the staging entry point and authorize resume through the real API."""
+    """Run the staging entry point and authorize resume through the real API.
+
+    A checkpoint callback can stop the worker cleanly by returning false.
+    """
     redis_url = os.environ["VERITAS_AUTH_REDIS_URL"]
     assert urlsplit(redis_url).hostname == "127.0.0.1"
     directory = directory / uuid4().hex
@@ -72,7 +79,7 @@ async def run_staging_attempt(
         "VERITAS_API_KEYS": json.dumps([
             {"key": key, "role": "admin"} for key in (operator, reviewer)
         ]),
-        "VERITAS_DEPLOYMENT_ID": f"veritas-rehearsal-{uuid4().hex}",
+        "VERITAS_DEPLOYMENT_ID": deployment_id or f"veritas-rehearsal-{uuid4().hex}",
         "VERITAS_HALT_BACKEND": "postgresql",
         "VERITAS_ENABLE_KEYCLOAK_STAGING_REHEARSAL": "1",
         "VERITAS_AUTH_SECURITY_STORE": "redis",
@@ -90,8 +97,6 @@ async def run_staging_attempt(
 
         def load_approved_attempt() -> StagingRehearsalAttempt:
             nonlocal loaded
-            from veritas_os.core import shared_halt
-
             assert not loaded
             assert shared_halt.status()["halted"] is False
             loaded = True
@@ -128,5 +133,15 @@ async def run_staging_attempt(
                     await asyncio.sleep(0.05)
                 if not worker.done():
                     assert not loaded
+                    if before_resume is not None:
+                        halt = await asyncio.to_thread(shared_halt.status)
+                        assert halt["halted"] is True and halt["halt_id"]
+                        if not await before_resume(halt):
+                            worker.cancel()
+                            await asyncio.gather(worker, return_exceptions=True)
+                            assert worker.cancelled()
+                            return "STOPPED_BEFORE_RESUME"
                     await asyncio.to_thread(_approve_resume, app, operator, reviewer)
+                elif before_resume is not None:
+                    raise AssertionError("staging worker finished before the halt checkpoint")
             return worker.result()

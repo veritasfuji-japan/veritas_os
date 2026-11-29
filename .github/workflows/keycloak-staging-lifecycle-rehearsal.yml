@@ -128,15 +128,12 @@ jobs:
           python -m pytest -q veritas_os/tests/test_keycloak_bind_role_rehearsal.py \
             -k restore_then_resume_staging --tb=short \
             --junitxml="$RUNNER_TEMP/keycloak-staging.xml"
-          python - "$VERITAS_KEYCLOAK_WORKER_EVIDENCE_DIR/restore_then_resume_staging.json" <<'PYTHON'
+          python - "$VERITAS_KEYCLOAK_WORKER_EVIDENCE_DIR" <<'PYTHON'
           import json
           import os
           from pathlib import Path
           import sys
 
-          report = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-          if report["tested_sha"] != os.environ["GITHUB_SHA"]:
-              raise SystemExit("Unexpected checkout SHA in staging evidence.")
           expected = {
               "restore_pending": {"posts": 0, "grant_events": 0},
               "processed_authorization": {
@@ -144,8 +141,29 @@ jobs:
               },
               "new_authorization": {"posts": 1, "grant_events": 1},
           }
-          if any(report[phase] != value for phase, value in expected.items()):
-              raise SystemExit("Unexpected Keycloak write counts or rejection reason.")
+          for suffix, termination in (
+              ("", None),
+              ("_clean_restart", "STOPPED_BEFORE_RESUME"),
+              ("_kill_restart", "SIGKILL"),
+          ):
+              scenario = f"restore_then_resume_staging{suffix}"
+              path = Path(sys.argv[1]) / f"{scenario}.json"
+              report = json.loads(path.read_text(encoding="utf-8"))
+              if report["tested_sha"] != os.environ["GITHUB_SHA"]:
+                  raise SystemExit(f"{scenario}: unexpected checkout SHA.")
+              if any(report[phase] != value for phase, value in expected.items()):
+                  raise SystemExit(f"{scenario}: unexpected write counts or rejection reason.")
+              if termination is not None:
+                  restart = report["restart"]
+                  halt = restart["halt_before_restart"]
+                  if (
+                      restart["termination"] != termination
+                      or restart["pre_resume"] != {"posts": 0, "grant_events": 0}
+                      or halt["halted"] is not True
+                      or not halt["halt_id"]
+                      or halt != restart["halt_after_restart"]
+                  ):
+                      raise SystemExit(f"{scenario}: unexpected restart evidence.")
           PYTHON
       - name: Upload staging JUnit
         if: always()
@@ -157,7 +175,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: keycloak-staging-evidence-${{ github.sha }}
-          path: ${{ runner.temp }}/keycloak-staging-evidence/restore_then_resume_staging.json
+          path: ${{ runner.temp }}/keycloak-staging-evidence/restore_then_resume_staging*.json
           if-no-files-found: error
       - name: Remove disposable services
         if: always()
