@@ -4,8 +4,20 @@ on:
   pull_request:
     paths:
       - '.github/workflows/keycloak-staging-lifecycle-rehearsal.yml'
+      - 'alembic.ini'
+      - 'alembic/**'
+      - 'pyproject.toml'
+      - 'scripts/backup_postgres.sh'
+      - 'scripts/restore_postgres.sh'
+      - 'scripts/governance/reconcile_sandbox_restore.py'
       - 'scripts/validation/run_keycloak_staging_rehearsal.py'
-      - 'veritas_os/api/keycloak_staging_rehearsal.py'
+      - 'veritas_os/api/**'
+      - 'veritas_os/core/**'
+      - 'veritas_os/policy/**'
+      - 'veritas_os/security/**'
+      - 'veritas_os/storage/**'
+      - 'veritas_os/requirements.txt'
+      - 'veritas_os/tests/conftest.py'
       - 'veritas_os/tests/keycloak_staging_ci_support.py'
       - 'veritas_os/tests/test_keycloak_bind_role_rehearsal.py'
   workflow_dispatch:
