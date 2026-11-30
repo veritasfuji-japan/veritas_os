@@ -158,6 +158,7 @@ jobs:
                   halt = restart["halt_before_restart"]
                   if (
                       restart["termination"] != termination
+                      or restart["before_restart"] != {"posts": 0, "grant_events": 0}
                       or restart["pre_resume"] != {"posts": 0, "grant_events": 0}
                       or halt["halted"] is not True
                       or not halt["halt_id"]

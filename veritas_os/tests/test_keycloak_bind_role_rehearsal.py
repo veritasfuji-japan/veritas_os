@@ -1152,7 +1152,8 @@ def _run_lab_dispatch_worker(
 
 async def _dispatch_in_new_lab_worker(
     dispatch: Callable[[], Awaitable[str | None]], *, lab_recovery_check: bool = True,
-    kill_after_checkpoint: Path | None = None,
+    checkpoint: Path | None = None,
+    after_checkpoint: Callable[[], Awaitable[None]] | None = None,
 ) -> tuple[int, str | None]:
     # Never inherit the parent's live PostgreSQL connections.
     await close_pool()
@@ -1167,15 +1168,17 @@ async def _dispatch_in_new_lab_worker(
         worker.start()
         ready.close()
         try:
-            if kill_after_checkpoint is not None:
+            if checkpoint is not None:
                 async with asyncio.timeout(20):
-                    while not kill_after_checkpoint.is_file():
+                    while not checkpoint.is_file():
                         assert worker.is_alive(), "worker exited before the halt checkpoint"
                         await asyncio.sleep(0.05)
-                worker.kill()
-                await asyncio.to_thread(worker.join, 10)
-                assert worker.exitcode == -signal.SIGKILL
-                return worker.pid, "SIGKILL"
+                if after_checkpoint is None:
+                    worker.kill()
+                    await asyncio.to_thread(worker.join, 10)
+                    assert worker.exitcode == -signal.SIGKILL
+                    return worker.pid, "SIGKILL"
+                await after_checkpoint()
             await asyncio.to_thread(worker.join, 30)
             assert worker.exitcode == 0, "lab worker failed to finish successfully"
             assert result.poll(), "lab worker did not publish an outcome"
@@ -1468,7 +1471,8 @@ async def test_keycloak_lab_executor_https_boundary(
 
             async def observe(
                 issued, *, deployment=deployment, event_id=event_id,
-                deployment_id=None, before_resume=None, kill_after_checkpoint=None,
+                deployment_id=None, before_resume=None,
+                checkpoint=None, after_checkpoint=None,
             ):
                 async def dispatch() -> str | None:
                     if staging:
@@ -1490,7 +1494,7 @@ async def test_keycloak_lab_executor_https_boundary(
                 if use_worker:
                     pid, observation = await _dispatch_in_new_lab_worker(
                         dispatch, lab_recovery_check=not staging,
-                        kill_after_checkpoint=kill_after_checkpoint,
+                        checkpoint=checkpoint, after_checkpoint=after_checkpoint,
                     )
                     worker_pids.append(pid)
                     return observation
@@ -1692,11 +1696,23 @@ async def test_keycloak_lab_executor_https_boundary(
                         deployment_id = f"veritas-rehearsal-restart-{uuid4().hex}"
                         crash = scenario.endswith("_kill_restart")
                         checkpoint = tmp_path / "halt-before-restart.json"
+                        resumed_checkpoint = tmp_path / "halt-after-restart.json"
+                        counts_recorded = tmp_path / "pre-resume-counts-recorded"
+
+                        def publish_halt(path, halt):
+                            temporary = path.with_suffix(".tmp")
+                            temporary.write_text(json.dumps(halt), encoding="utf-8")
+                            temporary.replace(path)
+
+                        async def count_writes():
+                            events = await bridge.audit_events(require_available=True)
+                            return {
+                                "posts": len(posts) - 1,
+                                "grant_events": len(events) - len(before_events),
+                            }
 
                         async def stop_before_resume(halt):
-                            temporary = checkpoint.with_suffix(".tmp")
-                            temporary.write_text(json.dumps(halt), encoding="utf-8")
-                            temporary.replace(checkpoint)
+                            publish_halt(checkpoint, halt)
                             if crash:
                                 # The parent kills this disposable process at the checkpoint.
                                 await asyncio.Event().wait()
@@ -1706,37 +1722,40 @@ async def test_keycloak_lab_executor_https_boundary(
                             first,
                             deployment_id=deployment_id,
                             before_resume=stop_before_resume,
-                            kill_after_checkpoint=checkpoint if crash else None,
+                            checkpoint=checkpoint if crash else None,
                         )
                         assert termination == ("SIGKILL" if crash else "STOPPED_BEFORE_RESUME")
                         halted_before = json.loads(checkpoint.read_text(encoding="utf-8"))
-                        pre_resume = {
-                            "posts": len(posts) - 1,
-                            "grant_events": (
-                                len(await bridge.audit_events(require_available=True))
-                                - len(before_events)
-                            ),
-                        }
-                        assert pre_resume == {"posts": 0, "grant_events": 0}
+                        before_restart = await count_writes()
+                        assert before_restart == {"posts": 0, "grant_events": 0}
                         restart_evidence = {
                             "deployment_id": deployment_id,
                             "termination": termination,
-                            "pre_resume": pre_resume,
+                            "before_restart": before_restart,
                             "halt_before_restart": halted_before,
                         }
 
                         async def check_inherited_halt(halt):
                             assert halt == halted_before
-                            after = tmp_path / "halt-after-restart.json"
-                            after.write_text(json.dumps(halt), encoding="utf-8")
+                            publish_halt(resumed_checkpoint, halt)
+                            # Keep authenticated resume pending until the parent samples Keycloak.
+                            while not counts_recorded.is_file():
+                                await asyncio.sleep(0.05)
                             return True
+
+                        async def record_pre_resume():
+                            counts = await count_writes()
+                            assert counts == {"posts": 0, "grant_events": 0}
+                            restart_evidence["pre_resume"] = counts
+                            counts_recorded.touch()
 
                         assert await observe(
                             first, deployment_id=deployment_id,
                             before_resume=check_inherited_halt,
+                            checkpoint=resumed_checkpoint, after_checkpoint=record_pre_resume,
                         ) == "ALREADY_CONSUMED"
                         restart_evidence["halt_after_restart"] = json.loads(
-                            (tmp_path / "halt-after-restart.json").read_text(encoding="utf-8")
+                            resumed_checkpoint.read_text(encoding="utf-8")
                         )
                     elif staging:
                         assert await observe(first) == "ALREADY_CONSUMED"
