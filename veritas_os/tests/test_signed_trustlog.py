@@ -145,6 +145,150 @@ def test_worm_hard_fail_mode_raises_when_mirror_write_fails(monkeypatch, tmp_pat
         trustlog_signed.append_signed_decision({"request_id": "r-hard-fail", "decision": "allow"})
 
 
+def test_resume_publisher_retries_required_local_mirror_without_duplicates(monkeypatch, tmp_path):
+    from contextlib import nullcontext
+
+    from veritas_os.core import shared_halt_audit
+    from veritas_os.logging import paths, trust_log
+    from veritas_os.logging.encryption import encrypt
+
+    native = tmp_path / "trust_log.jsonl"
+    signed = tmp_path / "trustlog.jsonl"
+    mirror = tmp_path / "mirror.jsonl"
+    mirror.mkdir()
+    monkeypatch.setattr(paths, "LOG_JSONL", native)
+    monkeypatch.setattr(trust_log, "LOG_DIR", tmp_path)
+    monkeypatch.setattr(trust_log, "LOG_JSONL", native)
+    monkeypatch.setattr(trust_log, "LOG_JSON", tmp_path / "trust_log.json")
+    monkeypatch.setattr(trustlog_signed, "SIGNED_TRUSTLOG_JSONL", signed)
+    monkeypatch.setattr(trustlog_signed, "PRIVATE_KEY_PATH", tmp_path / "private.key")
+    monkeypatch.setattr(trustlog_signed, "PUBLIC_KEY_PATH", tmp_path / "public.key")
+    monkeypatch.setenv("VERITAS_TRUSTLOG_MIRROR_BACKEND", "local")
+    monkeypatch.setenv("VERITAS_TRUSTLOG_WORM_MIRROR_PATH", str(mirror))
+    monkeypatch.setenv("VERITAS_TRUSTLOG_WORM_HARD_FAIL", "1")
+    monkeypatch.setenv("VERITAS_DEPLOYMENT_ID", "fixture-deployment")
+    encrypted = encrypt(json.dumps([
+        {"kind": "governance.execution_intent", "request_id": "fixture-request"},
+        {"kind": "governance.bind_receipt", "request_id": "fixture-request"},
+    ]))
+
+    class Outbox:
+        published = False
+        retries = 0
+
+        def execute(self, statement, _params):
+            if "SELECT halt_id" in statement:
+                return self
+            if "SET next_attempt_at" in statement:
+                self.retries += 1
+            elif "SET published_at" in statement:
+                self.published = True
+            else:
+                pytest.fail(f"Unexpected outbox statement: {statement}")
+            return None
+
+        def fetchone(self):
+            if not self.published:
+                return "fixture-halt", "fixture-receipt", encrypted
+            return None
+
+    outbox = Outbox()
+    monkeypatch.setattr(shared_halt_audit.shared_halt, "transaction", lambda: nullcontext(outbox))
+    assert shared_halt_audit.publish_next_resume_audit()
+    assert outbox.retries == 1
+    assert not outbox.published
+    assert mirror.is_dir()
+    first_signed = signed.read_bytes()
+    assert len(first_signed.splitlines()) == 1
+
+    mirror.rmdir()
+    assert shared_halt_audit.publish_next_resume_audit()
+    assert outbox.published
+    assert signed.read_bytes().startswith(first_signed)
+    assert mirror.read_bytes() == signed.read_bytes()
+    assert len(mirror.read_bytes().splitlines()) == 2
+    assert len(list(trust_log.iter_trust_log())) == 2
+
+    # A lost outbox commit must not append either record again.
+    outbox.published = False
+    assert shared_halt_audit.publish_next_resume_audit()
+    assert outbox.published
+    assert mirror.read_bytes() == signed.read_bytes()
+    assert len(mirror.read_bytes().splitlines()) == 2
+    assert len(list(trust_log.iter_trust_log())) == 2
+
+
+@pytest.mark.parametrize("retry_second", [True, False])
+def test_required_local_mirror_restores_ledger_order(monkeypatch, tmp_path, retry_second):
+    ledger = tmp_path / "trustlog.jsonl"
+    mirror = tmp_path / "mirror.jsonl"
+    mirror.mkdir()
+    monkeypatch.setattr(trustlog_signed, "SIGNED_TRUSTLOG_JSONL", ledger)
+    monkeypatch.setattr(trustlog_signed, "PRIVATE_KEY_PATH", tmp_path / "private.key")
+    monkeypatch.setattr(trustlog_signed, "PUBLIC_KEY_PATH", tmp_path / "public.key")
+    monkeypatch.setenv("VERITAS_TRUSTLOG_MIRROR_BACKEND", "local")
+    monkeypatch.setenv("VERITAS_TRUSTLOG_WORM_MIRROR_PATH", str(mirror))
+    monkeypatch.setenv("VERITAS_TRUSTLOG_WORM_HARD_FAIL", "1")
+
+    first = {"request_id": "first"}
+    second = {"request_id": "second"}
+    with pytest.raises(trustlog_signed.SignedTrustLogWriteError):
+        trustlog_signed.append_signed_decision(first, retry_local_mirror=True)
+    mirror.rmdir()
+
+    # A subsequent publication can run while the outbox delays the first retry.
+    trustlog_signed.append_signed_decision(second, retry_local_mirror=retry_second)
+    assert mirror.read_bytes() == ledger.read_bytes()
+    assert trustlog_signed.verify_trustlog_chain(path=mirror)["ok"] is True
+
+    trustlog_signed.append_signed_decision(first, retry_local_mirror=True)
+    assert mirror.read_bytes() == ledger.read_bytes()
+    assert len(mirror.read_bytes().splitlines()) == 2
+
+    # Divergent append-only history must remain available for operator review.
+    mirror.write_bytes(b"unexpected\n")
+    with pytest.raises(trustlog_signed.SignedTrustLogWriteError, match="worm_mirror_prefix_mismatch"):
+        trustlog_signed.append_signed_decision(first, retry_local_mirror=True)
+    assert mirror.read_bytes() == b"unexpected\n"
+    assert len(ledger.read_bytes().splitlines()) == 2
+
+
+@pytest.mark.parametrize("matches_ledger", [True, False])
+def test_required_local_mirror_recovers_partial_utf8_tail(monkeypatch, tmp_path, matches_ledger):
+    ledger = tmp_path / "trustlog.jsonl"
+    mirror = tmp_path / "mirror.jsonl"
+    monkeypatch.setattr(trustlog_signed, "SIGNED_TRUSTLOG_JSONL", ledger)
+    monkeypatch.setattr(trustlog_signed, "PRIVATE_KEY_PATH", tmp_path / "private.key")
+    monkeypatch.setattr(trustlog_signed, "PUBLIC_KEY_PATH", tmp_path / "public.key")
+    monkeypatch.setenv("VERITAS_TRUSTLOG_MIRROR_BACKEND", "local")
+    monkeypatch.setenv("VERITAS_TRUSTLOG_WORM_MIRROR_PATH", str(mirror))
+    monkeypatch.setenv("VERITAS_TRUSTLOG_WORM_HARD_FAIL", "1")
+
+    first = {"request_id": "first"}
+    second = {"request_id": "監査"}
+    for entry in (first, second):
+        trustlog_signed.append_signed_decision(entry, retry_local_mirror=True)
+
+    expected = ledger.read_bytes()
+    marker = "監".encode()
+    end = expected.index(marker) + 1
+    partial = expected[:end]
+    if not matches_ledger:
+        partial = partial[:-1] + b"x"
+    mirror.write_bytes(partial)
+
+    if matches_ledger:
+        trustlog_signed.append_signed_decision(second, retry_local_mirror=True)
+        trustlog_signed.append_signed_decision(second, retry_local_mirror=True)
+        assert mirror.read_bytes() == expected
+        assert trustlog_signed.verify_trustlog_chain(path=mirror)["ok"] is True
+    else:
+        with pytest.raises(trustlog_signed.SignedTrustLogWriteError, match="worm_mirror_prefix_mismatch"):
+            trustlog_signed.append_signed_decision(second, retry_local_mirror=True)
+        assert mirror.read_bytes() == partial
+    assert ledger.read_bytes() == expected
+
+
 def test_local_transparency_backend_returns_structured_receipt(monkeypatch, tmp_path):
     """Local spool backend persists a normalized anchor receipt."""
     log_path = tmp_path / "trustlog.jsonl"

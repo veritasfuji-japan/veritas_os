@@ -887,10 +887,74 @@ def _build_artifact_reference(decision_payload: Dict[str, Any]) -> Optional[Dict
         "artifact_hash_algorithm": "sha256_canonical_json",
     }
 
+def local_worm_mirror_required() -> bool:
+    """Return whether the configured local mirror must accept the publication."""
+    return (
+        os.getenv("VERITAS_TRUSTLOG_MIRROR_BACKEND", "local").strip().lower() == "local"
+        and _worm_mirror_path() is not None
+        and _worm_hard_fail_enabled()
+    )
+
+
+def _sync_required_local_mirror() -> Dict[str, Any]:
+    """Append the missing suffix of the signed ledger while its lock is held."""
+    path = _worm_mirror_path()
+    if path is None:
+        raise SignedTrustLogWriteError("worm_mirror_not_configured")
+
+    result = {"configured": True, "ok": True, "backend": "local", "path": str(path)}
+    with SIGNED_TRUSTLOG_JSONL.open("rb") as ledger:
+        try:
+            mirror = path.open("rb")
+        except FileNotFoundError:
+            mirror = None
+        except OSError as exc:
+            raise SignedTrustLogWriteError("worm_mirror_write_failed") from exc
+        if mirror is not None:
+            try:
+                with mirror:
+                    mirror_stat = os.fstat(mirror.fileno())
+                    if os.path.samestat(os.fstat(ledger.fileno()), mirror_stat):
+                        raise SignedTrustLogWriteError("worm_mirror_overlaps_signed_ledger")
+                    for mirrored_line in mirror:
+                        signed_line = ledger.readline()
+                        if signed_line.endswith(b"\n") and signed_line == mirrored_line:
+                            continue
+                        if (
+                            mirrored_line.endswith(b"\n")
+                            or not signed_line.endswith(b"\n")
+                            or not signed_line.startswith(mirrored_line)
+                        ):
+                            raise SignedTrustLogWriteError("worm_mirror_prefix_mismatch")
+                        # A partial last line can be completed by appending its missing bytes.
+                        with os.fdopen(os.open(path, os.O_WRONLY | os.O_APPEND), "ab") as repair:
+                            repair_stat = os.fstat(repair.fileno())
+                            if (
+                                not os.path.samestat(mirror_stat, repair_stat)
+                                or mirror_stat.st_size != repair_stat.st_size
+                            ):
+                                raise SignedTrustLogWriteError("worm_mirror_changed")
+                            repair.write(signed_line[len(mirrored_line):])
+                            repair.flush()
+                            os.fsync(repair.fileno())
+                        break
+                    os.fsync(mirror.fileno())
+            except OSError as exc:
+                raise SignedTrustLogWriteError("worm_mirror_write_failed") from exc
+
+        for line in ledger:
+            if not line.endswith(b"\n"):
+                raise SignedTrustLogWriteError("signed_trustlog_incomplete_line")
+            if not _mirror_to_worm(line.decode("utf-8"))["ok"]:
+                raise SignedTrustLogWriteError("worm_mirror_write_failed")
+    return result
+
+
 def append_signed_decision(
     decision_payload: Dict[str, Any],
     *,
     enable_artifact_ref: bool = False,
+    retry_local_mirror: bool = False,
 ) -> Dict[str, Any]:
     """Append a signed decision entry to append-only TrustLog JSONL.
 
@@ -903,11 +967,14 @@ def append_signed_decision(
         enable_artifact_ref: When ``True``, attach structured ``artifact_ref``
             metadata if a stable full-ledger locator is available. This is
             enabled by the full TrustLog integration path.
+        retry_local_mirror: Reuse the signed record for the same full payload and
+            ensure it is included in the configured local mirror in ledger order.
 
     Raises:
         SignedTrustLogWriteError: If signing/write fails due to expected
             runtime errors (filesystem, serialization, or value issues).
     """
+    ordered_local_mirror = retry_local_mirror or local_worm_mirror_required()
     try:
         with _lock:
             signer = _resolve_signer(ensure_local_keys=True)
@@ -946,15 +1013,32 @@ def append_signed_decision(
                     entry["artifact_ref"] = artifact_ref
 
             with _jsonl_trustlog_process_lock(SIGNED_TRUSTLOG_JSONL):
-                last_entry = _read_last_entry(SIGNED_TRUSTLOG_JSONL)
-                entry["previous_hash"] = _entry_chain_hash(last_entry) if last_entry else None
-                entry = _enforce_entry_size(entry, signer)
-                persisted_entry = json.loads(json.dumps(entry, ensure_ascii=False))
+                existing = None
+                if retry_local_mirror:
+                    existing = next(
+                        (saved for saved in _read_all_entries()
+                         if saved.get("full_payload_hash") == full_payload_hash),
+                        None,
+                    )
+                if existing is None:
+                    last_entry = _read_last_entry(SIGNED_TRUSTLOG_JSONL)
+                    entry["previous_hash"] = _entry_chain_hash(last_entry) if last_entry else None
+                    entry = _enforce_entry_size(entry, signer)
+                    persisted_entry = json.loads(json.dumps(entry, ensure_ascii=False))
+                else:
+                    with SIGNED_TRUSTLOG_JSONL.open("rb") as stream:
+                        os.fsync(stream.fileno())
+                    persisted_entry = existing
+                    entry = dict(existing)
                 line = json.dumps(persisted_entry, ensure_ascii=False) + "\n"
-                _append_line(SIGNED_TRUSTLOG_JSONL, line)
-            entry_hash_for_anchor = _entry_chain_hash(persisted_entry)
+                if existing is None:
+                    _append_line(SIGNED_TRUSTLOG_JSONL, line)
+                if ordered_local_mirror:
+                    mirror = _sync_required_local_mirror()
 
-            mirror = _mirror_to_worm(line)
+            entry_hash_for_anchor = _entry_chain_hash(persisted_entry)
+            if not ordered_local_mirror:
+                mirror = _mirror_to_worm(line)
             if _worm_hard_fail_enabled() and mirror.get("configured") and not mirror.get("ok"):
                 raise SignedTrustLogWriteError("worm_mirror_write_failed")
             entry["worm_mirror"] = mirror

@@ -48,6 +48,7 @@ from veritas_os.core.atomic_io import atomic_write_json, atomic_append_line
 from veritas_os.audit.trustlog_signed import (
     SignedTrustLogWriteError,
     append_signed_decision,
+    local_worm_mirror_required,
 )
 from veritas_os.security.hash import sha256_hex
 from veritas_os.audit.trustlog_verify import verify_full_ledger
@@ -419,6 +420,7 @@ def append_trust_log(entry: dict, *, publication_id: str | None = None) -> Dict[
 
     The thread and process locks cover the native hash chain and JSON aggregate.
     An optional resume publication ID deduplicates retained native records.
+    A required local WORM mirror must succeed before a resume publication returns.
 
     Returns:
         sha256, sha256_prev が付与された *redacted* エントリ
@@ -430,6 +432,8 @@ def append_trust_log(entry: dict, *, publication_id: str | None = None) -> Dict[
         ValueError: 不正なエントリ値や JSON 変換エラーが発生した場合。
     """
     # ★ スレッドセーフ: ハッシュチェーンの整合性を保証するためロックを取得
+    retry_local_mirror = publication_id is not None and local_worm_mirror_required()
+    existing = None
     try:
         with resolved_encryption_key(), _trust_log_lock:
             LOG_DIR.mkdir(parents=True, exist_ok=True)
@@ -442,58 +446,70 @@ def append_trust_log(entry: dict, *, publication_id: str | None = None) -> Dict[
                     if existing is not None:
                         if existing.get("resume_publication_payload_sha256") != payload_hash:
                             raise ValueError("Resume audit publication payload changed")
-                        return existing
-                    entry = {
-                        **entry,
-                        "resume_publication_id": publication_id,
-                        "resume_publication_payload_sha256": payload_hash,
-                    }
+                        if not retry_local_mirror:
+                            return existing
+                        entry = existing
+                    else:
+                        entry = {
+                            **entry,
+                            "resume_publication_id": publication_id,
+                            "resume_publication_payload_sha256": payload_hash,
+                        }
 
-                # ---- 直前ハッシュの取得（JSONL 側を正とする）----
-                # ★ ロック保持中のためロック不要版を使用（RLock再入を回避）
-                sha256_prev = _get_last_hash_unlocked()
+                if existing is None:
+                    # ---- 直前ハッシュの取得（JSONL 側を正とする）----
+                    # ★ ロック保持中のためロック不要版を使用（RLock再入を回避）
+                    sha256_prev = _get_last_hash_unlocked()
 
-                items = _load_logs_json()
+                    items = _load_logs_json()
 
-                # ★ Backend-independent secure entry pipeline (trust_log_core)
-                # redact → canonicalize → chain-hash → encrypt
-                entry, line = _prepare_entry(entry, previous_hash=sha256_prev)
+                    # ★ Backend-independent secure entry pipeline (trust_log_core)
+                    # redact → canonicalize → chain-hash → encrypt
+                    entry, line = _prepare_entry(entry, previous_hash=sha256_prev)
 
-                # ★ Step 5: append to JSONL (with fsync for durability)
-                with open_trust_log_for_append() as f:
-                    f.write(line + "\n")
-                    f.flush()
-                    os.fsync(f.fileno())
+                    # ★ Step 5: append to JSONL (with fsync for durability)
+                    with open_trust_log_for_append() as f:
+                        f.write(line + "\n")
+                        f.flush()
+                        os.fsync(f.fileno())
 
-                # ---- JSON(配列) を更新（最新 N 件だけ残す）----
-                items.append(entry)
-                if len(items) > MAX_JSON_ITEMS:
-                    items = items[-MAX_JSON_ITEMS:]
+                    # ---- JSON(配列) を更新（最新 N 件だけ残す）----
+                    items.append(entry)
+                    if len(items) > MAX_JSON_ITEMS:
+                        items = items[-MAX_JSON_ITEMS:]
 
-                _save_json(items)
+                    _save_json(items)
 
-        # Signed TrustLog (append-only JSONL) is best-effort and must not
-        # break the existing decision pipeline.
-        try:
+        if retry_local_mirror:
+            append_signed_decision(entry, enable_artifact_ref=True, retry_local_mirror=True)
+        else:
+            # Signed TrustLog (append-only JSONL) is best-effort and must not
+            # break the existing decision pipeline.
             try:
-                append_signed_decision(entry, enable_artifact_ref=True)
-            except TypeError as exc:
-                # Backward-compatibility for tests or call sites that
-                # monkeypatch append_signed_decision with legacy signature.
-                if "enable_artifact_ref" not in str(exc):
-                    raise
-                append_signed_decision(entry)
-        except SignedTrustLogWriteError:
-            logger.warning(
-                "append_signed_decision failed; continuing with legacy trust log",
-                exc_info=True,
-            )
+                try:
+                    append_signed_decision(entry, enable_artifact_ref=True)
+                except TypeError as exc:
+                    # Backward-compatibility for tests or call sites that
+                    # monkeypatch append_signed_decision with legacy signature.
+                    if "enable_artifact_ref" not in str(exc):
+                        raise
+                    append_signed_decision(entry)
+            except SignedTrustLogWriteError:
+                logger.warning(
+                    "append_signed_decision failed; continuing with legacy trust log",
+                    exc_info=True,
+                )
 
         with _append_stats_lock:
             _append_stats["success"] += 1
         record_trustlog_append_success()
 
         return entry
+    except SignedTrustLogWriteError:
+        with _append_stats_lock:
+            _append_stats["failure"] += 1
+        record_trustlog_append_failure("required_local_mirror")
+        raise
     except (OSError, TypeError, ValueError, json.JSONDecodeError, EncryptionKeyMissing):
         with _append_stats_lock:
             _append_stats["failure"] += 1
