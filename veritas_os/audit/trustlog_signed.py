@@ -903,24 +903,49 @@ def _sync_required_local_mirror() -> Dict[str, Any]:
         raise SignedTrustLogWriteError("worm_mirror_not_configured")
 
     result = {"configured": True, "ok": True, "backend": "local", "path": str(path)}
-    with SIGNED_TRUSTLOG_JSONL.open(encoding="utf-8", newline="") as ledger:
+    with SIGNED_TRUSTLOG_JSONL.open("rb") as ledger:
         try:
-            with path.open(encoding="utf-8", newline="") as mirror:
-                if os.path.samestat(os.fstat(ledger.fileno()), os.fstat(mirror.fileno())):
-                    raise SignedTrustLogWriteError("worm_mirror_overlaps_signed_ledger")
-                for mirrored_line in mirror:
-                    if ledger.readline() != mirrored_line:
-                        raise SignedTrustLogWriteError("worm_mirror_prefix_mismatch")
-                os.fsync(mirror.fileno())
+            mirror = path.open("rb")
         except FileNotFoundError:
-            pass
+            mirror = None
         except OSError as exc:
             raise SignedTrustLogWriteError("worm_mirror_write_failed") from exc
+        if mirror is not None:
+            try:
+                with mirror:
+                    mirror_stat = os.fstat(mirror.fileno())
+                    if os.path.samestat(os.fstat(ledger.fileno()), mirror_stat):
+                        raise SignedTrustLogWriteError("worm_mirror_overlaps_signed_ledger")
+                    for mirrored_line in mirror:
+                        signed_line = ledger.readline()
+                        if signed_line.endswith(b"\n") and signed_line == mirrored_line:
+                            continue
+                        if (
+                            mirrored_line.endswith(b"\n")
+                            or not signed_line.endswith(b"\n")
+                            or not signed_line.startswith(mirrored_line)
+                        ):
+                            raise SignedTrustLogWriteError("worm_mirror_prefix_mismatch")
+                        # A partial last line can be completed by appending its missing bytes.
+                        with os.fdopen(os.open(path, os.O_WRONLY | os.O_APPEND), "ab") as repair:
+                            repair_stat = os.fstat(repair.fileno())
+                            if (
+                                not os.path.samestat(mirror_stat, repair_stat)
+                                or mirror_stat.st_size != repair_stat.st_size
+                            ):
+                                raise SignedTrustLogWriteError("worm_mirror_changed")
+                            repair.write(signed_line[len(mirrored_line):])
+                            repair.flush()
+                            os.fsync(repair.fileno())
+                        break
+                    os.fsync(mirror.fileno())
+            except OSError as exc:
+                raise SignedTrustLogWriteError("worm_mirror_write_failed") from exc
 
         for line in ledger:
-            if not line.endswith("\n"):
+            if not line.endswith(b"\n"):
                 raise SignedTrustLogWriteError("signed_trustlog_incomplete_line")
-            if not _mirror_to_worm(line)["ok"]:
+            if not _mirror_to_worm(line.decode("utf-8"))["ok"]:
                 raise SignedTrustLogWriteError("worm_mirror_write_failed")
     return result
 

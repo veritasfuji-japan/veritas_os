@@ -253,6 +253,42 @@ def test_required_local_mirror_restores_ledger_order(monkeypatch, tmp_path, retr
     assert len(ledger.read_bytes().splitlines()) == 2
 
 
+@pytest.mark.parametrize("matches_ledger", [True, False])
+def test_required_local_mirror_recovers_partial_utf8_tail(monkeypatch, tmp_path, matches_ledger):
+    ledger = tmp_path / "trustlog.jsonl"
+    mirror = tmp_path / "mirror.jsonl"
+    monkeypatch.setattr(trustlog_signed, "SIGNED_TRUSTLOG_JSONL", ledger)
+    monkeypatch.setattr(trustlog_signed, "PRIVATE_KEY_PATH", tmp_path / "private.key")
+    monkeypatch.setattr(trustlog_signed, "PUBLIC_KEY_PATH", tmp_path / "public.key")
+    monkeypatch.setenv("VERITAS_TRUSTLOG_MIRROR_BACKEND", "local")
+    monkeypatch.setenv("VERITAS_TRUSTLOG_WORM_MIRROR_PATH", str(mirror))
+    monkeypatch.setenv("VERITAS_TRUSTLOG_WORM_HARD_FAIL", "1")
+
+    first = {"request_id": "first"}
+    second = {"request_id": "監査"}
+    for entry in (first, second):
+        trustlog_signed.append_signed_decision(entry, retry_local_mirror=True)
+
+    expected = ledger.read_bytes()
+    marker = "監".encode()
+    end = expected.index(marker) + 1
+    partial = expected[:end]
+    if not matches_ledger:
+        partial = partial[:-1] + b"x"
+    mirror.write_bytes(partial)
+
+    if matches_ledger:
+        trustlog_signed.append_signed_decision(second, retry_local_mirror=True)
+        trustlog_signed.append_signed_decision(second, retry_local_mirror=True)
+        assert mirror.read_bytes() == expected
+        assert trustlog_signed.verify_trustlog_chain(path=mirror)["ok"] is True
+    else:
+        with pytest.raises(trustlog_signed.SignedTrustLogWriteError, match="worm_mirror_prefix_mismatch"):
+            trustlog_signed.append_signed_decision(second, retry_local_mirror=True)
+        assert mirror.read_bytes() == partial
+    assert ledger.read_bytes() == expected
+
+
 def test_local_transparency_backend_returns_structured_receipt(monkeypatch, tmp_path):
     """Local spool backend persists a normalized anchor receipt."""
     log_path = tmp_path / "trustlog.jsonl"
