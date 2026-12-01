@@ -1236,6 +1236,7 @@ async def lab_db_pool(monkeypatch):
         ),
         "lost_commit",
         "contention",
+        "same_authorization_32_consumers",
         "substituted",
         "slow_recheck",
         "risk_expires",
@@ -1850,6 +1851,87 @@ async def test_keycloak_lab_executor_https_boundary(
             elif scenario == "substituted":
                 with pytest.raises(module.KeycloakLabExecutionError):
                     await executor.execute(**(args | {"attempt_id": str(uuid4())}))
+            elif scenario == "same_authorization_32_consumers":
+                from veritas_os.storage import db
+
+                bridge = KeycloakBridge(upstream, keycloak, None)
+                assert await bridge.audit_events(require_available=True) == []
+                assert await bridge.mappings() == []
+                authorization_id = args["authorization"].authorization_id
+                store = PostgresAtomicAuthorizationConsumptionStore()
+                assert await store.get(authorization_id) is None
+
+                # Separate executors share one signed authorization and attempt,
+                # not 32 independently issued authorizations for one event.
+                contenders = [wiring(first) for _ in range(32)]
+                ready = asyncio.Event()
+                release = asyncio.Event()
+                waiting = 0
+
+                async def contend(sender, inputs):
+                    nonlocal waiting
+                    waiting += 1
+                    if waiting == len(contenders):
+                        ready.set()
+                    await release.wait()
+                    return await sender.execute(**inputs)
+
+                tasks = [asyncio.create_task(contend(*item)) for item in contenders]
+                try:
+                    await asyncio.wait_for(ready.wait(), timeout=10)
+                    release.set()
+                    results = await asyncio.wait_for(
+                        asyncio.gather(*tasks, return_exceptions=True), timeout=60
+                    )
+                finally:
+                    for task in tasks:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+
+                winners = [
+                    result for result in results
+                    if isinstance(result, module.KeycloakLabDispatchObservation)
+                ]
+                losers = [
+                    result for result in results
+                    if isinstance(result, module.KeycloakLabExecutionError)
+                    and result.reason == "ALREADY_CONSUMED"
+                ]
+                assert len(winners) == 1
+                assert len(losers) == 31
+                assert winners[0].observation == "HTTP_204_UNVERIFIED"
+                assert posts == [first[1].body]
+                consumption = await store.get(authorization_id)
+                assert consumption is not None
+                pool = await db.get_pool()
+                async with pool.connection() as conn:
+                    cursor = await conn.execute(
+                        "SELECT count(*) FROM bind_authorization_consumptions "
+                        "WHERE authorization_id = %s", (authorization_id,),
+                    )
+                    assert await cursor.fetchone() == (1,)
+
+                effect = await PostgresAtomicEffectStateStore().get(winners[0].operation_id)
+                assert effect is not None
+                assert effect.state == execution.EffectExecutionState.EFFECT_UNKNOWN
+                evidence = await _read_durable_grant(
+                    effect.operation_id, effect.record_hash, keycloak,
+                    lab_deployment=deployment,
+                )
+                assert evidence["grant_events"] == 1
+                assert evidence["recovery_post_requests"] == 0
+                assert evidence["confirmation_hash"] is not None
+                events = await bridge.audit_events(require_available=True)
+                assert len(events) == 1
+                assert events[0]["authDetails"]["userId"] == keycloak["writer_user"]
+                assert events[0]["operationType"] == "CREATE"
+                assert events[0]["resourceType"] == "CLIENT_ROLE_MAPPING"
+                assert await bridge.mappings() == [
+                    {key: keycloak["role"][key] for key in ("id", "name")}
+                ]
+                assert posts == [first[1].body]
+                assert await store.get(authorization_id) == consumption
             elif scenario == "contention":
                 another, other_args = wiring(second)
                 results = await asyncio.gather(
@@ -1893,6 +1975,7 @@ async def test_keycloak_lab_executor_https_boundary(
 
             expected_posts = {
                 "contention": 1,
+                "same_authorization_32_consumers": 1,
                 "lost_response": 1,
                 "restore_after_grant": 1,
                 "restore_then_resume": 2,
