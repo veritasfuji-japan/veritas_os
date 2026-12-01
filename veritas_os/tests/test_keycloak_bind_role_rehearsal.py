@@ -1876,18 +1876,87 @@ async def test_keycloak_lab_executor_https_boundary(
                     await release.wait()
                     return await sender.execute(**inputs)
 
-                tasks = [asyncio.create_task(contend(*item)) for item in contenders]
-                try:
-                    await asyncio.wait_for(ready.wait(), timeout=10)
-                    release.set()
-                    results = await asyncio.wait_for(
-                        asyncio.gather(*tasks, return_exceptions=True), timeout=60
+                # Separate CPU-heavy signature/context verification from the
+                # database race. The real store is called unmodified after all
+                # 32 contenders reach its boundary. No pool-size override.
+                loop = asyncio.get_running_loop()
+                store_ready = asyncio.Event()
+                store_release = asyncio.Event()
+                entered = 0
+                store_results = []
+                store_durations = []
+                real_consume = PostgresAtomicAuthorizationConsumptionStore.consume_once
+                pool = await db.get_pool()
+
+                async def synchronized_consume(self, record):
+                    nonlocal entered
+                    assert record.live_adapter_bind_authorization_id == authorization_id
+                    entered += 1
+                    if entered == len(contenders):
+                        store_ready.set()
+                    await store_release.wait()
+                    started = loop.time()
+                    try:
+                        result = await real_consume(self, record)
+                        store_results.append(result)
+                        return result
+                    finally:
+                        store_durations.append(loop.time() - started)
+
+                def diagnostic():
+                    return (
+                        f"entered={entered}, store_completed={len(store_results)}, "
+                        f"pool_stats={pool.get_stats()}, "
+                        f"store_max_seconds={max(store_durations, default=0):.3f}"
                     )
-                finally:
-                    for task in tasks:
-                        if not task.done():
-                            task.cancel()
-                    await asyncio.gather(*tasks, return_exceptions=True)
+
+                with monkeypatch.context() as race_patch:
+                    race_patch.setattr(
+                        PostgresAtomicAuthorizationConsumptionStore,
+                        "consume_once", synchronized_consume,
+                    )
+                    tasks = [asyncio.create_task(contend(*item)) for item in contenders]
+                    try:
+                        await asyncio.wait_for(ready.wait(), timeout=10)
+                        verification_started = loop.time()
+                        release.set()
+                        try:
+                            await asyncio.wait_for(store_ready.wait(), timeout=120)
+                        except TimeoutError:
+                            completed = [
+                                type(task.exception()).__name__
+                                for task in tasks
+                                if task.done() and not task.cancelled()
+                            ]
+                            pytest.fail(
+                                "Not all contenders reached the store boundary: "
+                                f"{diagnostic()}, completed={completed}, "
+                                f"verification_seconds={loop.time() - verification_started:.3f}"
+                            )
+                        verification_seconds = loop.time() - verification_started
+                        race_started = loop.time()
+                        store_release.set()
+                        try:
+                            results = await asyncio.wait_for(
+                                asyncio.gather(*tasks, return_exceptions=True), timeout=60
+                            )
+                        except TimeoutError:
+                            pytest.fail(
+                                "Database race/dispatch exceeded 60 seconds: "
+                                f"{diagnostic()}, verification_seconds={verification_seconds:.3f}"
+                            )
+                        race_seconds = loop.time() - race_started
+                    finally:
+                        for task in tasks:
+                            if not task.done():
+                                task.cancel()
+                        await asyncio.gather(*tasks, return_exceptions=True)
+
+                assert entered == 32
+                assert len(store_results) == 32, diagnostic()
+                assert store_results.count(True) == 1, diagnostic()
+                assert store_results.count(False) == 31, diagnostic()
+                assert len(store_durations) == 32
 
                 winners = [
                     result for result in results
@@ -1932,6 +2001,33 @@ async def test_keycloak_lab_executor_https_boundary(
                 ]
                 assert posts == [first[1].body]
                 assert await store.get(authorization_id) == consumption
+                directory = os.getenv("VERITAS_KEYCLOAK_WORKER_EVIDENCE_DIR")
+                if directory:
+                    evidence_dir = Path(directory)
+                    evidence_dir.mkdir(parents=True, exist_ok=True)
+                    (evidence_dir / "same_authorization_32_consumers.json").write_text(
+                        json.dumps({
+                            "tested_sha": subprocess.check_output(
+                                ["git", "rev-parse", "HEAD"], text=True
+                            ).strip(),
+                            "scenario": scenario,
+                            "contenders": entered,
+                            "consumption_success": store_results.count(True),
+                            "consumption_rejected": store_results.count(False),
+                            "explicit_already_consumed": len(losers),
+                            "durable_consumption_rows": 1,
+                            "posts": len(posts),
+                            "grant_events": len(events),
+                            "role_mapping_verified": True,
+                            "recovery_posts": evidence["recovery_post_requests"],
+                            "confirmation_hash": evidence["confirmation_hash"],
+                            "verification_seconds": verification_seconds,
+                            "race_seconds": race_seconds,
+                            "store_max_seconds": max(store_durations),
+                            "pool_stats": pool.get_stats(),
+                            "synchronized_store_boundary": True,
+                        }, indent=2) + "\n", encoding="utf-8",
+                    )
             elif scenario == "contention":
                 another, other_args = wiring(second)
                 results = await asyncio.gather(
