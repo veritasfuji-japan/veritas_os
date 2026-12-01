@@ -128,6 +128,46 @@ jobs:
           name: keycloak-rehearsal-junit-${{ github.sha }}
           path: ${{ runner.temp }}/keycloak-rehearsal.xml
           if-no-files-found: warn
+      - name: Verify 32-consumer evidence
+        env:
+          WORKER_EVIDENCE_DIR: ${{ runner.temp }}/keycloak-worker-evidence
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python - "$WORKER_EVIDENCE_DIR/same_authorization_32_consumers.json" <<'PYTHON'
+          import json
+          import math
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          evidence = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          expected = {
+              "tested_sha": os.environ["GITHUB_SHA"],
+              "scenario": "same_authorization_32_consumers",
+              "contenders": 32, "consumption_success": 1,
+              "consumption_rejected": 31, "explicit_already_consumed": 31,
+              "durable_consumption_rows": 1, "posts": 1, "grant_events": 1,
+              "role_mapping_verified": True, "recovery_posts": 0,
+              "synchronized_store_boundary": True,
+          }
+          for field, value in expected.items():
+              if type(evidence.get(field)) is not type(value) or evidence[field] != value:
+                  raise SystemExit(f"Unexpected 32-consumer evidence: {field}")
+          if not re.fullmatch(r"[0-9a-f]{64}", evidence["confirmation_hash"]):
+              raise SystemExit("Missing or invalid confirmation hash.")
+          for field in ("verification_seconds", "race_seconds", "store_max_seconds"):
+              value = evidence[field]
+              if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                  raise SystemExit(f"Invalid timing: {field}")
+          PYTHON
+      - name: Upload 32-consumer evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: keycloak-32-consumer-evidence-${{ github.sha }}
+          path: ${{ runner.temp }}/keycloak-worker-evidence/same_authorization_32_consumers.json
+          if-no-files-found: error
       - name: Verify and bind worker restore evidence
         env:
           WORKER_EVIDENCE_DIR: ${{ runner.temp }}/keycloak-worker-evidence
