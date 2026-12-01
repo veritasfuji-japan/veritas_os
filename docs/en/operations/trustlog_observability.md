@@ -90,14 +90,15 @@ Any sustained increase in `trustlog_verify_failure_total`, `trustlog_sign_failur
   - Best for high-throughput audit pipelines and archive/export packaging.
   - Tradeoff: latest entries remain in a short-lived in-memory buffer until seal threshold is reached.
 
-Resume audit delivery in `sealed_segments` mode seals one segment per audit record
-immediately. The publisher marks the resume receipt's audit as published after
-every segment and manifest write is confirmed. Retries use conditional writes
-under `trustlog/segments/resume-v1/` within the configured prefix. The publisher
-checks the bytes and configured Object Lock requirements on both existing
-objects before acknowledging them. A configured retention duration is measured
-from the signed record's timestamp for retry validation. The existing retention
-must also be unexpired. A mismatch leaves the audit pending.
+The resume audit publisher marks a receipt's audit as published after all
+required S3 objects are confirmed. In `single_entry_objects` mode it writes one
+object per audit record under `trustlog/entries/resume-v1/`. In `sealed_segments`
+mode it immediately writes a segment and manifest per audit record under
+`trustlog/segments/resume-v1/`. These paths are relative to the configured prefix.
+The publisher uses conditional writes and checks the bytes and configured
+Object Lock requirements before acknowledging an existing object. For retries,
+the retention duration is measured from the signed record's timestamp, and
+existing retention must still be active. A mismatch leaves the audit pending.
 
 Use an SDK supporting conditional `PutObject`. Grant the publisher `s3:PutObject`
 and `s3:GetObject` on the resume prefix. When configuring explicit Object Lock

@@ -278,11 +278,30 @@ class S3ObjectLockMirror(StorageMirror):
             self._segment_entries = []
 
     def publish_resume_line(self, line: str, publication_id: str) -> Dict[str, Any]:
-        """Seal a retained resume record immediately under stable S3 object keys."""
-        if not self.bucket or self.mirror_mode != "sealed_segments":
-            raise ValueError("Resume segment publication requires a configured S3 segment mirror")
+        """Publish a retained resume record under stable, create-only S3 keys."""
+        if not self.bucket:
+            raise ValueError("Resume publication requires an S3 mirror bucket")
         entry = json.loads(line)
-        return self._write_segment([line], [entry], publication_id=publication_id)
+        minimum_retention_until = None
+        if self.retention_days and self.retention_days > 0:
+            signed_at = datetime.fromisoformat(entry["timestamp"])
+            if signed_at.utcoffset() is None:
+                raise ValueError("Resume record timestamp must include a UTC offset")
+            minimum_retention_until = signed_at.replace(microsecond=0) + timedelta(
+                days=self.retention_days,
+            )
+        if self.mirror_mode == "sealed_segments":
+            return self._write_segment(
+                [line], [entry],
+                publication_id=publication_id,
+                minimum_retention_until=minimum_retention_until,
+            )
+        if self.mirror_mode == "single_entry_objects":
+            return self._write_single_entry(
+                line, publication_id=publication_id,
+                minimum_retention_until=minimum_retention_until,
+            )
+        raise ValueError("Unsupported S3 resume mirror mode")
 
     def _write_segment(
         self,
@@ -290,6 +309,7 @@ class S3ObjectLockMirror(StorageMirror):
         entries: list[Dict[str, Any]],
         *,
         publication_id: Optional[str] = None,
+        minimum_retention_until: Optional[datetime] = None,
     ) -> Dict[str, Any]:
         create_only = publication_id is not None
         if publication_id is None:
@@ -320,14 +340,6 @@ class S3ObjectLockMirror(StorageMirror):
             retain_until_date = retain_until.isoformat().replace("+00:00", "Z")
 
         try:
-            minimum_retention_until = None
-            if create_only and self.retention_days and self.retention_days > 0:
-                signed_at = datetime.fromisoformat(entries[0]["timestamp"])
-                if signed_at.utcoffset() is None:
-                    raise ValueError("Resume record timestamp must include a UTC offset")
-                minimum_retention_until = signed_at.replace(microsecond=0) + timedelta(
-                    days=self.retention_days,
-                )
             segment_response = self._put_object(
                 key=segment_key,
                 body=segment_payload.encode("utf-8"),
@@ -403,9 +415,22 @@ class S3ObjectLockMirror(StorageMirror):
         if self.mirror_mode == "sealed_segments":
             return self._append_sealed_segment(line)
 
-        key = self._build_key()
+        return self._write_single_entry(line)
+
+    def _write_single_entry(
+        self,
+        line: str,
+        *,
+        publication_id: Optional[str] = None,
+        minimum_retention_until: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        if publication_id is None:
+            key = self._build_key()
+        else:
+            prefix = f"{self.prefix}/" if self.prefix else ""
+            key = f"{prefix}trustlog/entries/resume-v1/{sha256_hex(publication_id)}.jsonl"
         retain_until_date: Optional[str] = None
-        if self.retention_days and self.retention_days > 0:
+        if publication_id is None and self.retention_days and self.retention_days > 0:
             retain_until = datetime.now(timezone.utc) + timedelta(days=self.retention_days)
             retain_until_date = retain_until.isoformat().replace("+00:00", "Z")
 
@@ -414,6 +439,8 @@ class S3ObjectLockMirror(StorageMirror):
                 key=key,
                 body=line.encode("utf-8"),
                 content_type="application/x-ndjson",
+                create_only=publication_id is not None,
+                minimum_retention_until=minimum_retention_until,
             )
         except Exception as exc:  # noqa: BLE001
             return {
@@ -424,6 +451,13 @@ class S3ObjectLockMirror(StorageMirror):
                 "key": key,
                 "error": f"{exc.__class__.__name__}: {exc}",
             }
+
+        if publication_id is not None and (self.object_lock_mode or minimum_retention_until):
+            retained_until = response.get("ObjectLockRetainUntilDate")
+            if retained_until is not None:
+                retain_until_date = retained_until.astimezone(timezone.utc).isoformat().replace(
+                    "+00:00", "Z",
+                )
 
         return {
             "configured": True,

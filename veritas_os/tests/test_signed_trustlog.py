@@ -218,8 +218,9 @@ def test_resume_publisher_retries_required_local_mirror_without_duplicates(monke
     assert len(list(trust_log.iter_trust_log())) == 2
 
 
-@pytest.mark.parametrize("fail_manifest", [False, True])
-def test_resume_publisher_waits_for_s3_segment_and_manifest(monkeypatch, tmp_path, fail_manifest):
+@pytest.mark.parametrize("mirror_mode", ["single_entry_objects", "sealed_segments"])
+@pytest.mark.parametrize("fail_second_put", [False, True])
+def test_resume_publisher_waits_for_s3_objects(monkeypatch, tmp_path, mirror_mode, fail_second_put):
     from contextlib import nullcontext
     from datetime import timedelta
     from io import BytesIO
@@ -240,7 +241,10 @@ def test_resume_publisher_waits_for_s3_segment_and_manifest(monkeypatch, tmp_pat
     monkeypatch.setattr(trustlog_signed, "PRIVATE_KEY_PATH", tmp_path / "private.key")
     monkeypatch.setattr(trustlog_signed, "PUBLIC_KEY_PATH", tmp_path / "public.key")
     monkeypatch.setenv("VERITAS_TRUSTLOG_MIRROR_BACKEND", "s3_object_lock")
-    monkeypatch.setenv("VERITAS_TRUSTLOG_S3_MIRROR_MODE", "sealed_segments")
+    if mirror_mode == "single_entry_objects":
+        monkeypatch.delenv("VERITAS_TRUSTLOG_S3_MIRROR_MODE", raising=False)
+    else:
+        monkeypatch.setenv("VERITAS_TRUSTLOG_S3_MIRROR_MODE", mirror_mode)
     monkeypatch.setenv("VERITAS_DEPLOYMENT_ID", "fixture-deployment")
     encrypted = encrypt(json.dumps([
         {"kind": "governance.execution_intent", "request_id": "fixture-request"},
@@ -262,8 +266,8 @@ def test_resume_publisher_waits_for_s3_segment_and_manifest(monkeypatch, tmp_pat
             attempts.append(Key)
             if Key in objects:
                 raise AlreadyExists
-            if fail_manifest and ContentType == "application/json":
-                raise OSError("fixture manifest unavailable")
+            if fail_second_put and len(objects) == 1:
+                raise OSError("fixture second object unavailable")
             objects[Key] = Body
             retention[Key] = {
                 "ObjectLockMode": ObjectLockMode,
@@ -281,7 +285,7 @@ def test_resume_publisher_waits_for_s3_segment_and_manifest(monkeypatch, tmp_pat
         return S3ObjectLockMirror(
             bucket="fixture-bucket",
             prefix="audit",
-            mirror_mode="sealed_segments",
+            mirror_mode=mirror_mode,
             segment_max_entries=100,
             object_lock_mode="COMPLIANCE",
             retention_days=30,
@@ -295,7 +299,7 @@ def test_resume_publisher_waits_for_s3_segment_and_manifest(monkeypatch, tmp_pat
         if "SELECT halt_id" in statement:
             return outbox
         if "SET published_at" in statement:
-            assert len(objects) == 4
+            assert len(objects) == (4 if mirror_mode == "sealed_segments" else 2)
             statements.append("published")
         elif "SET next_attempt_at" in statement:
             statements.append("retry")
@@ -308,23 +312,28 @@ def test_resume_publisher_waits_for_s3_segment_and_manifest(monkeypatch, tmp_pat
     monkeypatch.setattr(shared_halt_audit.shared_halt, "transaction", lambda: nullcontext(outbox))
 
     assert shared_halt_audit.publish_next_resume_audit()
-    if fail_manifest:
+    if fail_second_put:
         assert statements == ["retry"]
         assert len(objects) == 1
-        segment_key, original = next(iter(objects.items()))
-        assert signed.read_bytes() == original
+        first_key, original = next(iter(objects.items()))
+        partial_ledger = signed.read_bytes()
+        assert partial_ledger.splitlines(keepends=True)[0] == original
 
-        fail_manifest = False
+        fail_second_put = False
         assert shared_halt_audit.publish_next_resume_audit()
         assert statements == ["retry", "published"]
-        assert attempts[0] == attempts[2] == segment_key
+        assert attempts[0] == attempts[2] == first_key
         assert attempts[1] == attempts[3]
-        assert objects[segment_key] == original
+        assert objects[first_key] == original
+        assert signed.read_bytes().startswith(partial_ledger)
     else:
         assert statements == ["published"]
 
     ledger = signed.read_bytes()
     assert len(ledger.splitlines()) == len(list(trust_log.iter_trust_log())) == 2
+    if mirror_mode == "single_entry_objects":
+        assert set(objects.values()) == set(ledger.splitlines(keepends=True))
+        assert all(key.startswith("audit/trustlog/entries/resume-v1/") for key in objects)
     for key, body in objects.items():
         if key.endswith(".json"):
             manifest = json.loads(body)
@@ -345,16 +354,15 @@ def test_resume_publisher_waits_for_s3_segment_and_manifest(monkeypatch, tmp_pat
     assert objects == before
     assert signed.read_bytes() == ledger
 
-    # The outbox must wait if either object has insufficient or unverifiable retention.
-    segment_key = next(key for key in objects if key.endswith(".jsonl"))
-    manifest_key = next(key for key in objects if key.endswith(".json"))
+    # The outbox must wait if an object has insufficient or unverifiable retention.
+    first_key, second_key = tuple(objects)[:2]
     for key, field, value in (
-        (segment_key, "ObjectLockMode", "GOVERNANCE"),
-        (manifest_key, "ObjectLockRetainUntilDate", None),
+        (first_key, "ObjectLockMode", "GOVERNANCE"),
+        (second_key, "ObjectLockRetainUntilDate", None),
         (
-            manifest_key,
+            second_key,
             "ObjectLockRetainUntilDate",
-            retention[manifest_key]["ObjectLockRetainUntilDate"] - timedelta(days=1),
+            retention[second_key]["ObjectLockRetainUntilDate"] - timedelta(days=1),
         ),
     ):
         original = retention[key][field]

@@ -896,12 +896,9 @@ def local_worm_mirror_required() -> bool:
     )
 
 
-def resume_s3_segment_required() -> bool:
-    """Return whether resume audit must acknowledge the configured S3 segment."""
-    return (
-        os.getenv("VERITAS_TRUSTLOG_MIRROR_BACKEND", "local").strip().lower() == "s3_object_lock"
-        and os.getenv("VERITAS_TRUSTLOG_S3_MIRROR_MODE", "").strip().lower() == "sealed_segments"
-    )
+def resume_s3_mirror_required() -> bool:
+    """Return whether resume audit must acknowledge delivery to S3."""
+    return os.getenv("VERITAS_TRUSTLOG_MIRROR_BACKEND", "local").strip().lower() == "s3_object_lock"
 
 
 def _sync_required_local_mirror() -> Dict[str, Any]:
@@ -963,7 +960,7 @@ def append_signed_decision(
     *,
     enable_artifact_ref: bool = False,
     retry_local_mirror: bool = False,
-    resume_segment_id: Optional[str] = None,
+    resume_s3_publication_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Append a signed decision entry to append-only TrustLog JSONL.
 
@@ -978,7 +975,7 @@ def append_signed_decision(
             enabled by the full TrustLog integration path.
         retry_local_mirror: Reuse the signed record for the same full payload and
             ensure it is included in the configured local mirror in ledger order.
-        resume_segment_id: Seal the retained record in S3 under this stable publication ID.
+        resume_s3_publication_id: Publish the retained record to S3 under this stable ID.
 
     Raises:
         SignedTrustLogWriteError: If signing/write fails due to expected
@@ -991,7 +988,7 @@ def append_signed_decision(
             full_payload_hash = sha256_of_canonical_json(decision_payload)
             with _jsonl_trustlog_process_lock(SIGNED_TRUSTLOG_JSONL):
                 existing = None
-                if retry_local_mirror or resume_segment_id is not None:
+                if retry_local_mirror or resume_s3_publication_id is not None:
                     existing = next(
                         (saved for saved in _read_all_entries()
                          if saved.get("full_payload_hash") == full_payload_hash),
@@ -1045,13 +1042,15 @@ def append_signed_decision(
                     mirror = _sync_required_local_mirror()
 
             entry_hash_for_anchor = _entry_chain_hash(persisted_entry)
-            if resume_segment_id is not None:
+            if resume_s3_publication_id is not None:
                 backend = build_storage_mirror(append_fn=_append_line)
                 if not isinstance(backend, S3ObjectLockMirror):
-                    raise SignedTrustLogWriteError("resume_s3_segment_backend_changed")
-                mirror = backend.publish_resume_line(line, resume_segment_id)
-                if not mirror.get("ok") or not mirror.get("segment_sealed"):
-                    raise SignedTrustLogWriteError("resume_s3_segment_write_failed")
+                    raise SignedTrustLogWriteError("resume_s3_mirror_backend_changed")
+                mirror = backend.publish_resume_line(line, resume_s3_publication_id)
+                if not mirror.get("ok") or (
+                    backend.mirror_mode == "sealed_segments" and not mirror.get("segment_sealed")
+                ):
+                    raise SignedTrustLogWriteError("resume_s3_mirror_write_failed")
             elif not ordered_local_mirror:
                 mirror = _mirror_to_worm(line)
             if _worm_hard_fail_enabled() and mirror.get("configured") and not mirror.get("ok"):
