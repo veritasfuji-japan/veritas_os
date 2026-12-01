@@ -896,20 +896,32 @@ def local_worm_mirror_required() -> bool:
     )
 
 
-def _ensure_local_mirror(line: str) -> Dict[str, Any]:
+def _sync_required_local_mirror() -> Dict[str, Any]:
+    """Append the missing suffix of the signed ledger while its lock is held."""
     path = _worm_mirror_path()
     if path is None:
         raise SignedTrustLogWriteError("worm_mirror_not_configured")
-    try:
-        with path.open(encoding="utf-8") as stream:
-            if any(saved == line for saved in stream):
-                os.fsync(stream.fileno())
-                return {"configured": True, "ok": True, "backend": "local", "path": str(path)}
-    except FileNotFoundError:
-        pass
-    result = _mirror_to_worm(line)
-    if not result["ok"]:
-        raise SignedTrustLogWriteError("worm_mirror_write_failed")
+
+    result = {"configured": True, "ok": True, "backend": "local", "path": str(path)}
+    with SIGNED_TRUSTLOG_JSONL.open(encoding="utf-8", newline="") as ledger:
+        try:
+            with path.open(encoding="utf-8", newline="") as mirror:
+                if os.path.samestat(os.fstat(ledger.fileno()), os.fstat(mirror.fileno())):
+                    raise SignedTrustLogWriteError("worm_mirror_overlaps_signed_ledger")
+                for mirrored_line in mirror:
+                    if ledger.readline() != mirrored_line:
+                        raise SignedTrustLogWriteError("worm_mirror_prefix_mismatch")
+                os.fsync(mirror.fileno())
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise SignedTrustLogWriteError("worm_mirror_write_failed") from exc
+
+        for line in ledger:
+            if not line.endswith("\n"):
+                raise SignedTrustLogWriteError("signed_trustlog_incomplete_line")
+            if not _mirror_to_worm(line)["ok"]:
+                raise SignedTrustLogWriteError("worm_mirror_write_failed")
     return result
 
 
@@ -931,12 +943,13 @@ def append_signed_decision(
             metadata if a stable full-ledger locator is available. This is
             enabled by the full TrustLog integration path.
         retry_local_mirror: Reuse the signed record for the same full payload and
-            require its exact line in the configured local mirror.
+            ensure it is included in the configured local mirror in ledger order.
 
     Raises:
         SignedTrustLogWriteError: If signing/write fails due to expected
             runtime errors (filesystem, serialization, or value issues).
     """
+    ordered_local_mirror = retry_local_mirror or local_worm_mirror_required()
     try:
         with _lock:
             signer = _resolve_signer(ensure_local_keys=True)
@@ -995,11 +1008,11 @@ def append_signed_decision(
                 line = json.dumps(persisted_entry, ensure_ascii=False) + "\n"
                 if existing is None:
                     _append_line(SIGNED_TRUSTLOG_JSONL, line)
-                if retry_local_mirror:
-                    mirror = _ensure_local_mirror(line)
+                if ordered_local_mirror:
+                    mirror = _sync_required_local_mirror()
 
             entry_hash_for_anchor = _entry_chain_hash(persisted_entry)
-            if not retry_local_mirror:
+            if not ordered_local_mirror:
                 mirror = _mirror_to_worm(line)
             if _worm_hard_fail_enabled() and mirror.get("configured") and not mirror.get("ok"):
                 raise SignedTrustLogWriteError("worm_mirror_write_failed")

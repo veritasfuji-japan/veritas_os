@@ -218,6 +218,41 @@ def test_resume_publisher_retries_required_local_mirror_without_duplicates(monke
     assert len(list(trust_log.iter_trust_log())) == 2
 
 
+@pytest.mark.parametrize("retry_second", [True, False])
+def test_required_local_mirror_restores_ledger_order(monkeypatch, tmp_path, retry_second):
+    ledger = tmp_path / "trustlog.jsonl"
+    mirror = tmp_path / "mirror.jsonl"
+    mirror.mkdir()
+    monkeypatch.setattr(trustlog_signed, "SIGNED_TRUSTLOG_JSONL", ledger)
+    monkeypatch.setattr(trustlog_signed, "PRIVATE_KEY_PATH", tmp_path / "private.key")
+    monkeypatch.setattr(trustlog_signed, "PUBLIC_KEY_PATH", tmp_path / "public.key")
+    monkeypatch.setenv("VERITAS_TRUSTLOG_MIRROR_BACKEND", "local")
+    monkeypatch.setenv("VERITAS_TRUSTLOG_WORM_MIRROR_PATH", str(mirror))
+    monkeypatch.setenv("VERITAS_TRUSTLOG_WORM_HARD_FAIL", "1")
+
+    first = {"request_id": "first"}
+    second = {"request_id": "second"}
+    with pytest.raises(trustlog_signed.SignedTrustLogWriteError):
+        trustlog_signed.append_signed_decision(first, retry_local_mirror=True)
+    mirror.rmdir()
+
+    # A subsequent publication can run while the outbox delays the first retry.
+    trustlog_signed.append_signed_decision(second, retry_local_mirror=retry_second)
+    assert mirror.read_bytes() == ledger.read_bytes()
+    assert trustlog_signed.verify_trustlog_chain(path=mirror)["ok"] is True
+
+    trustlog_signed.append_signed_decision(first, retry_local_mirror=True)
+    assert mirror.read_bytes() == ledger.read_bytes()
+    assert len(mirror.read_bytes().splitlines()) == 2
+
+    # Divergent append-only history must remain available for operator review.
+    mirror.write_bytes(b"unexpected\n")
+    with pytest.raises(trustlog_signed.SignedTrustLogWriteError, match="worm_mirror_prefix_mismatch"):
+        trustlog_signed.append_signed_decision(first, retry_local_mirror=True)
+    assert mirror.read_bytes() == b"unexpected\n"
+    assert len(ledger.read_bytes().splitlines()) == 2
+
+
 def test_local_transparency_backend_returns_structured_receipt(monkeypatch, tmp_path):
     """Local spool backend persists a normalized anchor receipt."""
     log_path = tmp_path / "trustlog.jsonl"
