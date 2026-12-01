@@ -110,7 +110,10 @@ jobs:
           from xml.etree import ElementTree
 
           report = ElementTree.parse(sys.argv[1])
-          for scenario in ("restore_after_grant", "restore_then_resume", "restore_then_resume_worker"):
+          for scenario in (
+              "restore_after_grant", "restore_then_resume", "restore_then_resume_worker",
+              "same_authorization_32_consumers",
+          ):
               name = f"test_keycloak_lab_executor_https_boundary[{scenario}-True]"
               cases = [case for case in report.iter("testcase") if case.get("name") == name]
               if len(cases) != 1 or any(
