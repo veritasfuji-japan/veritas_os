@@ -218,6 +218,129 @@ def test_resume_publisher_retries_required_local_mirror_without_duplicates(monke
     assert len(list(trust_log.iter_trust_log())) == 2
 
 
+@pytest.mark.parametrize("fail_manifest", [False, True])
+def test_resume_publisher_waits_for_s3_segment_and_manifest(monkeypatch, tmp_path, fail_manifest):
+    from contextlib import nullcontext
+    from io import BytesIO
+    from unittest.mock import Mock
+
+    from veritas_os.audit.storage_mirror import S3ObjectLockMirror
+    from veritas_os.core import shared_halt_audit
+    from veritas_os.logging import paths, trust_log
+    from veritas_os.logging.encryption import encrypt
+
+    native = tmp_path / "trust_log.jsonl"
+    signed = tmp_path / "trustlog.jsonl"
+    monkeypatch.setattr(paths, "LOG_JSONL", native)
+    monkeypatch.setattr(trust_log, "LOG_DIR", tmp_path)
+    monkeypatch.setattr(trust_log, "LOG_JSONL", native)
+    monkeypatch.setattr(trust_log, "LOG_JSON", tmp_path / "trust_log.json")
+    monkeypatch.setattr(trustlog_signed, "SIGNED_TRUSTLOG_JSONL", signed)
+    monkeypatch.setattr(trustlog_signed, "PRIVATE_KEY_PATH", tmp_path / "private.key")
+    monkeypatch.setattr(trustlog_signed, "PUBLIC_KEY_PATH", tmp_path / "public.key")
+    monkeypatch.setenv("VERITAS_TRUSTLOG_MIRROR_BACKEND", "s3_object_lock")
+    monkeypatch.setenv("VERITAS_TRUSTLOG_S3_MIRROR_MODE", "sealed_segments")
+    monkeypatch.setenv("VERITAS_DEPLOYMENT_ID", "fixture-deployment")
+    encrypted = encrypt(json.dumps([
+        {"kind": "governance.execution_intent", "request_id": "fixture-request"},
+        {"kind": "governance.bind_receipt", "request_id": "fixture-request"},
+    ]))
+    objects = {}
+    attempts = []
+
+    class AlreadyExists(Exception):
+        response = {"ResponseMetadata": {"HTTPStatusCode": 412}}
+
+    class FakeS3:
+        def put_object(self, *, Key, Body, IfNoneMatch, ContentType, **_kwargs):
+            assert IfNoneMatch == "*"
+            attempts.append(Key)
+            if Key in objects:
+                raise AlreadyExists
+            if fail_manifest and ContentType == "application/json":
+                raise OSError("fixture manifest unavailable")
+            objects[Key] = Body
+            return {"VersionId": "fixture-version"}
+
+        def get_object(self, *, Bucket, Key):
+            assert Bucket == "fixture-bucket"
+            return {"Body": BytesIO(objects[Key]), "VersionId": "fixture-version"}
+
+    def build_mirror(**_kwargs):
+        return S3ObjectLockMirror(
+            bucket="fixture-bucket",
+            prefix="audit",
+            mirror_mode="sealed_segments",
+            segment_max_entries=100,
+            s3_client=FakeS3(),
+        )
+
+    outbox = Mock()
+    statements = []
+
+    def execute(statement, _params):
+        if "SELECT halt_id" in statement:
+            return outbox
+        if "SET published_at" in statement:
+            assert len(objects) == 4
+            statements.append("published")
+        elif "SET next_attempt_at" in statement:
+            statements.append("retry")
+        else:
+            pytest.fail(f"Unexpected outbox statement: {statement}")
+
+    outbox.execute.side_effect = execute
+    outbox.fetchone.return_value = "fixture-halt", "fixture-receipt", encrypted
+    monkeypatch.setattr(trustlog_signed, "build_storage_mirror", build_mirror)
+    monkeypatch.setattr(shared_halt_audit.shared_halt, "transaction", lambda: nullcontext(outbox))
+
+    assert shared_halt_audit.publish_next_resume_audit()
+    if fail_manifest:
+        assert statements == ["retry"]
+        assert len(objects) == 1
+        segment_key, original = next(iter(objects.items()))
+        assert signed.read_bytes() == original
+
+        fail_manifest = False
+        assert shared_halt_audit.publish_next_resume_audit()
+        assert statements == ["retry", "published"]
+        assert attempts[0] == attempts[2] == segment_key
+        assert attempts[1] == attempts[3]
+        assert objects[segment_key] == original
+    else:
+        assert statements == ["published"]
+
+    ledger = signed.read_bytes()
+    assert len(ledger.splitlines()) == len(list(trust_log.iter_trust_log())) == 2
+    for key, body in objects.items():
+        if key.endswith(".json"):
+            manifest = json.loads(body)
+            segment_key, manifest_key = manifest["object_keys_written"]
+            assert manifest_key == key
+            assert manifest["entry_count"] == 1
+            assert objects[segment_key] in ledger.splitlines(keepends=True)
+
+    # A lost outbox update must reuse both confirmed object pairs without signing again.
+    before = objects.copy()
+    with monkeypatch.context() as retry:
+        retry.setattr(
+            trustlog_signed, "_resolve_signer",
+            Mock(side_effect=OSError("fixture signer unavailable")),
+        )
+        assert shared_halt_audit.publish_next_resume_audit()
+    assert statements[-2:] == ["published", "published"]
+    assert objects == before
+    assert signed.read_bytes() == ledger
+
+    # Conflicting bytes at a publication identity must remain unpublished.
+    segment_key = next(key for key in objects if key.endswith(".jsonl"))
+    objects[segment_key] = b"unexpected object"
+    assert shared_halt_audit.publish_next_resume_audit()
+    assert statements[-1] == "retry"
+    assert objects[segment_key] == b"unexpected object"
+    assert signed.read_bytes() == ledger
+
+
 @pytest.mark.parametrize("retry_second", [True, False])
 def test_required_local_mirror_restores_ledger_order(monkeypatch, tmp_path, retry_second):
     ledger = tmp_path / "trustlog.jsonl"

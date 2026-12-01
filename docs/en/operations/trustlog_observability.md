@@ -90,6 +90,13 @@ Any sustained increase in `trustlog_verify_failure_total`, `trustlog_sign_failur
   - Best for high-throughput audit pipelines and archive/export packaging.
   - Tradeoff: latest entries remain in a short-lived in-memory buffer until seal threshold is reached.
 
+Resume audit delivery in `sealed_segments` mode seals one segment per audit record
+immediately. The publisher marks the resume receipt's audit as published after
+every segment and manifest write is confirmed. Retries use conditional writes
+under `trustlog/segments/resume-v1/` within the configured prefix and read back
+existing objects to confirm their bytes. The publisher needs `s3:PutObject` and
+`s3:GetObject` on that prefix and an SDK supporting conditional `PutObject`.
+
 Recommended operational guidance:
 
 - Use `single_entry_objects` for small deployments and incident forensics workflows that mostly fetch single rows.

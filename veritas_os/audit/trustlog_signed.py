@@ -42,7 +42,7 @@ except ImportError:  # pragma: no cover - non-POSIX environments
     fcntl = None
 
 from veritas_os.logging.paths import LOG_DIR
-from veritas_os.audit.storage_mirror import build_storage_mirror
+from veritas_os.audit.storage_mirror import S3ObjectLockMirror, build_storage_mirror
 from veritas_os.security.hash import canonical_json_dumps, sha256_hex, sha256_of_canonical_json
 from veritas_os.audit.trustlog_verify import verify_witness_ledger
 from veritas_os.security.signing import (
@@ -896,6 +896,14 @@ def local_worm_mirror_required() -> bool:
     )
 
 
+def resume_s3_segment_required() -> bool:
+    """Return whether resume audit must acknowledge the configured S3 segment."""
+    return (
+        os.getenv("VERITAS_TRUSTLOG_MIRROR_BACKEND", "local").strip().lower() == "s3_object_lock"
+        and os.getenv("VERITAS_TRUSTLOG_S3_MIRROR_MODE", "").strip().lower() == "sealed_segments"
+    )
+
+
 def _sync_required_local_mirror() -> Dict[str, Any]:
     """Append the missing suffix of the signed ledger while its lock is held."""
     path = _worm_mirror_path()
@@ -955,6 +963,7 @@ def append_signed_decision(
     *,
     enable_artifact_ref: bool = False,
     retry_local_mirror: bool = False,
+    resume_segment_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Append a signed decision entry to append-only TrustLog JSONL.
 
@@ -969,6 +978,7 @@ def append_signed_decision(
             enabled by the full TrustLog integration path.
         retry_local_mirror: Reuse the signed record for the same full payload and
             ensure it is included in the configured local mirror in ledger order.
+        resume_segment_id: Seal the retained record in S3 under this stable publication ID.
 
     Raises:
         SignedTrustLogWriteError: If signing/write fails due to expected
@@ -977,50 +987,48 @@ def append_signed_decision(
     ordered_local_mirror = retry_local_mirror or local_worm_mirror_required()
     try:
         with _lock:
-            signer = _resolve_signer(ensure_local_keys=True)
-
-            # Compute hash of the *full* payload for cross-reference,
-            # then compact to a lightweight summary for on-disk storage.
+            # Reuse the durable signed bytes on retry, even if the signer is unavailable.
             full_payload_hash = sha256_of_canonical_json(decision_payload)
-            compact_payload = build_trustlog_summary(decision_payload)
-
-            payload_hash = sha256_of_canonical_json(compact_payload)
-            sign_started = perf_counter()
-            try:
-                signature = signer.sign_payload_hash(payload_hash)
-            except Exception as exc:
-                record_trustlog_sign_failure(signer.signer_type, exc.__class__.__name__)
-                raise
-            observe_trustlog_sign_latency(signer.signer_type, perf_counter() - sign_started)
-            signed_at = _utc_now_iso8601()
-            signer_metadata = _build_signer_metadata(signer, signed_at=signed_at)
-
-            entry = {
-                "decision_id": _uuid7(),
-                "timestamp": signed_at,
-                "previous_hash": None,
-                "decision_payload": compact_payload,
-                "payload_hash": payload_hash,
-                "full_payload_hash": full_payload_hash,
-                "signature": signature,
-                "signer_type": signer.signer_type,
-                "signer_key_id": signer.signer_key_id(),
-                "signer_metadata": signer_metadata,
-            }
-            if enable_artifact_ref:
-                artifact_ref = _build_artifact_reference(decision_payload)
-                if artifact_ref is not None:
-                    entry["artifact_ref"] = artifact_ref
-
             with _jsonl_trustlog_process_lock(SIGNED_TRUSTLOG_JSONL):
                 existing = None
-                if retry_local_mirror:
+                if retry_local_mirror or resume_segment_id is not None:
                     existing = next(
                         (saved for saved in _read_all_entries()
                          if saved.get("full_payload_hash") == full_payload_hash),
                         None,
                     )
                 if existing is None:
+                    signer = _resolve_signer(ensure_local_keys=True)
+
+                    compact_payload = build_trustlog_summary(decision_payload)
+
+                    payload_hash = sha256_of_canonical_json(compact_payload)
+                    sign_started = perf_counter()
+                    try:
+                        signature = signer.sign_payload_hash(payload_hash)
+                    except Exception as exc:
+                        record_trustlog_sign_failure(signer.signer_type, exc.__class__.__name__)
+                        raise
+                    observe_trustlog_sign_latency(signer.signer_type, perf_counter() - sign_started)
+                    signed_at = _utc_now_iso8601()
+                    signer_metadata = _build_signer_metadata(signer, signed_at=signed_at)
+
+                    entry = {
+                        "decision_id": _uuid7(),
+                        "timestamp": signed_at,
+                        "previous_hash": None,
+                        "decision_payload": compact_payload,
+                        "payload_hash": payload_hash,
+                        "full_payload_hash": full_payload_hash,
+                        "signature": signature,
+                        "signer_type": signer.signer_type,
+                        "signer_key_id": signer.signer_key_id(),
+                        "signer_metadata": signer_metadata,
+                    }
+                    if enable_artifact_ref:
+                        artifact_ref = _build_artifact_reference(decision_payload)
+                        if artifact_ref is not None:
+                            entry["artifact_ref"] = artifact_ref
                     last_entry = _read_last_entry(SIGNED_TRUSTLOG_JSONL)
                     entry["previous_hash"] = _entry_chain_hash(last_entry) if last_entry else None
                     entry = _enforce_entry_size(entry, signer)
@@ -1037,7 +1045,14 @@ def append_signed_decision(
                     mirror = _sync_required_local_mirror()
 
             entry_hash_for_anchor = _entry_chain_hash(persisted_entry)
-            if not ordered_local_mirror:
+            if resume_segment_id is not None:
+                backend = build_storage_mirror(append_fn=_append_line)
+                if not isinstance(backend, S3ObjectLockMirror):
+                    raise SignedTrustLogWriteError("resume_s3_segment_backend_changed")
+                mirror = backend.publish_resume_line(line, resume_segment_id)
+                if not mirror.get("ok") or not mirror.get("segment_sealed"):
+                    raise SignedTrustLogWriteError("resume_s3_segment_write_failed")
+            elif not ordered_local_mirror:
                 mirror = _mirror_to_worm(line)
             if _worm_hard_fail_enabled() and mirror.get("configured") and not mirror.get("ok"):
                 raise SignedTrustLogWriteError("worm_mirror_write_failed")

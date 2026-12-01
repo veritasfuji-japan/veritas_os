@@ -49,6 +49,7 @@ from veritas_os.audit.trustlog_signed import (
     SignedTrustLogWriteError,
     append_signed_decision,
     local_worm_mirror_required,
+    resume_s3_segment_required,
 )
 from veritas_os.security.hash import sha256_hex
 from veritas_os.audit.trustlog_verify import verify_full_ledger
@@ -420,7 +421,7 @@ def append_trust_log(entry: dict, *, publication_id: str | None = None) -> Dict[
 
     The thread and process locks cover the native hash chain and JSON aggregate.
     An optional resume publication ID deduplicates retained native records.
-    A required local WORM mirror must succeed before a resume publication returns.
+    Required local WORM and sealed S3 mirrors must acknowledge resume publication.
 
     Returns:
         sha256, sha256_prev が付与された *redacted* エントリ
@@ -433,6 +434,7 @@ def append_trust_log(entry: dict, *, publication_id: str | None = None) -> Dict[
     """
     # ★ スレッドセーフ: ハッシュチェーンの整合性を保証するためロックを取得
     retry_local_mirror = publication_id is not None and local_worm_mirror_required()
+    retry_s3_segment = publication_id is not None and resume_s3_segment_required()
     existing = None
     try:
         with resolved_encryption_key(), _trust_log_lock:
@@ -446,7 +448,7 @@ def append_trust_log(entry: dict, *, publication_id: str | None = None) -> Dict[
                     if existing is not None:
                         if existing.get("resume_publication_payload_sha256") != payload_hash:
                             raise ValueError("Resume audit publication payload changed")
-                        if not retry_local_mirror:
+                        if not (retry_local_mirror or retry_s3_segment):
                             return existing
                         entry = existing
                     else:
@@ -482,6 +484,8 @@ def append_trust_log(entry: dict, *, publication_id: str | None = None) -> Dict[
 
         if retry_local_mirror:
             append_signed_decision(entry, enable_artifact_ref=True, retry_local_mirror=True)
+        elif retry_s3_segment:
+            append_signed_decision(entry, enable_artifact_ref=True, resume_segment_id=publication_id)
         else:
             # Signed TrustLog (append-only JSONL) is best-effort and must not
             # break the existing decision pipeline.
@@ -508,7 +512,9 @@ def append_trust_log(entry: dict, *, publication_id: str | None = None) -> Dict[
     except SignedTrustLogWriteError:
         with _append_stats_lock:
             _append_stats["failure"] += 1
-        record_trustlog_append_failure("required_local_mirror")
+        record_trustlog_append_failure(
+            "required_s3_segment" if retry_s3_segment else "required_local_mirror",
+        )
         raise
     except (OSError, TypeError, ValueError, json.JSONDecodeError, EncryptionKeyMissing):
         with _append_stats_lock:
