@@ -105,6 +105,24 @@ and `s3:GetObject` on the resume prefix. When configuring explicit Object Lock
 retention, also grant `s3:PutObjectRetention` to set it on upload and
 `s3:GetObjectRetention` to read the existing retention on retry.
 
+### Upgrading an existing single-entry S3 deployment
+
+Earlier single-entry publishers used timestamp-and-random keys. Retries can
+reuse objects starting with the first publication under the new deterministic
+keys. A pending receipt carried across the upgrade can already have objects at
+legacy keys if the old publisher stopped after uploading and before committing
+`published_at`. Retrying that receipt can create a second copy under the new key.
+
+During the upgrade window, stop audit publishers before checking the old
+deployment's `deployment_resume_receipts` rows with `published_at IS NULL`.
+Identify each pending receipt's signed audit records in the retained TrustLog.
+Compare their bytes or SHA-256 digests with legacy S3 objects and record matched
+keys and version IDs. Resolve any overlap or missing evidence through the
+deployment's audit reconciliation process before resuming publication. Preserve
+existing objects and retention settings, and leave the publication state to the
+publisher. Verify carried-over receipts after the upgrade and retain the legacy
+key-to-receipt mapping so audits can identify copies across both layouts.
+
 Recommended operational guidance:
 
 - Use `single_entry_objects` for small deployments and incident forensics workflows that mostly fetch single rows.

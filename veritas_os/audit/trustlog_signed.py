@@ -233,7 +233,10 @@ def _mirror_to_worm(line: str) -> Dict[str, Any]:
             "error": f"{exc.__class__.__name__}: {exc}",
         }
 
-    result = mirror_backend.append_line(line)
+    return _observe_mirror_result(mirror_backend.append_line(line), started)
+
+
+def _observe_mirror_result(result: Dict[str, Any], started: float) -> Dict[str, Any]:
     observe_trustlog_mirror_latency(result.get("backend"), perf_counter() - started)
     if not result.get("ok"):
         record_trustlog_mirror_failure(
@@ -246,6 +249,30 @@ def _mirror_to_worm(line: str) -> Dict[str, Any]:
             result.get("error", "unknown_error"),
         )
     return result
+
+
+def _publish_resume_to_s3(line: str, publication_id: str) -> Dict[str, Any]:
+    """Publish a durable resume record and observe the S3 attempt."""
+    started = perf_counter()
+    try:
+        backend = build_storage_mirror(append_fn=_append_line)
+        if not isinstance(backend, S3ObjectLockMirror):
+            raise ValueError("Resume S3 mirror backend changed")
+        result = backend.publish_resume_line(line, publication_id)
+        if (
+            result.get("ok")
+            and backend.mirror_mode == "sealed_segments"
+            and not result.get("segment_sealed")
+        ):
+            result = {**result, "ok": False, "error": "resume_s3_segment_not_sealed"}
+    except (OSError, RuntimeError, TypeError, ValueError) as exc:
+        result = {
+            "configured": True,
+            "ok": False,
+            "backend": S3ObjectLockMirror.backend_name,
+            "error": type(exc).__name__,
+        }
+    return _observe_mirror_result(result, started)
 
 
 def _build_mirror_receipt(mirror_result: Dict[str, Any]) -> Dict[str, Any]:
@@ -1043,13 +1070,8 @@ def append_signed_decision(
 
             entry_hash_for_anchor = _entry_chain_hash(persisted_entry)
             if resume_s3_publication_id is not None:
-                backend = build_storage_mirror(append_fn=_append_line)
-                if not isinstance(backend, S3ObjectLockMirror):
-                    raise SignedTrustLogWriteError("resume_s3_mirror_backend_changed")
-                mirror = backend.publish_resume_line(line, resume_s3_publication_id)
-                if not mirror.get("ok") or (
-                    backend.mirror_mode == "sealed_segments" and not mirror.get("segment_sealed")
-                ):
+                mirror = _publish_resume_to_s3(line, resume_s3_publication_id)
+                if not mirror.get("ok"):
                     raise SignedTrustLogWriteError("resume_s3_mirror_write_failed")
             elif not ordered_local_mirror:
                 mirror = _mirror_to_worm(line)

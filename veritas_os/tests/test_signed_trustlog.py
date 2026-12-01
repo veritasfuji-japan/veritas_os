@@ -310,9 +310,21 @@ def test_resume_publisher_waits_for_s3_objects(monkeypatch, tmp_path, mirror_mod
     outbox.fetchone.return_value = "fixture-halt", "fixture-receipt", encrypted
     monkeypatch.setattr(trustlog_signed, "build_storage_mirror", build_mirror)
     monkeypatch.setattr(shared_halt_audit.shared_halt, "transaction", lambda: nullcontext(outbox))
+    observe_latency = Mock()
+    record_failure = Mock()
+    monkeypatch.setattr(trustlog_signed, "observe_trustlog_mirror_latency", observe_latency)
+    monkeypatch.setattr(trustlog_signed, "record_trustlog_mirror_failure", record_failure)
 
     assert shared_halt_audit.publish_next_resume_audit()
+    initial_publications = 1 if fail_second_put and mirror_mode == "sealed_segments" else 2
+    assert observe_latency.call_count == initial_publications
+    for observation in observe_latency.call_args_list:
+        assert observation.args[0] == "s3_object_lock"
+        assert observation.args[1] >= 0
     if fail_second_put:
+        record_failure.assert_called_once_with(
+            "s3_object_lock", "OSError: fixture second object unavailable",
+        )
         assert statements == ["retry"]
         assert len(objects) == 1
         first_key, original = next(iter(objects.items()))
@@ -322,12 +334,15 @@ def test_resume_publisher_waits_for_s3_objects(monkeypatch, tmp_path, mirror_mod
         fail_second_put = False
         assert shared_halt_audit.publish_next_resume_audit()
         assert statements == ["retry", "published"]
+        assert observe_latency.call_count == initial_publications + 2
+        assert record_failure.call_count == 1
         assert attempts[0] == attempts[2] == first_key
         assert attempts[1] == attempts[3]
         assert objects[first_key] == original
         assert signed.read_bytes().startswith(partial_ledger)
     else:
         assert statements == ["published"]
+        record_failure.assert_not_called()
 
     ledger = signed.read_bytes()
     assert len(ledger.splitlines()) == len(list(trust_log.iter_trust_log())) == 2
