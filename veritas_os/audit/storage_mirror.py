@@ -181,7 +181,13 @@ class S3ObjectLockMirror(StorageMirror):
         return manifest
 
     def _put_object(
-        self, *, key: str, body: bytes, content_type: str, create_only: bool = False,
+        self,
+        *,
+        key: str,
+        body: bytes,
+        content_type: str,
+        create_only: bool = False,
+        minimum_retention_until: Optional[datetime] = None,
     ) -> Dict[str, Any]:
         put_kwargs: Dict[str, Any] = {
             "Bucket": self.bucket,
@@ -193,12 +199,21 @@ class S3ObjectLockMirror(StorageMirror):
             put_kwargs["ObjectLockMode"] = self.object_lock_mode
         if self.retention_days and self.retention_days > 0:
             retain_until = datetime.now(timezone.utc) + timedelta(days=self.retention_days)
+            if create_only:
+                retain_until = retain_until.replace(microsecond=0)
+            if minimum_retention_until is not None:
+                retain_until = max(retain_until, minimum_retention_until)
             put_kwargs["ObjectLockRetainUntilDate"] = retain_until
         client = self.s3_client
         if not create_only:
             return client.put_object(**put_kwargs)
         try:
-            return client.put_object(**put_kwargs, IfNoneMatch="*", ChecksumAlgorithm="SHA256")
+            response = client.put_object(**put_kwargs, IfNoneMatch="*", ChecksumAlgorithm="SHA256")
+            return {
+                **response,
+                "ObjectLockMode": put_kwargs.get("ObjectLockMode"),
+                "ObjectLockRetainUntilDate": put_kwargs.get("ObjectLockRetainUntilDate"),
+            }
         except Exception as exc:
             response = getattr(exc, "response", {})
             if response.get("ResponseMetadata", {}).get("HTTPStatusCode") != 412:
@@ -207,6 +222,20 @@ class S3ObjectLockMirror(StorageMirror):
         with closing(existing["Body"]) as stream:
             if stream.read(len(body) + 1) != body:
                 raise ValueError("S3 publication object differs from the retained bytes")
+        if self.object_lock_mode and existing.get("ObjectLockMode") != self.object_lock_mode:
+            raise ValueError("S3 publication object has a different Object Lock mode")
+        if self.object_lock_mode or minimum_retention_until is not None:
+            retained_until = existing.get("ObjectLockRetainUntilDate")
+            if (
+                not isinstance(retained_until, datetime)
+                or retained_until.utcoffset() is None
+                or retained_until <= datetime.now(timezone.utc)
+                or (
+                    minimum_retention_until is not None
+                    and retained_until < minimum_retention_until
+                )
+            ):
+                raise ValueError("S3 publication object has insufficient Object Lock retention")
         return existing
 
     def _append_sealed_segment(self, line: str) -> Dict[str, Any]:
@@ -291,17 +320,27 @@ class S3ObjectLockMirror(StorageMirror):
             retain_until_date = retain_until.isoformat().replace("+00:00", "Z")
 
         try:
+            minimum_retention_until = None
+            if create_only and self.retention_days and self.retention_days > 0:
+                signed_at = datetime.fromisoformat(entries[0]["timestamp"])
+                if signed_at.utcoffset() is None:
+                    raise ValueError("Resume record timestamp must include a UTC offset")
+                minimum_retention_until = signed_at.replace(microsecond=0) + timedelta(
+                    days=self.retention_days,
+                )
             segment_response = self._put_object(
                 key=segment_key,
                 body=segment_payload.encode("utf-8"),
                 content_type="application/x-ndjson",
                 create_only=create_only,
+                minimum_retention_until=minimum_retention_until,
             )
             manifest_response = self._put_object(
                 key=manifest_key,
                 body=manifest_payload,
                 content_type="application/json",
                 create_only=create_only,
+                minimum_retention_until=minimum_retention_until,
             )
         except Exception as exc:  # noqa: BLE001
             return {
@@ -311,6 +350,16 @@ class S3ObjectLockMirror(StorageMirror):
                 "bucket": self.bucket,
                 "error": f"{exc.__class__.__name__}: {exc}",
             }
+
+        if create_only:
+            segment_until = segment_response.get("ObjectLockRetainUntilDate")
+            manifest_until = manifest_response.get("ObjectLockRetainUntilDate")
+            retain_until_date = (
+                min(segment_until, manifest_until).astimezone(timezone.utc)
+                .isoformat().replace("+00:00", "Z")
+                if segment_until and manifest_until and (self.object_lock_mode or minimum_retention_until)
+                else None
+            )
 
         return {
             "configured": True,

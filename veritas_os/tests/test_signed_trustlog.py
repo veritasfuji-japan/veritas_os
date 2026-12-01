@@ -221,6 +221,7 @@ def test_resume_publisher_retries_required_local_mirror_without_duplicates(monke
 @pytest.mark.parametrize("fail_manifest", [False, True])
 def test_resume_publisher_waits_for_s3_segment_and_manifest(monkeypatch, tmp_path, fail_manifest):
     from contextlib import nullcontext
+    from datetime import timedelta
     from io import BytesIO
     from unittest.mock import Mock
 
@@ -246,13 +247,17 @@ def test_resume_publisher_waits_for_s3_segment_and_manifest(monkeypatch, tmp_pat
         {"kind": "governance.bind_receipt", "request_id": "fixture-request"},
     ]))
     objects = {}
+    retention = {}
     attempts = []
 
     class AlreadyExists(Exception):
         response = {"ResponseMetadata": {"HTTPStatusCode": 412}}
 
     class FakeS3:
-        def put_object(self, *, Key, Body, IfNoneMatch, ContentType, **_kwargs):
+        def put_object(
+            self, *, Key, Body, IfNoneMatch, ContentType,
+            ObjectLockMode, ObjectLockRetainUntilDate, **_kwargs,
+        ):
             assert IfNoneMatch == "*"
             attempts.append(Key)
             if Key in objects:
@@ -260,11 +265,17 @@ def test_resume_publisher_waits_for_s3_segment_and_manifest(monkeypatch, tmp_pat
             if fail_manifest and ContentType == "application/json":
                 raise OSError("fixture manifest unavailable")
             objects[Key] = Body
+            retention[Key] = {
+                "ObjectLockMode": ObjectLockMode,
+                "ObjectLockRetainUntilDate": ObjectLockRetainUntilDate,
+            }
             return {"VersionId": "fixture-version"}
 
         def get_object(self, *, Bucket, Key):
             assert Bucket == "fixture-bucket"
-            return {"Body": BytesIO(objects[Key]), "VersionId": "fixture-version"}
+            return {
+                "Body": BytesIO(objects[Key]), "VersionId": "fixture-version", **retention[Key],
+            }
 
     def build_mirror(**_kwargs):
         return S3ObjectLockMirror(
@@ -272,6 +283,8 @@ def test_resume_publisher_waits_for_s3_segment_and_manifest(monkeypatch, tmp_pat
             prefix="audit",
             mirror_mode="sealed_segments",
             segment_max_entries=100,
+            object_lock_mode="COMPLIANCE",
+            retention_days=30,
             s3_client=FakeS3(),
         )
 
@@ -331,6 +344,28 @@ def test_resume_publisher_waits_for_s3_segment_and_manifest(monkeypatch, tmp_pat
     assert statements[-2:] == ["published", "published"]
     assert objects == before
     assert signed.read_bytes() == ledger
+
+    # The outbox must wait if either object has insufficient or unverifiable retention.
+    segment_key = next(key for key in objects if key.endswith(".jsonl"))
+    manifest_key = next(key for key in objects if key.endswith(".json"))
+    for key, field, value in (
+        (segment_key, "ObjectLockMode", "GOVERNANCE"),
+        (manifest_key, "ObjectLockRetainUntilDate", None),
+        (
+            manifest_key,
+            "ObjectLockRetainUntilDate",
+            retention[manifest_key]["ObjectLockRetainUntilDate"] - timedelta(days=1),
+        ),
+    ):
+        original = retention[key][field]
+        retention[key][field] = value
+        assert shared_halt_audit.publish_next_resume_audit()
+        assert statements[-1] == "retry"
+        retention[key][field] = original
+
+    assert shared_halt_audit.publish_next_resume_audit()
+    assert statements[-1] == "published"
+    assert objects == before
 
     # Conflicting bytes at a publication identity must remain unpublished.
     segment_key = next(key for key in objects if key.endswith(".jsonl"))
