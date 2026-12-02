@@ -19,8 +19,8 @@ def upgrade() -> None:
             deployment_policy_digest text NOT NULL
                 CHECK (deployment_policy_digest ~ '^[0-9a-f]{64}$'),
             attempt_id uuid NOT NULL UNIQUE,
-            approved_request_reference text NOT NULL
-                CHECK (approved_request_reference ~ '^keycloak-client-role-grant:v1:sha256:[0-9a-f]{64}$'),
+            request_reference text NOT NULL
+                CHECK (request_reference ~ '^keycloak-client-role-grant:v1:sha256:[0-9a-f]{64}$'),
             association_digest text NOT NULL
                 CHECK (association_digest ~ '^[0-9a-f]{64}$')
         )
