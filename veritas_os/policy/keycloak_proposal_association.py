@@ -169,3 +169,32 @@ async def get_keycloak_proposal_association(
         raise
     except Exception:
         raise KeycloakProposalAssociationError("KPA_READ_FAILED") from None
+
+
+async def require_keycloak_proposal_association(
+    *, event_id: str, attempt_id: str, deployment: KeycloakLabDeployment,
+    request_reference: str,
+) -> KeycloakProposalAssociation:
+    """Read durable association and require the exact deployment-bound request.
+
+    This is a preparation/execution prerequisite, not a grant. A trusted
+    caller must independently verify authority and approval. No caller-supplied
+    association object or proposal receipt can substitute for the database row.
+    """
+    binding = build_keycloak_role_grant_binding(
+        target=deployment.target, event_id=event_id, attempt_id=attempt_id,
+        deployment_policy_digest=deployment.digest(),
+    )
+    record = await get_keycloak_proposal_association(
+        binding.business_event_key, deployment=deployment,
+    )
+    if record is None:
+        raise KeycloakProposalAssociationError("KPA_ASSOCIATION_REQUIRED")
+    if (
+        record.event_id != event_id
+        or record.attempt_id != attempt_id
+        or record.request_reference != request_reference
+        or binding.reference != request_reference
+    ):
+        raise KeycloakProposalAssociationError("KPA_ASSOCIATION_REQUEST_MISMATCH")
+    return record

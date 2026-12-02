@@ -1254,6 +1254,7 @@ async def lab_db_pool(monkeypatch):
         "reader_isolation",
         "proposal_boundary",
         "proposal_association",
+        "mandatory_association",
         pytest.param(
             "proposal_ipc",
             marks=pytest.mark.skipif(
@@ -1401,6 +1402,9 @@ async def test_keycloak_lab_executor_https_boundary(
                 "keycloak:role-grant",
             )
 
+            if scenario == "mandatory_association":
+                deployment = replace(deployment, require_proposal_association=True)
+
             def issue(directory, *, deployment=deployment, event_id=event_id, attempt_id=None):
                 attempt_id = attempt_id or str(uuid4())
                 binding = build_keycloak_role_grant_binding(
@@ -1438,7 +1442,7 @@ async def test_keycloak_lab_executor_https_boundary(
                 return attempt_id, binding, artifact, inputs
 
             association = None
-            if scenario == "proposal_association":
+            if scenario in ("proposal_association", "mandatory_association"):
                 from veritas_os.policy.keycloak_proposal_association import (
                     KeycloakProposalAssociationError,
                     associate_keycloak_proposal,
@@ -1664,7 +1668,110 @@ async def test_keycloak_lab_executor_https_boundary(
                         ),
                         403,
                     )
-            if scenario == "proposal_association":
+            if scenario == "mandatory_association":
+                from veritas_os.policy.keycloak_proposal_association import (
+                    require_keycloak_proposal_association,
+                )
+
+                assert association is not None
+                bridge = KeycloakBridge(upstream, keycloak, None)
+                store = PostgresAtomicAuthorizationConsumptionStore()
+                gate_args = dict(
+                    event_id=event_id, attempt_id=association.attempt_id,
+                    deployment=deployment, request_reference=association.request_reference,
+                )
+                assert await require_keycloak_proposal_association(**gate_args) == association
+                with pytest.raises(KeycloakProposalAssociationError, match="KPA_ASSOCIATION_REQUEST_MISMATCH"):
+                    await require_keycloak_proposal_association(
+                        **{**gate_args, "request_reference": "invalid"},
+                    )
+                with pytest.raises(KeycloakProposalAssociationError, match="KPA_ASSOCIATION_REQUEST_MISMATCH"):
+                    await require_keycloak_proposal_association(
+                        **{**gate_args, "attempt_id": str(uuid4())},
+                    )
+                legacy = replace(deployment, require_proposal_association=False)
+                assert legacy.digest() != deployment.digest()
+                with pytest.raises(KeycloakProposalAssociationError, match="KPA_ASSOCIATION_MISMATCH"):
+                    await require_keycloak_proposal_association(
+                        **{**gate_args, "deployment": legacy},
+                    )
+                with pytest.raises(KeycloakProposalAssociationError, match="KPA_ASSOCIATION_REQUIRED"):
+                    await require_keycloak_proposal_association(
+                        **{**gate_args, "event_id": f"other-{uuid4()}"},
+                    )
+
+                # Valid independent signatures must not bypass an absent row.
+                other_event = f"unassociated-{uuid4()}"
+                missing = issue(tmp_path / "unassociated", event_id=other_event)
+                wrong = issue(tmp_path / "wrong-attempt")
+                for issued, trusted_event in ((missing, other_event), (wrong, event_id)):
+                    sender, inputs = wiring(issued, event_id=trusted_event)
+                    with pytest.raises(module.KeycloakLabExecutionError, match="KGR_LAB_EXECUTION_STOPPED"):
+                        await sender.execute(**inputs)
+                    assert await store.get(issued[2].authorization_id) is None
+
+                # A signed request for the mandatory profile cannot be used
+                # with the legacy profile whose deployment digest differs.
+                sender, inputs = wiring(first, deployment=legacy)
+                with pytest.raises(module.KeycloakLabExecutionError, match="KGR_LAB_EXECUTION_STOPPED"):
+                    await sender.execute(**inputs)
+                assert await store.get(first[2].authorization_id) is None
+
+                pool = await get_pool()
+                async with pool.connection() as conn:
+                    await conn.execute(
+                        "UPDATE public.bind_keycloak_proposal_associations "
+                        "SET association_digest = %s WHERE business_event_key = %s",
+                        ("0" * 64, association.business_event_key),
+                    )
+                try:
+                    with pytest.raises(module.KeycloakLabExecutionError, match="KGR_LAB_EXECUTION_STOPPED"):
+                        await executor.execute(**args)
+                    assert await store.get(first[2].authorization_id) is None
+                finally:
+                    async with pool.connection() as conn:
+                        await conn.execute(
+                            "UPDATE public.bind_keycloak_proposal_associations "
+                            "SET association_digest = %s WHERE business_event_key = %s",
+                            (association.association_digest, association.business_event_key),
+                        )
+                assert posts == [] and received_requests == []
+                assert await bridge.mappings() == []
+                assert await bridge.audit_events(require_available=True) == []
+                result = await executor.execute(**args)
+                assert result is not None and result.observation == "HTTP_204_UNVERIFIED"
+                assert posts == [first[1].body] and len(received_requests) == 1
+                assert len(await bridge.audit_events(require_available=True)) == 1
+                effect = await PostgresAtomicEffectStateStore().get(result.operation_id)
+                assert effect is not None
+                evidence = await _read_durable_grant(
+                    effect.operation_id, effect.record_hash, keycloak, lab_deployment=deployment,
+                )
+                assert evidence["grant_events"] == 1
+                assert evidence["recovery_post_requests"] == 0
+                assert evidence["confirmation_hash"] is not None
+                directory = os.getenv("VERITAS_KEYCLOAK_WORKER_EVIDENCE_DIR")
+                if directory:
+                    evidence_dir = Path(directory)
+                    evidence_dir.mkdir(parents=True, exist_ok=True)
+                    (evidence_dir / "mandatory_association.json").write_text(
+                        json.dumps({
+                            "tested_sha": subprocess.check_output(
+                                ["git", "rev-parse", "HEAD"], text=True,
+                            ).strip(),
+                            "scenario": scenario,
+                            "profile_digest_bound": True,
+                            "gate_negative_cases": 4,
+                            "signed_executor_negative_cases": 4,
+                            "negative_authorizations_unconsumed": True,
+                            "negative_posts": 0, "negative_grant_events": 0,
+                            "governed_posts": len(posts),
+                            "grant_events": evidence["grant_events"],
+                            "recovery_posts": evidence["recovery_post_requests"],
+                            "confirmation_hash": evidence["confirmation_hash"],
+                        }, indent=2) + "\n", encoding="utf-8",
+                    )
+            elif scenario == "proposal_association":
                 assert association is not None
                 bridge = KeycloakBridge(upstream, keycloak, None)
                 store = PostgresAtomicAuthorizationConsumptionStore()
@@ -2993,6 +3100,7 @@ print(json.dumps({"blocked": blocked, "uid": os.getuid(), "gid": os.getgid(),
                 "proposal_boundary": 1,
                 "proposal_ipc": 1,
                 "proposal_association": 1,
+                "mandatory_association": 1,
                 "agent_network_none": 1,
                 "lost_response": 1,
                 "restore_after_grant": 1,
