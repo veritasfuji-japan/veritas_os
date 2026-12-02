@@ -1875,7 +1875,84 @@ async def test_keycloak_lab_executor_https_boundary(
                 assert posts == [] and received_requests == []
                 assert await bridge.mappings() == []
                 assert await bridge.audit_events(require_available=True) == []
-                result = await executor.execute(**args)
+                # Mutation after the outer checks, before reservation, must
+                # fail at the actual locked reservation transaction.
+                from veritas_os.policy import keycloak_issuance_claim as issuance
+                from psycopg.errors import LockNotAvailable
+
+                late_event = f"late-{uuid4()}"
+                late_association = await associate_keycloak_proposal(
+                    receipt=ProposalIPCReceipt("PROPOSAL_ONLY", str(uuid4())),
+                    event_id=late_event, deployment=deployment,
+                )
+                assert late_association is not None
+                late_attempt, late_binding, late_prepared = issue(
+                    tmp_path / "late-mutation", event_id=late_event,
+                    attempt_id=late_association.attempt_id, prepare_only=True,
+                )
+                late_artifact = await claim(
+                    event=late_event, attempt=late_attempt,
+                    prepared=late_prepared, signer=late_prepared[2],
+                )
+                late_sender, late_args = wiring(
+                    (late_attempt, late_binding, late_artifact, late_prepared[1]),
+                    event_id=late_event,
+                )
+                original_commit = module.reserve_and_commit_keycloak_dispatch
+
+                async def mutate_before_reserve(**kwargs):
+                    async with pool.connection() as conn:
+                        await conn.execute(
+                            "UPDATE public.bind_keycloak_issuance_claims "
+                            "SET signature_digest = %s WHERE business_event_key = %s",
+                            ("0" * 64, late_association.business_event_key),
+                        )
+                    return await original_commit(**kwargs)
+
+                with pytest.MonkeyPatch.context() as patch:
+                    patch.setattr(module, "reserve_and_commit_keycloak_dispatch", mutate_before_reserve)
+                    with pytest.raises(module.KeycloakLabExecutionError):
+                        await late_sender.execute(**late_args)
+                assert await store.get(late_artifact.authorization_id) is not None
+                async with pool.connection() as conn:
+                    cursor = await conn.execute(
+                        "SELECT count(*) FROM bind_sandbox_dispatch_order WHERE authorization_id = %s",
+                        (late_artifact.authorization_id,),
+                    )
+                    assert await cursor.fetchone() == (0,)
+                    cursor = await conn.execute(
+                        "SELECT count(*) FROM bind_effect_states WHERE authorization_id = %s",
+                        (late_artifact.authorization_id,),
+                    )
+                    assert await cursor.fetchone() == (0,)
+                assert posts == [] and received_requests == []
+                assert await bridge.audit_events(require_available=True) == []
+
+                # Real concurrent transactions must be unable to update either
+                # locked row before the reservation/ordering transaction ends.
+                original_lock = issuance._lock_keycloak_issued_authorization
+                lock_checks = []
+
+                async def probe_locked_rows(conn, **kwargs):
+                    await original_lock(conn, **kwargs)
+                    for table in (
+                        "bind_keycloak_proposal_associations",
+                        "bind_keycloak_issuance_claims",
+                    ):
+                        with pytest.raises(LockNotAvailable):
+                            async with pool.connection() as competing:
+                                await competing.execute("SET LOCAL lock_timeout = '250ms'")
+                                await competing.execute(
+                                    f"UPDATE public.{table} SET association_digest = association_digest "
+                                    "WHERE business_event_key = %s",
+                                    (association.business_event_key,),
+                                )
+                        lock_checks.append(table)
+
+                with pytest.MonkeyPatch.context() as patch:
+                    patch.setattr(issuance, "_lock_keycloak_issued_authorization", probe_locked_rows)
+                    result = await executor.execute(**args)
+                assert len(lock_checks) == 4
                 assert result is not None and result.observation == "HTTP_204_UNVERIFIED"
                 assert posts == [first[1].body] and len(received_requests) == 1
                 assert len(await bridge.audit_events(require_available=True)) == 1
@@ -1899,6 +1976,8 @@ async def test_keycloak_lab_executor_https_boundary(
                             "scenario": scenario,
                             "rejected": rejected,
                             "negative_authorizations_unconsumed": True,
+                            "late_mutation_consumed_no_reservation": True,
+                            "locked_row_update_rejections": len(lock_checks),
                             "negative_posts": 0, "negative_grant_events": 0,
                             "governed_posts": len(posts),
                             "grant_events": evidence["grant_events"],
