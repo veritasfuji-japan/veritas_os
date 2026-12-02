@@ -56,10 +56,12 @@ class KeycloakLabDeployment:
     mapping_reader_client: str
     writer_reference_id: str
     writer_scope: str
+    require_proposal_association: bool = False
 
     def __post_init__(self) -> None:
         if (
-            type(self.target) is not KeycloakRoleGrantTarget
+            type(self.require_proposal_association) is not bool
+            or type(self.target) is not KeycloakRoleGrantTarget
             or type(self.target.realm_name) is not str
             or not self.target.realm_name.startswith("veritas-rehearsal-")
             or type(self.target.origin) is not str
@@ -95,6 +97,9 @@ class KeycloakLabDeployment:
     def digest(self) -> str:
         """Bind the local TLS peer, target and distinct credential identities."""
         policy = asdict(self)
+        # Preserve historical lab digests; the new profile is explicitly bound.
+        if not self.require_proposal_association:
+            del policy["require_proposal_association"]
         policy["ca_pem"] = sha256_hex(self.ca_pem.encode("ascii"))
         return sha256_of_canonical_json(
             {"profile": "keycloak-loopback-lab/v1", **policy}
