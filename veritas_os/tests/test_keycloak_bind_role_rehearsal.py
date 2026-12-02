@@ -1949,6 +1949,120 @@ async def test_keycloak_lab_executor_https_boundary(
                                 )
                         lock_checks.append(table)
 
+                # Verify independently authenticated, unprivileged database
+                # principals in the disposable database. This is a capability
+                # probe, not yet a split-process production deployment.
+                from psycopg import AsyncConnection, sql
+                from psycopg.errors import InsufficientPrivilege
+                from veritas_os.storage.db import build_conninfo
+
+                roles = {
+                    name: f"kc_probe_{name}_{uuid4().hex[:12]}"
+                    for name in ("association", "issuer", "executor", "reader")
+                }
+                passwords = {name: token_urlsafe(32) for name in roles}
+                created_roles = []
+                principal_denials = []
+                principal_reads = []
+                try:
+                    async with pool.connection() as conn:
+                        for name, role in roles.items():
+                            await conn.execute(sql.SQL(
+                                "CREATE ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
+                                "NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD {}"
+                            ).format(sql.Identifier(role), sql.Literal(passwords[name])))
+                            created_roles.append(role)
+                            await conn.execute(sql.SQL(
+                                "GRANT USAGE ON SCHEMA public TO {}"
+                            ).format(sql.Identifier(role)))
+                        grants = (
+                            ("association", "SELECT, INSERT", "bind_keycloak_proposal_associations"),
+                            ("issuer", "SELECT", "bind_keycloak_proposal_associations"),
+                            ("issuer", "SELECT, INSERT", "bind_keycloak_issuance_claims"),
+                            ("issuer", "UPDATE (state, signature_digest)", "bind_keycloak_issuance_claims"),
+                            ("executor", "SELECT", "bind_keycloak_proposal_associations"),
+                            ("executor", "SELECT", "bind_keycloak_issuance_claims"),
+                            ("reader", "SELECT", "bind_keycloak_proposal_associations"),
+                            ("reader", "SELECT", "bind_keycloak_issuance_claims"),
+                        )
+                        for name, privileges, table in grants:
+                            await conn.execute(sql.SQL("GRANT {} ON public.{} TO {}").format(
+                                sql.SQL(privileges), sql.Identifier(table), sql.Identifier(roles[name]),
+                            ))
+                        await conn.execute(sql.SQL(
+                            "GRANT EXECUTE ON FUNCTION public.lock_keycloak_issuance_lineage(text) TO {}"
+                        ).format(sql.Identifier(roles["executor"])))
+
+                    async def principal_connection(name):
+                        return await AsyncConnection.connect(
+                            build_conninfo(), user=roles[name], password=passwords[name],
+                        )
+
+                    for name in roles:
+                        async with await principal_connection(name) as conn:
+                            cursor = await conn.execute(
+                                "SELECT session_user, current_user, rolsuper, rolcreaterole, "
+                                "rolcreatedb, rolreplication, rolbypassrls FROM pg_catalog.pg_roles "
+                                "WHERE rolname = current_user"
+                            )
+                            assert await cursor.fetchone() == (
+                                roles[name], roles[name], False, False, False, False, False,
+                            )
+                            cursor = await conn.execute(
+                                "SELECT count(*) FROM public.bind_keycloak_proposal_associations "
+                                "WHERE business_event_key = %s", (association.business_event_key,),
+                            )
+                            assert await cursor.fetchone() == (1,)
+                            principal_reads.append(name)
+
+                    # Existing real rows, not empty-table privilege probes.
+                    # Every statement is a real SQL operation with a distinct
+                    # authenticated login, and must fail with SQLSTATE 42501.
+                    denials = (
+                        ("association", "issue", "UPDATE public.bind_keycloak_issuance_claims SET state = state"),
+                        ("association", "rewrite_association", "UPDATE public.bind_keycloak_proposal_associations SET association_digest = association_digest"),
+                        ("issuer", "rewrite_association", "UPDATE public.bind_keycloak_proposal_associations SET association_digest = association_digest"),
+                        ("issuer", "rewrite_authorization_id", "UPDATE public.bind_keycloak_issuance_claims SET authorization_id = authorization_id"),
+                        ("issuer", "reserve", "INSERT INTO public.bind_sandbox_dispatch_order (authorization_id, resolution) VALUES ('probe', 'RESERVED')"),
+                        ("executor", "rewrite_association", "UPDATE public.bind_keycloak_proposal_associations SET association_digest = association_digest"),
+                        ("executor", "rewrite_issuance", "UPDATE public.bind_keycloak_issuance_claims SET signature_digest = signature_digest"),
+                        ("executor", "direct_row_lock", "SELECT * FROM public.bind_keycloak_issuance_claims FOR UPDATE"),
+                        ("executor", "delete_issuance", "DELETE FROM public.bind_keycloak_issuance_claims"),
+                        ("reader", "rewrite_issuance", "UPDATE public.bind_keycloak_issuance_claims SET state = state"),
+                        ("reader", "reserve", "INSERT INTO public.bind_sandbox_dispatch_order (authorization_id, resolution) VALUES ('probe', 'RESERVED')"),
+                        ("reader", "lock_function", "SELECT * FROM public.lock_keycloak_issuance_lineage('probe')"),
+                    )
+                    for name, label, statement in denials:
+                        with pytest.raises(InsufficientPrivilege) as denied:
+                            async with await principal_connection(name) as conn:
+                                await conn.execute(statement)
+                        assert denied.value.sqlstate == "42501"
+                        principal_denials.append(f"{name}:{label}")
+                    for name in roles:
+                        with pytest.raises(InsufficientPrivilege):
+                            async with await principal_connection(name) as conn:
+                                await conn.execute(sql.SQL("SET ROLE {}").format(
+                                    sql.Identifier("veritas"),
+                                ))
+                        principal_denials.append(f"{name}:set_owner_role")
+
+                    # The restricted executor can still take the real row
+                    # locks via the narrowly scoped SECURITY DEFINER function.
+                    async with await principal_connection("executor") as conn:
+                        await probe_locked_rows(
+                            conn, event_id=event_id, attempt_id=association.attempt_id,
+                            deployment=deployment, verified=first[2],
+                        )
+                    assert len(lock_checks) == 2
+                    lock_checks.clear()
+                finally:
+                    async with pool.connection() as conn:
+                        for role in created_roles:
+                            await conn.execute(sql.SQL("DROP OWNED BY {}").format(sql.Identifier(role)))
+                            await conn.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))
+
+                assert len(principal_denials) == 16
+                assert len(principal_reads) == 4
                 with pytest.MonkeyPatch.context() as patch:
                     patch.setattr(issuance, "_lock_keycloak_issued_authorization", probe_locked_rows)
                     result = await executor.execute(**args)
@@ -1978,6 +2092,9 @@ async def test_keycloak_lab_executor_https_boundary(
                             "negative_authorizations_unconsumed": True,
                             "late_mutation_consumed_no_reservation": True,
                             "locked_row_update_rejections": len(lock_checks),
+                            "db_principal_denials": principal_denials,
+                            "db_principal_reads": principal_reads,
+                            "restricted_executor_lock_verified": True,
                             "negative_posts": 0, "negative_grant_events": 0,
                             "governed_posts": len(posts),
                             "grant_events": evidence["grant_events"],
