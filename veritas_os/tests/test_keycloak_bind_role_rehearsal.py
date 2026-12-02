@@ -1236,6 +1236,7 @@ async def lab_db_pool(monkeypatch):
         ),
         "lost_commit",
         "contention",
+        "same_authorization_32_consumers",
         "substituted",
         "slow_recheck",
         "risk_expires",
@@ -1850,6 +1851,183 @@ async def test_keycloak_lab_executor_https_boundary(
             elif scenario == "substituted":
                 with pytest.raises(module.KeycloakLabExecutionError):
                     await executor.execute(**(args | {"attempt_id": str(uuid4())}))
+            elif scenario == "same_authorization_32_consumers":
+                from veritas_os.storage import db
+
+                bridge = KeycloakBridge(upstream, keycloak, None)
+                assert await bridge.audit_events(require_available=True) == []
+                assert await bridge.mappings() == []
+                authorization_id = args["authorization"].authorization_id
+                store = PostgresAtomicAuthorizationConsumptionStore()
+                assert await store.get(authorization_id) is None
+
+                # Separate executors share one signed authorization and attempt,
+                # not 32 independently issued authorizations for one event.
+                contenders = [wiring(first) for _ in range(32)]
+                ready = asyncio.Event()
+                release = asyncio.Event()
+                waiting = 0
+
+                async def contend(sender, inputs):
+                    nonlocal waiting
+                    waiting += 1
+                    if waiting == len(contenders):
+                        ready.set()
+                    await release.wait()
+                    return await sender.execute(**inputs)
+
+                # Separate CPU-heavy signature/context verification from the
+                # database race. The real store is called unmodified after all
+                # 32 contenders reach its boundary. No pool-size override.
+                loop = asyncio.get_running_loop()
+                store_ready = asyncio.Event()
+                store_release = asyncio.Event()
+                entered = 0
+                store_results = []
+                store_durations = []
+                real_consume = PostgresAtomicAuthorizationConsumptionStore.consume_once
+                pool = await db.get_pool()
+
+                async def synchronized_consume(self, record):
+                    nonlocal entered
+                    assert record.live_adapter_bind_authorization_id == authorization_id
+                    entered += 1
+                    if entered == len(contenders):
+                        store_ready.set()
+                    await store_release.wait()
+                    started = loop.time()
+                    try:
+                        result = await real_consume(self, record)
+                        store_results.append(result)
+                        return result
+                    finally:
+                        store_durations.append(loop.time() - started)
+
+                def diagnostic():
+                    return (
+                        f"entered={entered}, store_completed={len(store_results)}, "
+                        f"pool_stats={pool.get_stats()}, "
+                        f"store_max_seconds={max(store_durations, default=0):.3f}"
+                    )
+
+                with monkeypatch.context() as race_patch:
+                    race_patch.setattr(
+                        PostgresAtomicAuthorizationConsumptionStore,
+                        "consume_once", synchronized_consume,
+                    )
+                    tasks = [asyncio.create_task(contend(*item)) for item in contenders]
+                    try:
+                        await asyncio.wait_for(ready.wait(), timeout=10)
+                        verification_started = loop.time()
+                        release.set()
+                        try:
+                            await asyncio.wait_for(store_ready.wait(), timeout=120)
+                        except TimeoutError:
+                            completed = [
+                                type(task.exception()).__name__
+                                for task in tasks
+                                if task.done() and not task.cancelled()
+                            ]
+                            pytest.fail(
+                                "Not all contenders reached the store boundary: "
+                                f"{diagnostic()}, completed={completed}, "
+                                f"verification_seconds={loop.time() - verification_started:.3f}"
+                            )
+                        verification_seconds = loop.time() - verification_started
+                        race_started = loop.time()
+                        store_release.set()
+                        try:
+                            results = await asyncio.wait_for(
+                                asyncio.gather(*tasks, return_exceptions=True), timeout=60
+                            )
+                        except TimeoutError:
+                            pytest.fail(
+                                "Database race/dispatch exceeded 60 seconds: "
+                                f"{diagnostic()}, verification_seconds={verification_seconds:.3f}"
+                            )
+                        race_seconds = loop.time() - race_started
+                    finally:
+                        for task in tasks:
+                            if not task.done():
+                                task.cancel()
+                        await asyncio.gather(*tasks, return_exceptions=True)
+
+                assert entered == 32
+                assert len(store_results) == 32, diagnostic()
+                assert store_results.count(True) == 1, diagnostic()
+                assert store_results.count(False) == 31, diagnostic()
+                assert len(store_durations) == 32
+
+                winners = [
+                    result for result in results
+                    if isinstance(result, module.KeycloakLabDispatchObservation)
+                ]
+                losers = [
+                    result for result in results
+                    if isinstance(result, module.KeycloakLabExecutionError)
+                    and result.reason == "ALREADY_CONSUMED"
+                ]
+                assert len(winners) == 1
+                assert len(losers) == 31
+                assert winners[0].observation == "HTTP_204_UNVERIFIED"
+                assert posts == [first[1].body]
+                consumption = await store.get(authorization_id)
+                assert consumption is not None
+                pool = await db.get_pool()
+                async with pool.connection() as conn:
+                    cursor = await conn.execute(
+                        "SELECT count(*) FROM bind_authorization_consumptions "
+                        "WHERE authorization_id = %s", (authorization_id,),
+                    )
+                    assert await cursor.fetchone() == (1,)
+
+                effect = await PostgresAtomicEffectStateStore().get(winners[0].operation_id)
+                assert effect is not None
+                assert effect.state == execution.EffectExecutionState.EFFECT_UNKNOWN
+                evidence = await _read_durable_grant(
+                    effect.operation_id, effect.record_hash, keycloak,
+                    lab_deployment=deployment,
+                )
+                assert evidence["grant_events"] == 1
+                assert evidence["recovery_post_requests"] == 0
+                assert evidence["confirmation_hash"] is not None
+                events = await bridge.audit_events(require_available=True)
+                assert len(events) == 1
+                assert events[0]["authDetails"]["userId"] == keycloak["writer_user"]
+                assert events[0]["operationType"] == "CREATE"
+                assert events[0]["resourceType"] == "CLIENT_ROLE_MAPPING"
+                assert await bridge.mappings() == [
+                    {key: keycloak["role"][key] for key in ("id", "name")}
+                ]
+                assert posts == [first[1].body]
+                assert await store.get(authorization_id) == consumption
+                directory = os.getenv("VERITAS_KEYCLOAK_WORKER_EVIDENCE_DIR")
+                if directory:
+                    evidence_dir = Path(directory)
+                    evidence_dir.mkdir(parents=True, exist_ok=True)
+                    (evidence_dir / "same_authorization_32_consumers.json").write_text(
+                        json.dumps({
+                            "tested_sha": subprocess.check_output(
+                                ["git", "rev-parse", "HEAD"], text=True
+                            ).strip(),
+                            "scenario": scenario,
+                            "contenders": entered,
+                            "consumption_success": store_results.count(True),
+                            "consumption_rejected": store_results.count(False),
+                            "explicit_already_consumed": len(losers),
+                            "durable_consumption_rows": 1,
+                            "posts": len(posts),
+                            "grant_events": len(events),
+                            "role_mapping_verified": True,
+                            "recovery_posts": evidence["recovery_post_requests"],
+                            "confirmation_hash": evidence["confirmation_hash"],
+                            "verification_seconds": verification_seconds,
+                            "race_seconds": race_seconds,
+                            "store_max_seconds": max(store_durations),
+                            "pool_stats": pool.get_stats(),
+                            "synchronized_store_boundary": True,
+                        }, indent=2) + "\n", encoding="utf-8",
+                    )
             elif scenario == "contention":
                 another, other_args = wiring(second)
                 results = await asyncio.gather(
@@ -1893,6 +2071,7 @@ async def test_keycloak_lab_executor_https_boundary(
 
             expected_posts = {
                 "contention": 1,
+                "same_authorization_32_consumers": 1,
                 "lost_response": 1,
                 "restore_after_grant": 1,
                 "restore_then_resume": 2,
