@@ -593,6 +593,7 @@ class PostgresAtomicEffectStateStore:
 
     async def reserve_dispatch_intent(
         self, record: EffectStateRecord, *, business_event_key: str, keycloak_intent: dict[str, Any],
+        issuance_lock_inputs: dict[str, Any] | None = None,
     ) -> bool:
         """Commit a durable unknown outcome and its reservation in one insert.
 
@@ -611,6 +612,7 @@ class PostgresAtomicEffectStateStore:
             raise BindEffectStateError("BES_DISPATCH_INTENT_INVALID")
         return await self._insert_effect_state(
             record, business_event_key=business_event_key, keycloak_intent=keycloak_intent,
+            issuance_lock_inputs=issuance_lock_inputs,
         )
 
     async def _insert_effect_state(
@@ -619,6 +621,7 @@ class PostgresAtomicEffectStateStore:
         *,
         business_event_key: str | None,
         keycloak_intent: dict[str, Any] | None = None,
+        issuance_lock_inputs: dict[str, Any] | None = None,
     ) -> bool:
         try:
             from psycopg.types.json import Jsonb
@@ -682,6 +685,12 @@ class PostgresAtomicEffectStateStore:
                     recovery = await conn.execute(sandbox_restore.RECOVERY_PENDING)
                     if await recovery.fetchone() != (False,):
                         return False
+                    if issuance_lock_inputs is not None:
+                        from veritas_os.policy.keycloak_issuance_claim import (
+                            _lock_keycloak_issued_authorization,
+                        )
+
+                        await _lock_keycloak_issued_authorization(conn, **issuance_lock_inputs)
                     claim = await conn.execute(
                         "INSERT INTO bind_sandbox_dispatch_order (authorization_id, resolution) "
                         "VALUES (%s, %s) ON CONFLICT (authorization_id) DO NOTHING "

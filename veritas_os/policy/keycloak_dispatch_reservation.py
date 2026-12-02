@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Any, Literal, TypedDict, Unpack
+from typing import Any, Literal, NotRequired, TypedDict, Unpack
 
 from pydantic import BaseModel, ConfigDict
 
@@ -18,6 +18,7 @@ from veritas_os.policy.bind_effect_reconciliation import (
 from veritas_os.policy.keycloak_role_grant_binding import (
     ACTION,
     REFERENCE_PREFIX,
+    KeycloakLabDeployment,
     KeycloakRoleGrantBinding,
     KeycloakRoleGrantTarget,
     verify_keycloak_role_grant_binding,
@@ -73,6 +74,7 @@ class KeycloakAuthorizationInputs(TypedDict):
 
 class _KeycloakReservationInputs(KeycloakAuthorizationInputs):
     consumption: AuthorizationConsumptionRecord
+    deployment: NotRequired[KeycloakLabDeployment]
 
 
 def _verify_keycloak_dispatch(
@@ -117,6 +119,7 @@ async def reserve_keycloak_dispatch(
     governance_inputs: RealBindAuthorizationGovernanceInputs,
     trust_inputs: BindAuthorizationTrustInputs,
     consumption: AuthorizationConsumptionRecord,
+    deployment: KeycloakLabDeployment | None = None,
 ) -> EffectStateRecord | None:
     """Reserve only the request and consumption from the verified native grant.
 
@@ -128,6 +131,19 @@ async def reserve_keycloak_dispatch(
         deployment_policy_digest=deployment_policy_digest, authorization=authorization,
         source_inputs=source_inputs, governance_inputs=governance_inputs, trust_inputs=trust_inputs,
     )
+    issuance_lock_inputs = None
+    if deployment is not None:
+        if (
+            type(deployment) is not KeycloakLabDeployment
+            or deployment.target != target
+            or deployment.digest() != deployment_policy_digest
+        ):
+            raise BindEffectStateError("KGR_DEPLOYMENT_MISMATCH")
+        if deployment.require_issuance_claim:
+            issuance_lock_inputs = dict(
+                event_id=event_id, attempt_id=attempt_id,
+                deployment=deployment, verified=verified,
+            )
     _, _, context = _verified_source(
         verified.source_runtime_risk_packet, source_inputs, governance_inputs,
     )
@@ -166,6 +182,7 @@ async def reserve_keycloak_dispatch(
     if await PostgresAtomicEffectStateStore().reserve_dispatch_intent(
         record, business_event_key=binding.business_event_key,
         keycloak_intent=durable_intent.model_dump(mode="json"),
+        issuance_lock_inputs=issuance_lock_inputs,
     ):
         return record
     return None
@@ -235,6 +252,19 @@ async def reserve_and_commit_keycloak_dispatch(
             recovery = await conn.execute(sandbox_restore.RECOVERY_PENDING)
             if await recovery.fetchone() != (False,):
                 return None
+            deployment = inputs.get("deployment")
+            if deployment is not None and deployment.require_issuance_claim:
+                from veritas_os.policy.keycloak_issuance_claim import (
+                    _lock_keycloak_issued_authorization,
+                )
+
+                verified, _ = _verify_keycloak_dispatch(**{
+                    k: v for k, v in inputs.items() if k not in ("consumption", "deployment")
+                })
+                await _lock_keycloak_issued_authorization(
+                    conn, event_id=inputs["event_id"], attempt_id=inputs["attempt_id"],
+                    deployment=deployment, verified=verified,
+                )
             cursor = await conn.execute(
                 """UPDATE bind_sandbox_dispatch_order
                    SET resolution = %s

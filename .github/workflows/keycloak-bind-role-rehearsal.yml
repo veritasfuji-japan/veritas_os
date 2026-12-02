@@ -608,6 +608,8 @@ jobs:
                   "signature_digest", "association_digest", "read_failure",
               ],
               "negative_authorizations_unconsumed": True,
+              "late_mutation_consumed_no_reservation": True,
+              "locked_row_update_rejections": 4,
               "negative_posts": 0, "negative_grant_events": 0,
               "governed_posts": 1, "grant_events": 1, "recovery_posts": 0,
           }

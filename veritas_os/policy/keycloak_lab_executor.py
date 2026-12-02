@@ -272,6 +272,7 @@ class KeycloakLabExecutor:
         effect = await reserve_and_commit_keycloak_dispatch(
             **request,
             consumption=consumed.consumption_record,
+            deployment=deployment,
         )
         if effect is None:
             return None
