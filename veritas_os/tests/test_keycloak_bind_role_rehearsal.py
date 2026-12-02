@@ -1255,6 +1255,7 @@ async def lab_db_pool(monkeypatch):
         "proposal_boundary",
         "proposal_association",
         "mandatory_association",
+        "atomic_issuance_claim",
         pytest.param(
             "proposal_ipc",
             marks=pytest.mark.skipif(
@@ -1402,10 +1403,10 @@ async def test_keycloak_lab_executor_https_boundary(
                 "keycloak:role-grant",
             )
 
-            if scenario == "mandatory_association":
+            if scenario in ("mandatory_association", "atomic_issuance_claim"):
                 deployment = replace(deployment, require_proposal_association=True)
 
-            def issue(directory, *, deployment=deployment, event_id=event_id, attempt_id=None):
+            def issue(directory, *, deployment=deployment, event_id=event_id, attempt_id=None, prepare_only=False):
                 attempt_id = attempt_id or str(uuid4())
                 binding = build_keycloak_role_grant_binding(
                     target=deployment.target,
@@ -1420,7 +1421,7 @@ async def test_keycloak_lab_executor_https_boundary(
                     action_class=ACTION,
                     human_approval_rules={"required": True, "minimum_approvals": 1},
                 )
-                artifact, inputs = issue_for_action(
+                prepared = issue_for_action(
                     directory,
                     {
                         "intended_action": ACTION,
@@ -1438,11 +1439,15 @@ async def test_keycloak_lab_executor_https_boundary(
                         "credential_reference_id": deployment.writer_reference_id,
                         "credential_scope": deployment.writer_scope,
                     },
+                    prepare_only=prepare_only,
                 )
+                if prepare_only:
+                    return attempt_id, binding, prepared
+                artifact, inputs = prepared
                 return attempt_id, binding, artifact, inputs
 
             association = None
-            if scenario in ("proposal_association", "mandatory_association"):
+            if scenario in ("proposal_association", "mandatory_association", "atomic_issuance_claim"):
                 from veritas_os.policy.keycloak_proposal_association import (
                     KeycloakProposalAssociationError,
                     associate_keycloak_proposal,
@@ -1518,10 +1523,108 @@ async def test_keycloak_lab_executor_https_boundary(
                 assert posts == [] and received_requests == []
                 assert await bridge.mappings() == []
                 assert await bridge.audit_events(require_available=True) == []
-            first = issue(
-                tmp_path / "first",
-                attempt_id=association.attempt_id if association is not None else None,
-            )
+            if scenario == "atomic_issuance_claim":
+                from veritas_os.policy.keycloak_issuance_claim import (
+                    KeycloakIssuanceClaimError,
+                    issue_associated_keycloak_authorization,
+                )
+                assert association is not None
+                attempt, binding, prepared = issue(
+                    tmp_path / "first", attempt_id=association.attempt_id, prepare_only=True,
+                )
+                _, inputs, signer, risk, decision, start, end = prepared
+
+                class CountingSigner:
+                    key_id = signer.key_id
+                    algorithm = signer.algorithm
+                    identity = signer.identity
+                    role = signer.role
+
+                    def __init__(self, delegate, *, fail=False):
+                        self.delegate = delegate
+                        self.calls = 0
+                        self.fail = fail
+
+                    def sign(self, payload):
+                        self.calls += 1
+                        if self.fail:
+                            raise RuntimeError("synthetic signer outcome unknown")
+                        return self.delegate.sign(payload)
+
+                counted = CountingSigner(signer)
+                async def claim(*, event=event_id, attempt=attempt, signer=counted, prepared=prepared):
+                    _, anchors, _, packet, signed_decision, begin, end_at = prepared
+                    return await issue_associated_keycloak_authorization(
+                        packet, signed_decision, begin, end_at,
+                        event_id=event, attempt_id=attempt, deployment=deployment,
+                        **anchors, authorization_issuer_signer=signer,
+                    )
+
+                # No association and wrong attempt must stop before signing.
+                for changes in ({"event": f"missing-{uuid4()}"}, {"attempt": str(uuid4())}):
+                    with pytest.raises(KeycloakProposalAssociationError):
+                        await claim(**changes)
+                assert counted.calls == 0
+
+                outcomes = await asyncio.gather(
+                    *(claim() for _ in range(32)), return_exceptions=True,
+                )
+                issued = [value for value in outcomes if not isinstance(value, BaseException)]
+                denied = [value for value in outcomes if isinstance(value, KeycloakIssuanceClaimError)]
+                assert len(issued) == 1 and len(denied) == 31
+                assert all(str(value) == "KIC_CLAIM_REJECTED" for value in denied)
+                assert counted.calls == 1
+                first = attempt, binding, issued[0], inputs
+                await close_pool()
+                with pytest.raises(KeycloakIssuanceClaimError, match="KIC_CLAIM_REJECTED"):
+                    await claim()
+                assert counted.calls == 1
+
+                failed_event = f"failed-{uuid4()}"
+                failed_association = await associate_keycloak_proposal(
+                    receipt=ProposalIPCReceipt("PROPOSAL_ONLY", str(uuid4())),
+                    event_id=failed_event, deployment=deployment,
+                )
+                assert failed_association is not None
+                _, _, failed_prepared = issue(
+                    tmp_path / "failed-signature", event_id=failed_event,
+                    attempt_id=failed_association.attempt_id, prepare_only=True,
+                )
+                failing = CountingSigner(failed_prepared[2], fail=True)
+                failure_inputs = dict(
+                    event=failed_event, attempt=failed_association.attempt_id,
+                    prepared=failed_prepared, signer=failing,
+                )
+                with pytest.raises(KeycloakIssuanceClaimError, match="KIC_ISSUANCE_FAILED_OR_UNKNOWN"):
+                    await claim(**failure_inputs)
+                assert failing.calls == 1
+                await close_pool()
+                with pytest.raises(KeycloakIssuanceClaimError, match="KIC_CLAIM_REJECTED"):
+                    await claim(**failure_inputs)
+                assert failing.calls == 1
+                pool = await get_pool()
+                async with pool.connection() as conn:
+                    cursor = await conn.execute(
+                        "SELECT state, authorization_id, signature_digest "
+                        "FROM public.bind_keycloak_issuance_claims WHERE business_event_key = %s",
+                        (association.business_event_key,),
+                    )
+                    issued_row = await cursor.fetchone()
+                    assert issued_row[0:2] == ("ISSUED", first[2].authorization_id)
+                    assert issued_row[2] is not None
+                    cursor = await conn.execute(
+                        "SELECT state, signature_digest FROM public.bind_keycloak_issuance_claims "
+                        "WHERE business_event_key = %s", (failed_association.business_event_key,),
+                    )
+                    assert await cursor.fetchone() == ("CLAIMED_UNKNOWN", None)
+                assert posts == [] and received_requests == []
+                assert await bridge.mappings() == []
+                assert await bridge.audit_events(require_available=True) == []
+            else:
+                first = issue(
+                    tmp_path / "first",
+                    attempt_id=association.attempt_id if association is not None else None,
+                )
             if association is not None:
                 assert first[1].business_event_key == association.business_event_key
                 assert first[1].reference == association.request_reference
@@ -1668,7 +1771,46 @@ async def test_keycloak_lab_executor_https_boundary(
                         ),
                         403,
                     )
-            if scenario == "mandatory_association":
+            if scenario == "atomic_issuance_claim":
+                store = PostgresAtomicAuthorizationConsumptionStore()
+                assert await store.get(first[2].authorization_id) is None
+                assert posts == [] and received_requests == []
+                result = await executor.execute(**args)
+                assert result is not None and result.observation == "HTTP_204_UNVERIFIED"
+                assert posts == [first[1].body] and len(received_requests) == 1
+                assert len(await bridge.audit_events(require_available=True)) == 1
+                effect = await PostgresAtomicEffectStateStore().get(result.operation_id)
+                assert effect is not None
+                evidence = await _read_durable_grant(
+                    effect.operation_id, effect.record_hash, keycloak, lab_deployment=deployment,
+                )
+                assert evidence["grant_events"] == 1
+                assert evidence["recovery_post_requests"] == 0
+                assert evidence["confirmation_hash"] is not None
+                directory = os.getenv("VERITAS_KEYCLOAK_WORKER_EVIDENCE_DIR")
+                if directory:
+                    evidence_dir = Path(directory)
+                    evidence_dir.mkdir(parents=True, exist_ok=True)
+                    (evidence_dir / "atomic_issuance_claim.json").write_text(
+                        json.dumps({
+                            "tested_sha": subprocess.check_output(
+                                ["git", "rev-parse", "HEAD"], text=True,
+                            ).strip(),
+                            "scenario": scenario,
+                            "contenders": len(outcomes), "issued": len(issued),
+                            "rejected": len(denied), "sign_calls": counted.calls,
+                            "missing_or_wrong_association_rejected": 2,
+                            "sign_failure_calls": failing.calls,
+                            "failed_claim_state": "CLAIMED_UNKNOWN",
+                            "pool_reopen_replay_rejected": True,
+                            "issuance_only_posts": 0,
+                            "governed_posts": len(posts),
+                            "grant_events": evidence["grant_events"],
+                            "recovery_posts": evidence["recovery_post_requests"],
+                            "confirmation_hash": evidence["confirmation_hash"],
+                        }, indent=2) + "\n", encoding="utf-8",
+                    )
+            elif scenario == "mandatory_association":
                 from veritas_os.policy.keycloak_proposal_association import (
                     require_keycloak_proposal_association,
                 )
@@ -3101,6 +3243,7 @@ print(json.dumps({"blocked": blocked, "uid": os.getuid(), "gid": os.getgid(),
                 "proposal_ipc": 1,
                 "proposal_association": 1,
                 "mandatory_association": 1,
+                "atomic_issuance_claim": 1,
                 "agent_network_none": 1,
                 "lost_response": 1,
                 "restore_after_grant": 1,
