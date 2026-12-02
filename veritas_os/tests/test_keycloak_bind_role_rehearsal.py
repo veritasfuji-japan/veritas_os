@@ -1253,6 +1253,7 @@ async def lab_db_pool(monkeypatch):
         "permit_boundary",
         "reader_isolation",
         "proposal_boundary",
+        "proposal_association",
         pytest.param(
             "proposal_ipc",
             marks=pytest.mark.skipif(
@@ -1400,8 +1401,8 @@ async def test_keycloak_lab_executor_https_boundary(
                 "keycloak:role-grant",
             )
 
-            def issue(directory, *, deployment=deployment, event_id=event_id):
-                attempt_id = str(uuid4())
+            def issue(directory, *, deployment=deployment, event_id=event_id, attempt_id=None):
+                attempt_id = attempt_id or str(uuid4())
                 binding = build_keycloak_role_grant_binding(
                     target=deployment.target,
                     event_id=event_id,
@@ -1436,7 +1437,90 @@ async def test_keycloak_lab_executor_https_boundary(
                 )
                 return attempt_id, binding, artifact, inputs
 
-            first = issue(tmp_path / "first")
+            association = None
+            if scenario == "proposal_association":
+                from veritas_os.policy.keycloak_proposal_association import (
+                    KeycloakProposalAssociationError,
+                    associate_keycloak_proposal,
+                    get_keycloak_proposal_association,
+                )
+                from veritas_os.policy.keycloak_proposal_ipc import ProposalIPCReceipt
+
+                bridge = KeycloakBridge(upstream, keycloak, None)
+                assert await bridge.mappings() == []
+                assert await bridge.audit_events(require_available=True) == []
+                proposals = [
+                    ProposalIPCReceipt("PROPOSAL_ONLY", str(uuid4()))
+                    for _ in range(16)
+                ]
+                with pytest.raises(KeycloakProposalAssociationError, match="KPA_PROPOSAL_INVALID"):
+                    await associate_keycloak_proposal(
+                        receipt=ProposalIPCReceipt("DUPLICATE"),
+                        event_id=event_id, deployment=deployment,
+                    )
+                results = await asyncio.gather(*[
+                    associate_keycloak_proposal(
+                        receipt=proposal, event_id=event_id, deployment=deployment,
+                    )
+                    for proposal in proposals
+                ])
+                winners = [record for record in results if record is not None]
+                assert len(winners) == 1
+                association = winners[0]
+                await close_pool()
+                assert await get_keycloak_proposal_association(
+                    association.business_event_key, deployment=deployment,
+                ) == association
+                assert await associate_keycloak_proposal(
+                    receipt=ProposalIPCReceipt("PROPOSAL_ONLY", association.proposal_id),
+                    event_id=f"other-{uuid4()}", deployment=deployment,
+                ) is None
+                assert await associate_keycloak_proposal(
+                    receipt=ProposalIPCReceipt("PROPOSAL_ONLY", str(uuid4())),
+                    event_id=event_id, deployment=deployment,
+                ) is None
+                from veritas_os.storage.db import get_pool
+
+                pool = await get_pool()
+                async with pool.connection() as conn:
+                    cursor = await conn.execute(
+                        "SELECT count(*) FROM public.bind_keycloak_proposal_associations "
+                        "WHERE business_event_key = %s", (association.business_event_key,),
+                    )
+                    assert await cursor.fetchone() == (1,)
+                    # Exercise read-side integrity without persisting corruption.
+                    await conn.execute(
+                        "UPDATE public.bind_keycloak_proposal_associations "
+                        "SET association_digest = %s WHERE business_event_key = %s",
+                        ("0" * 64, association.business_event_key),
+                    )
+                try:
+                    with pytest.raises(
+                        KeycloakProposalAssociationError, match="KPA_ASSOCIATION_MISMATCH",
+                    ):
+                        await get_keycloak_proposal_association(
+                            association.business_event_key, deployment=deployment,
+                        )
+                finally:
+                    async with pool.connection() as conn:
+                        await conn.execute(
+                            "UPDATE public.bind_keycloak_proposal_associations "
+                            "SET association_digest = %s WHERE business_event_key = %s",
+                            (association.association_digest, association.business_event_key),
+                        )
+                assert await get_keycloak_proposal_association(
+                    association.business_event_key, deployment=deployment,
+                ) == association
+                assert posts == [] and received_requests == []
+                assert await bridge.mappings() == []
+                assert await bridge.audit_events(require_available=True) == []
+            first = issue(
+                tmp_path / "first",
+                attempt_id=association.attempt_id if association is not None else None,
+            )
+            if association is not None:
+                assert first[1].business_event_key == association.business_event_key
+                assert first[1].reference == association.request_reference
             second = issue(tmp_path / "second") if scenario == "contention" else None
             expected_path = first[1].endpoint_url.removeprefix(target.origin)
             clock_advanced = False
@@ -1580,7 +1664,55 @@ async def test_keycloak_lab_executor_https_boundary(
                         ),
                         403,
                     )
-            if scenario == "proposal_ipc":
+            if scenario == "proposal_association":
+                assert association is not None
+                bridge = KeycloakBridge(upstream, keycloak, None)
+                store = PostgresAtomicAuthorizationConsumptionStore()
+                assert await store.get(first[2].authorization_id) is None
+                assert posts == [] and received_requests == []
+                # The trusted test issuer independently prepares the signed
+                # authority and approval for the exact associated request.
+                result = await executor.execute(**args)
+                assert result is not None and result.observation == "HTTP_204_UNVERIFIED"
+                assert posts == [first[1].body] and len(received_requests) == 1
+                assert len(await bridge.audit_events(require_available=True)) == 1
+                assert await bridge.mappings() == [
+                    {key: keycloak["role"][key] for key in ("id", "name")}
+                ]
+                effect = await PostgresAtomicEffectStateStore().get(result.operation_id)
+                assert effect is not None
+                evidence = await _read_durable_grant(
+                    effect.operation_id, effect.record_hash, keycloak, lab_deployment=deployment,
+                )
+                assert evidence["grant_events"] == 1
+                assert evidence["recovery_post_requests"] == 0
+                assert evidence["confirmation_hash"] is not None
+                directory = os.getenv("VERITAS_KEYCLOAK_WORKER_EVIDENCE_DIR")
+                if directory:
+                    evidence_dir = Path(directory)
+                    evidence_dir.mkdir(parents=True, exist_ok=True)
+                    (evidence_dir / "proposal_association.json").write_text(
+                        json.dumps({
+                            "tested_sha": subprocess.check_output(
+                                ["git", "rev-parse", "HEAD"], text=True,
+                            ).strip(),
+                            "scenario": scenario,
+                            "contenders": len(proposals), "accepted": len(winners),
+                            "conflicts": len(proposals) - len(winners),
+                            "durable_rows": 1, "pool_reopen_verified": True,
+                            "cross_event_proposal_rejected": True,
+                            "new_proposal_same_event_rejected": True,
+                            "digest_corruption_rejected": True,
+                            "association_only_posts": 0,
+                            "associated_request_reference_matches": True,
+                            "governed_posts": len(posts),
+                            "grant_events": evidence["grant_events"],
+                            "recovery_posts": evidence["recovery_post_requests"],
+                            "association_digest": association.association_digest,
+                            "confirmation_hash": evidence["confirmation_hash"],
+                        }, indent=2) + "\n", encoding="utf-8",
+                    )
+            elif scenario == "proposal_ipc":
                 import socket
                 import tempfile
 
@@ -2860,6 +2992,7 @@ print(json.dumps({"blocked": blocked, "uid": os.getuid(), "gid": os.getgid(),
                 "reader_isolation": 1,
                 "proposal_boundary": 1,
                 "proposal_ipc": 1,
+                "proposal_association": 1,
                 "agent_network_none": 1,
                 "lost_response": 1,
                 "restore_after_grant": 1,
