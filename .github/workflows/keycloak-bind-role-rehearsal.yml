@@ -124,6 +124,7 @@ jobs:
               "reader_isolation", "agent_network_none", "proposal_boundary",
               "proposal_ipc", "proposal_association",
               "mandatory_association",
+              "atomic_issuance_claim",
               "missing_authority", "missing_human", "expired_authorization",
               "substituted_role", "current_risk_denial", "changed_gate_context",
               "tampered_signature", "untrusted_issuer_key",
@@ -545,6 +546,44 @@ jobs:
         with:
           name: keycloak-mandatory-association-evidence-${{ github.sha }}
           path: ${{ runner.temp }}/keycloak-worker-evidence/mandatory_association.json
+          if-no-files-found: error
+      - name: Verify atomic issuance claim evidence
+        env:
+          WORKER_EVIDENCE_DIR: ${{ runner.temp }}/keycloak-worker-evidence
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python - "$WORKER_EVIDENCE_DIR/atomic_issuance_claim.json" <<'PYTHON'
+          import json
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          evidence = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          expected = {
+              "tested_sha": os.environ["GITHUB_SHA"],
+              "scenario": "atomic_issuance_claim",
+              "contenders": 32, "issued": 1, "rejected": 31, "sign_calls": 1,
+              "missing_or_wrong_association_rejected": 2,
+              "sign_failure_calls": 1, "failed_claim_state": "CLAIMED_UNKNOWN",
+              "pool_reopen_replay_rejected": True,
+              "issuance_only_posts": 0,
+              "governed_posts": 1, "grant_events": 1, "recovery_posts": 0,
+          }
+          if set(evidence) != set(expected) | {"confirmation_hash"}:
+              raise SystemExit("Unexpected issuance claim evidence fields")
+          for field, value in expected.items():
+              if type(evidence[field]) is not type(value) or evidence[field] != value:
+                  raise SystemExit(f"Invalid issuance claim evidence: {field}")
+          if not re.fullmatch(r"[0-9a-f]{64}", evidence["confirmation_hash"]):
+              raise SystemExit("Invalid confirmation hash")
+          PYTHON
+      - name: Upload atomic issuance claim evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: keycloak-atomic-issuance-claim-evidence-${{ github.sha }}
+          path: ${{ runner.temp }}/keycloak-worker-evidence/atomic_issuance_claim.json
           if-no-files-found: error
       - name: Verify and bind worker restore evidence
         env:
