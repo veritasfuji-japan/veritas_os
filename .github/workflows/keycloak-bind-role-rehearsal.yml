@@ -122,6 +122,7 @@ jobs:
               "restore_after_grant", "restore_then_resume", "restore_then_resume_worker",
               "same_authorization_32_consumers", "permit_boundary",
               "reader_isolation", "agent_network_none", "proposal_boundary",
+              "proposal_ipc",
               "missing_authority", "missing_human", "expired_authorization",
               "substituted_role", "current_risk_denial", "changed_gate_context",
               "tampered_signature", "untrusted_issuer_key",
@@ -419,6 +420,45 @@ jobs:
         with:
           name: keycloak-proposal-boundary-evidence-${{ github.sha }}
           path: ${{ runner.temp }}/keycloak-worker-evidence/proposal_boundary.json
+          if-no-files-found: error
+      - name: Verify proposal IPC evidence
+        env:
+          WORKER_EVIDENCE_DIR: ${{ runner.temp }}/keycloak-worker-evidence
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python - "$WORKER_EVIDENCE_DIR/proposal_ipc.json" <<'PYTHON'
+          import json
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          evidence = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          expected = {
+              "tested_sha": os.environ["GITHUB_SHA"],
+              "scenario": "proposal_ipc",
+              "probe_image_id": os.environ["VERITAS_AGENT_PROBE_IMAGE"],
+              "peer_rejected": True,
+              "statuses": ["PROPOSAL_ONLY", "DUPLICATE", "INPUT_REJECTED", "INPUT_REJECTED"],
+              "network_none": True, "only_readonly_ipc_mount": True,
+              "proposal_only_posts": 0, "proposal_only_grant_events": 0,
+              "authorization_unconsumed_after_proposal": True,
+              "governed_posts": 1, "grant_events": 1, "recovery_posts": 0,
+          }
+          if set(evidence) != set(expected) | {"confirmation_hash"}:
+              raise SystemExit("Unexpected proposal IPC evidence fields")
+          for field, value in expected.items():
+              if type(evidence[field]) is not type(value) or evidence[field] != value:
+                  raise SystemExit(f"Invalid proposal IPC evidence: {field}")
+          if not re.fullmatch(r"[0-9a-f]{64}", evidence["confirmation_hash"]):
+              raise SystemExit("Invalid confirmation hash")
+          PYTHON
+      - name: Upload proposal IPC evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: keycloak-proposal-ipc-evidence-${{ github.sha }}
+          path: ${{ runner.temp }}/keycloak-worker-evidence/proposal_ipc.json
           if-no-files-found: error
       - name: Verify and bind worker restore evidence
         env:
