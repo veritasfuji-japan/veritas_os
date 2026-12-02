@@ -143,3 +143,62 @@ async def issue_associated_keycloak_authorization(
         raise
     except Exception:
         raise KeycloakIssuanceClaimError("KIC_ISSUANCE_FAILED_OR_UNKNOWN") from None
+
+
+async def require_keycloak_issued_authorization(
+    *, event_id: str, attempt_id: str, deployment: KeycloakLabDeployment,
+    verified: NativeBindAuthorizationArtifact,
+) -> None:
+    """Require the exact independently verified artifact and persisted claim.
+
+    This check grants no permission; the executor must still perform all
+    current governance, consumption, reservation and transport checks.
+    """
+    from veritas_os.storage.db import get_pool
+
+    if (
+        type(deployment) is not KeycloakLabDeployment
+        or not deployment.require_issuance_claim
+        or type(verified) is not NativeBindAuthorizationArtifact
+    ):
+        raise KeycloakIssuanceClaimError("KIC_EXECUTION_PROFILE_REQUIRED")
+    binding = build_keycloak_role_grant_binding(
+        target=deployment.target, event_id=event_id, attempt_id=attempt_id,
+        deployment_policy_digest=deployment.digest(),
+    )
+    association = await require_keycloak_proposal_association(
+        event_id=event_id, attempt_id=attempt_id, deployment=deployment,
+        request_reference=binding.reference,
+    )
+    expected = (
+        "ISSUED", verified.authorization_id, association.association_digest,
+        sha256_hex(verified.authorization_signature.encode("ascii")),
+    )
+    try:
+        pool = await get_pool()
+        async with pool.connection() as conn:
+            await conn.execute(sandbox_restore.LOCK_SHARED)
+            recovery = await conn.execute(sandbox_restore.RECOVERY_PENDING)
+            if await recovery.fetchone() != (False,):
+                raise KeycloakIssuanceClaimError("KIC_RESTORE_PENDING")
+            cursor = await conn.execute(
+                """SELECT c.state, c.authorization_id, c.association_digest,
+                          c.signature_digest
+                   FROM public.bind_keycloak_issuance_claims c
+                   JOIN public.bind_keycloak_proposal_associations a
+                     USING (business_event_key)
+                   WHERE c.business_event_key = %s
+                     AND a.association_digest = %s
+                     AND a.proposal_id = %s AND a.event_id = %s
+                     AND a.attempt_id = %s AND a.deployment_policy_digest = %s
+                     AND a.request_reference = %s""",
+                (association.business_event_key, association.association_digest,
+                 association.proposal_id, association.event_id, association.attempt_id,
+                 association.deployment_policy_digest, association.request_reference),
+            )
+            if await cursor.fetchone() != expected:
+                raise KeycloakIssuanceClaimError("KIC_ISSUED_RECORD_REQUIRED")
+    except KeycloakIssuanceClaimError:
+        raise
+    except Exception:
+        raise KeycloakIssuanceClaimError("KIC_ISSUED_RECORD_READ_FAILED") from None
