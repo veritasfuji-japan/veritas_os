@@ -85,6 +85,19 @@ STAGING_SCENARIOS = (
 )
 
 
+# One changed input per case; expected codes come from the actual verifier.
+NEGATIVE_GRANT_CASES = {
+    "missing_authority": ("P02", "LABA_AUTHORITY_VERIFICATION_FAILED"),
+    "missing_human": ("P03", "LABA_HUMAN_APPROVAL_REQUIRED"),
+    "expired_authorization": ("P04", "SPE_AUTHORIZATION_OUTSIDE_TIME_WINDOW"),
+    "substituted_role": ("P06", "KGR_REFERENCE_MISMATCH"),
+    "current_risk_denial": ("P15", "PRRR_RISK_NOT_ACCEPTABLE"),
+    "changed_gate_context": ("P16", "NABC_CURRENT_CONTEXT_MISMATCH"),
+    "tampered_signature": ("P17", "LABA_SIGNATURE_INVALID"),
+    "untrusted_issuer_key": ("P18", "LABA_SIGNATURE_INVALID"),
+}
+
+
 def expect(response: httpx.Response, status: int) -> httpx.Response:
     assert response.status_code == status
     return response
@@ -1241,6 +1254,7 @@ async def lab_db_pool(monkeypatch):
         "slow_recheck",
         "risk_expires",
         "lost_response",
+        *NEGATIVE_GRANT_CASES,
     ] + (
         [pytest.param(
             scenario,
@@ -1314,6 +1328,7 @@ async def test_keycloak_lab_executor_https_boundary(
         keycloak["role"]["name"],
     )
     posts = []
+    received_requests = []
     event_id = f"lab-{uuid4()}"
 
     async with httpx.AsyncClient(
@@ -1325,6 +1340,7 @@ async def test_keycloak_lab_executor_https_boundary(
                 raw = await reader.readuntil(b"\r\n\r\n")
                 request, *lines = raw.decode("ascii").split("\r\n")[:-2]
                 method, path, _ = request.split(" ")
+                received_requests.append((method, path))
                 headers = dict(line.split(": ", 1) for line in lines)
                 payload = await reader.readexactly(int(headers["Content-Length"]))
                 assert method == "POST" and path == expected_path
@@ -1409,6 +1425,8 @@ async def test_keycloak_lab_executor_https_boundary(
                 attempt_id, _, artifact, inputs = issued
                 gov, source = inputs["governance_inputs"], inputs["source_inputs"]
                 initial = gov.verification_now + timedelta(seconds=1)
+                if scenario == "expired_authorization":
+                    initial = datetime.fromisoformat(artifact.valid_until)
                 elapsed = 0
                 loads = 0
 
@@ -1421,7 +1439,31 @@ async def test_keycloak_lab_executor_https_boundary(
                     nonlocal elapsed, loads, clock_advanced
                     loads += 1
                     # Runner speed does not determine the age of fixture evidence.
-                    if scenario == "risk_expires" and loads == 3:
+                    if scenario == "current_risk_denial":
+                        risk, fresh_source = _fresh(inputs, now, runtime_risk_signal=False)
+                    elif scenario == "changed_gate_context":
+                        from veritas_os.tests.test_promotion_requirement_final_rechecks import (
+                            _complete,
+                        )
+
+                        changed_time = source.expected_verified_at + timedelta(seconds=1)
+                        _, _, final, _ = _complete(gov.expected_source, gov.action_contract, changed_time)
+                        assert final.bind_context_hash != artifact.bind_context_hash
+                        changed_source = replace(
+                            source, final_recheck=final,
+                            expected_verified_at=changed_time,
+                            expected_rechecked_at=changed_time,
+                            expected_risk_decision={
+                                **source.expected_risk_decision,
+                                "source_final_recheck_id": final.packet_id,
+                                "source_final_recheck_hash": final.packet_hash,
+                                "bind_context_hash": final.bind_context_hash,
+                            },
+                        )
+                        risk, fresh_source = _fresh(
+                            {**inputs, "source_inputs": changed_source}, now,
+                        )
+                    elif scenario == "risk_expires" and loads == 3:
                         risk, fresh_source = _fresh(
                             inputs,
                             now,
@@ -1515,7 +1557,114 @@ async def test_keycloak_lab_executor_https_boundary(
                         ),
                         403,
                     )
-            if scenario == "cancel_first":
+            if scenario in NEGATIVE_GRANT_CASES:
+                import base64
+
+                from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+                from veritas_os.policy.live_adapter_bind_authorization_codec import (
+                    native_bind_authorization_signature_payload,
+                )
+
+                case_id, expected_code = NEGATIVE_GRANT_CASES[scenario]
+                bridge = KeycloakBridge(upstream, keycloak, None)
+                assert await bridge.audit_events(require_available=True) == []
+                assert await bridge.mappings() == []
+                artifact = first[2]
+                store = PostgresAtomicAuthorizationConsumptionStore()
+                assert await store.get(artifact.authorization_id) is None
+
+                # Establish the unmodified historical authorization and exact
+                # target are valid before changing a single input.
+                module._verify_keycloak_dispatch(
+                    target=target, deployment_policy_digest=deployment.digest(),
+                    source_inputs=args["issuance_source_inputs"],
+                    **{k: v for k, v in args.items() if k != "issuance_source_inputs"},
+                )
+                if scenario in {"missing_authority", "missing_human"}:
+                    field = (
+                        "signed_authority_evidence_artifact"
+                        if scenario == "missing_authority" else "signed_human_approval_artifact"
+                    )
+                    assert getattr(args["governance_inputs"], field) is not None
+                    args = {
+                        **args,
+                        "governance_inputs": replace(args["governance_inputs"], **{field: None}),
+                    }
+                elif scenario == "substituted_role":
+                    changed_target = replace(target, role_id=str(uuid4()))
+                    executor, args = wiring(first, deployment=replace(deployment, target=changed_target))
+                elif scenario in {"tampered_signature", "untrusted_issuer_key"}:
+                    raw = artifact.model_dump(mode="json")
+                    if scenario == "tampered_signature":
+                        signature = bytearray(base64.urlsafe_b64decode(raw["authorization_signature"]))
+                        signature[0] ^= 1
+                        raw["authorization_signature"] = base64.urlsafe_b64encode(signature).decode()
+                    else:
+                        # A mathematically valid signature, using a fresh key
+                        # absent from the pinned issuer trust configuration.
+                        key = Ed25519PrivateKey.generate()
+                        payload = native_bind_authorization_signature_payload(raw).encode()
+                        signature = key.sign(payload)
+                        key.public_key().verify(signature, payload)
+                        raw["authorization_signature"] = base64.urlsafe_b64encode(signature).decode()
+                    assert raw["authorization_signature"] != artifact.authorization_signature
+                    args = {**args, "authorization": raw}
+
+                # Observe the real rejection before the executor sanitizes
+                # errors. Never supply a fabricated failure or accepting mock.
+                observed_codes = []
+
+                def observe_rejection(original):
+                    def wrapped(*call_args, **call_kwargs):
+                        try:
+                            return original(*call_args, **call_kwargs)
+                        except ValueError as error:
+                            observed_codes.append(str(error).split(":", 1)[0])
+                            raise
+                    return wrapped
+
+                with monkeypatch.context() as rejection_patch:
+                    for name in (
+                        "_verify_keycloak_dispatch", "_window", "_recheck_native_consumption_inputs",
+                    ):
+                        rejection_patch.setattr(
+                            module, name, observe_rejection(getattr(module, name)),
+                        )
+                    with pytest.raises(
+                        module.KeycloakLabExecutionError, match="^KGR_LAB_EXECUTION_STOPPED$",
+                    ) as stopped:
+                        await executor.execute(**args)
+
+                assert observed_codes == [expected_code], observed_codes
+                if scenario == "expired_authorization":
+                    assert stopped.value.reason == "OUTSIDE_VALIDITY_WINDOW"
+                assert received_requests == []
+                assert posts == []
+                assert await bridge.audit_events(require_available=True) == []
+                assert await bridge.mappings() == []
+                assert await store.get(artifact.authorization_id) is None
+
+                directory = os.getenv("VERITAS_KEYCLOAK_WORKER_EVIDENCE_DIR")
+                if directory:
+                    evidence_dir = Path(directory)
+                    evidence_dir.mkdir(parents=True, exist_ok=True)
+                    (evidence_dir / f"negative_grant_{scenario}.json").write_text(
+                        json.dumps({
+                            "tested_sha": subprocess.check_output(
+                                ["git", "rev-parse", "HEAD"], text=True
+                            ).strip(),
+                            "case_id": case_id,
+                            "scenario": scenario,
+                            "rejection_code": observed_codes[0],
+                            "received_requests": len(received_requests),
+                            "posts": len(posts),
+                            "grant_events": 0,
+                            "role_mapping_unchanged": True,
+                            "authorization_unconsumed": True,
+                            "historical_positive_verification": True,
+                        }, indent=2) + "\n", encoding="utf-8",
+                    )
+            elif scenario == "cancel_first":
                 assert (
                     await revoke_keycloak_authorization(
                         target=target,

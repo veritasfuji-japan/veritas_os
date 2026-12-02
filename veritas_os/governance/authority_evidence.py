@@ -375,6 +375,8 @@ def verify_authority_evidence_artifact_to_proof(
     now: datetime | None = None,
 ) -> VerifiedAuthorityEvidence:
     """Authenticate exact claims and emit an all-or-nothing sealed proof."""
+    if not isinstance(artifact, dict):
+        raise ValueError("authority_artifact_object_required")
     current = now or datetime.now(UTC)
     if current.tzinfo is None or current.utcoffset() is None:
         raise ValueError("validation_now_timezone_required")
