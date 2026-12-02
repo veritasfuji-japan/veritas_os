@@ -11,6 +11,7 @@ on:
       - 'veritas_os/policy/keycloak_*.py'
       - 'veritas_os/policy/native_bind_authorization_consumption.py'
       - 'veritas_os/policy/bind_coverage_registry.py'
+      - 'veritas_os/policy/bind_execution_capability.py'
       - 'scripts/validation/export_keycloak_rehearsal_evidence.py'
       - 'alembic/versions/**'
   workflow_dispatch:
@@ -112,7 +113,7 @@ jobs:
           report = ElementTree.parse(sys.argv[1])
           for scenario in (
               "restore_after_grant", "restore_then_resume", "restore_then_resume_worker",
-              "same_authorization_32_consumers",
+              "same_authorization_32_consumers", "permit_boundary",
               "missing_authority", "missing_human", "expired_authorization",
               "substituted_role", "current_risk_denial", "changed_gate_context",
               "tampered_signature", "untrusted_issuer_key",
@@ -217,6 +218,51 @@ jobs:
         with:
           name: keycloak-negative-grant-evidence-${{ github.sha }}
           path: ${{ runner.temp }}/keycloak-worker-evidence/negative_grant_*.json
+          if-no-files-found: error
+      - name: Verify Keycloak permit boundary evidence
+        env:
+          WORKER_EVIDENCE_DIR: ${{ runner.temp }}/keycloak-worker-evidence
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python - "$WORKER_EVIDENCE_DIR/permit_boundary.json" <<'PYTHON'
+          import json
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          evidence = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          codes = {
+              "missing_permit": "PERMIT_PROVENANCE_INVALID",
+              "reconstructed_permit": "PERMIT_PROVENANCE_INVALID",
+              "changed_body": "PERMIT_FINAL_DISPATCH_MISMATCH",
+              "changed_binding": "PERMIT_BINDING_MISMATCH",
+              "replayed_permit": "PERMIT_NOT_ACTIVE",
+          }
+          expected = {
+              "tested_sha": os.environ["GITHUB_SHA"],
+              "scenario": "permit_boundary",
+              "rejections": {
+                  name: {"code": code, "additional_posts": 0}
+                  for name, code in codes.items()
+              },
+              "received_requests": 1, "posts": 1, "grant_events": 1,
+              "recovery_posts": 0, "role_mapping_verified": True,
+          }
+          if set(evidence) != set(expected) | {"confirmation_hash"}:
+              raise SystemExit("Unexpected permit boundary evidence fields")
+          for field, value in expected.items():
+              if type(evidence[field]) is not type(value) or evidence[field] != value:
+                  raise SystemExit(f"Invalid permit boundary evidence: {field}")
+          if not re.fullmatch(r"[0-9a-f]{64}", evidence["confirmation_hash"]):
+              raise SystemExit("Invalid confirmation hash")
+          PYTHON
+      - name: Upload Keycloak permit boundary evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: keycloak-permit-boundary-evidence-${{ github.sha }}
+          path: ${{ runner.temp }}/keycloak-worker-evidence/permit_boundary.json
           if-no-files-found: error
       - name: Verify and bind worker restore evidence
         env:
