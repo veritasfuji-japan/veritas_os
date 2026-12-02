@@ -202,3 +202,55 @@ async def require_keycloak_issued_authorization(
         raise
     except Exception:
         raise KeycloakIssuanceClaimError("KIC_ISSUED_RECORD_READ_FAILED") from None
+
+
+async def _lock_keycloak_issued_authorization(
+    conn: Any, *, event_id: str, attempt_id: str,
+    deployment: KeycloakLabDeployment, verified: NativeBindAuthorizationArtifact,
+) -> None:
+    """Require and lock both durable rows in the caller's transaction.
+
+    Caller owns the restore lock and transaction. Locks survive until the
+    reservation or dispatch-order commit. No separate pool acquisition.
+    """
+    from veritas_os.policy.keycloak_proposal_association import (
+        KeycloakProposalAssociation, _verify,
+    )
+
+    if (
+        type(deployment) is not KeycloakLabDeployment
+        or not deployment.require_issuance_claim
+        or type(verified) is not NativeBindAuthorizationArtifact
+    ):
+        raise KeycloakIssuanceClaimError("KIC_EXECUTION_PROFILE_REQUIRED")
+    binding = build_keycloak_role_grant_binding(
+        target=deployment.target, event_id=event_id, attempt_id=attempt_id,
+        deployment_policy_digest=deployment.digest(),
+    )
+    cursor = await conn.execute(
+        """SELECT a.business_event_key, a.proposal_id::text, a.event_id,
+                  a.deployment_policy_digest, a.attempt_id::text,
+                  a.request_reference, a.association_digest,
+                  c.state, c.authorization_id, c.association_digest,
+                  c.signature_digest
+           FROM public.bind_keycloak_proposal_associations a
+           JOIN public.bind_keycloak_issuance_claims c USING (business_event_key)
+           WHERE a.business_event_key = %s
+           FOR UPDATE OF a, c""",
+        (binding.business_event_key,),
+    )
+    row = await cursor.fetchone()
+    if row is None:
+        raise KeycloakIssuanceClaimError("KIC_ISSUED_RECORD_REQUIRED")
+    association = KeycloakProposalAssociation(*row[:7])
+    _verify(association, deployment)
+    if (
+        association.event_id != event_id
+        or association.attempt_id != attempt_id
+        or association.request_reference != binding.reference
+        or row[7:] != (
+            "ISSUED", verified.authorization_id, association.association_digest,
+            sha256_hex(verified.authorization_signature.encode("ascii")),
+        )
+    ):
+        raise KeycloakIssuanceClaimError("KIC_ISSUED_RECORD_REQUIRED")
