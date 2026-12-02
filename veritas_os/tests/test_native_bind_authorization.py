@@ -40,7 +40,7 @@ pytestmark = pytest.mark.slow
 api_risk_source = api_fixture
 
 
-def _setup(source, contract, now, *, validity_seconds=20):
+def _setup(source, contract, now, *, validity_seconds=20, prepare_only=False):
     final, risk, anchors = _risk_chain(source, contract, now)
     source_inputs = module.NativeAuthorizationSourceInputs(
         final_recheck=final,
@@ -115,6 +115,8 @@ def _setup(source, contract, now, *, validity_seconds=20):
     inputs = dict(
         source_inputs=source_inputs, governance_inputs=governance, trust_inputs=trust
     )
+    if prepare_only:
+        return None, inputs, signer, risk, decision, start, end
     artifact = module.issue_native_bind_authorization(
         risk,
         decision,
