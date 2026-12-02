@@ -113,6 +113,9 @@ jobs:
           for scenario in (
               "restore_after_grant", "restore_then_resume", "restore_then_resume_worker",
               "same_authorization_32_consumers",
+              "missing_authority", "missing_human", "expired_authorization",
+              "substituted_role", "current_risk_denial", "changed_gate_context",
+              "tampered_signature", "untrusted_issuer_key",
           ):
               name = f"test_keycloak_lab_executor_https_boundary[{scenario}-True]"
               cases = [case for case in report.iter("testcase") if case.get("name") == name]
@@ -167,6 +170,53 @@ jobs:
         with:
           name: keycloak-32-consumer-evidence-${{ github.sha }}
           path: ${{ runner.temp }}/keycloak-worker-evidence/same_authorization_32_consumers.json
+          if-no-files-found: error
+      - name: Verify negative grant evidence
+        env:
+          WORKER_EVIDENCE_DIR: ${{ runner.temp }}/keycloak-worker-evidence
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python - "$WORKER_EVIDENCE_DIR" <<'PYTHON'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          cases = {
+              "missing_authority": ("P02", "LABA_AUTHORITY_VERIFICATION_FAILED"),
+              "missing_human": ("P03", "LABA_HUMAN_APPROVAL_REQUIRED"),
+              "expired_authorization": ("P04", "SPE_AUTHORIZATION_OUTSIDE_TIME_WINDOW"),
+              "substituted_role": ("P06", "KGR_REFERENCE_MISMATCH"),
+              "current_risk_denial": ("P15", "PRRR_RISK_NOT_ACCEPTABLE"),
+              "changed_gate_context": ("P16", "NABC_CURRENT_CONTEXT_MISMATCH"),
+              "tampered_signature": ("P17", "LABA_SIGNATURE_INVALID"),
+              "untrusted_issuer_key": ("P18", "LABA_SIGNATURE_INVALID"),
+          }
+          directory = Path(sys.argv[1])
+          expected_names = {f"negative_grant_{name}.json" for name in cases}
+          if {path.name for path in directory.glob("negative_grant_*.json")} != expected_names:
+              raise SystemExit("Unexpected negative grant evidence inventory")
+          for scenario, (case_id, code) in cases.items():
+              evidence = json.loads((directory / f"negative_grant_{scenario}.json").read_text())
+              expected = {
+                  "tested_sha": os.environ["GITHUB_SHA"],
+                  "case_id": case_id, "scenario": scenario, "rejection_code": code,
+                  "received_requests": 0, "posts": 0, "grant_events": 0,
+                  "role_mapping_unchanged": True, "authorization_unconsumed": True,
+                  "historical_positive_verification": True,
+              }
+              if set(evidence) != set(expected):
+                  raise SystemExit(f"{scenario}: unexpected evidence fields")
+              for field, value in expected.items():
+                  if type(evidence[field]) is not type(value) or evidence[field] != value:
+                      raise SystemExit(f"{scenario}: invalid evidence {field}")
+          PYTHON
+      - name: Upload negative grant evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: keycloak-negative-grant-evidence-${{ github.sha }}
+          path: ${{ runner.temp }}/keycloak-worker-evidence/negative_grant_*.json
           if-no-files-found: error
       - name: Verify and bind worker restore evidence
         env:
