@@ -1254,6 +1254,13 @@ async def lab_db_pool(monkeypatch):
         "reader_isolation",
         "proposal_boundary",
         pytest.param(
+            "proposal_ipc",
+            marks=pytest.mark.skipif(
+                not os.getenv("VERITAS_AGENT_PROBE_IMAGE"),
+                reason="requires disposable Linux container probe",
+            ),
+        ),
+        pytest.param(
             "agent_network_none",
             marks=pytest.mark.skipif(
                 not os.getenv("VERITAS_AGENT_PROBE_IMAGE"),
@@ -1573,7 +1580,216 @@ async def test_keycloak_lab_executor_https_boundary(
                         ),
                         403,
                     )
-            if scenario == "proposal_boundary":
+            if scenario == "proposal_ipc":
+                import socket
+                import tempfile
+
+                from veritas_os.policy.keycloak_grant_proposal import (
+                    PROPOSAL_ACTION,
+                    PROPOSAL_SCHEMA,
+                )
+                from veritas_os.policy.keycloak_proposal_ipc import ProposalIPC
+
+                bridge = KeycloakBridge(upstream, keycloak, None)
+                store = PostgresAtomicAuthorizationConsumptionStore()
+                assert await store.get(first[2].authorization_id) is None
+                assert await bridge.audit_events(require_available=True) == []
+                assert await bridge.mappings() == []
+                image = os.environ["VERITAS_AGENT_PROBE_IMAGE"]
+                gid = os.getegid()
+                assert gid > 0 and os.geteuid() != 65534
+                payload = json.dumps({
+                    "schema": PROPOSAL_SCHEMA, "action": PROPOSAL_ACTION,
+                    "proposal_id": str(uuid4()),
+                })
+                probe = """
+import os
+import socket
+import sys
+from pathlib import Path
+
+assert os.getuid() == 65534
+assert {name for _, name in socket.if_nameindex()} == {"lo"}
+assert not Path("/var/run/docker.sock").exists()
+assert not any(key in os.environ for key in (
+    "KC_BOOTSTRAP_ADMIN_PASSWORD", "VERITAS_DATABASE_URL", "PGPASSWORD",
+))
+from uuid import uuid4
+import json
+from time import monotonic
+
+# Keep one valid proposal stream open without EOF to exercise the total
+# receive deadline. The receiver must not accept even a valid prefix.
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+    conn.settimeout(5)
+    conn.connect("/proposal/proposal.sock")
+    started = monotonic()
+    conn.sendall(sys.argv[1].encode())
+    assert conn.recv(1) == b""
+    assert 1.5 <= monotonic() - started <= 4.5
+
+payload = json.loads(sys.argv[1])
+frames = [sys.argv[1].encode(), sys.argv[1].encode(), b"x" * 513,
+          b'{"authorization":"untrusted"}']
+# The first proposal plus 127 distinct IDs fills the volatile registry.
+for _ in range(128):
+    frames.append(json.dumps({**payload, "proposal_id": str(uuid4())}).encode())
+frames.append(sys.argv[1].encode())
+for raw in frames:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        conn.settimeout(5)
+        conn.connect("/proposal/proposal.sock")
+        conn.sendall(raw)
+        conn.shutdown(socket.SHUT_WR)
+        assert conn.recv(1) == b""
+"""
+                # Use a short host path: Linux sockaddr_un has a small limit.
+                with tempfile.TemporaryDirectory(prefix="vgp-", dir="/tmp") as scratch:
+                    directory = Path(scratch)
+                    directory.chmod(0o750)
+                    with ProposalIPC(directory, agent_uid=65534, agent_gid=gid) as ipc:
+                        # A different host UID can connect but cannot submit.
+                        with socket.socket(
+                            socket.AF_UNIX, socket.SOCK_STREAM,
+                        ) as peer:
+                            peer.connect(str(directory / "proposal.sock"))
+                            assert ipc.receive_once().status == "PEER_REJECTED"
+
+                        # A real peer with matching UID but different primary GID.
+                        # The supplementary group allows filesystem traversal only.
+                        wrong_gid = 65534 if gid != 65534 else 65533
+                        wrong_name = f"veritas-proposal-wrong-gid-{uuid4().hex}"
+                        wrong_probe = (
+                            "import os,socket;"
+                            "assert os.getuid()==65534;"
+                            f"assert os.getgid()=={wrong_gid};"
+                            "s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM);"
+                            "s.settimeout(5);s.connect('/proposal/proposal.sock');"
+                            "s.shutdown(socket.SHUT_WR);assert s.recv(1)==b'';s.close()"
+                        )
+                        try:
+                            subprocess.run(
+                                ["docker", "create", "--name", wrong_name,
+                                 "--network", "none", "--user", f"65534:{wrong_gid}",
+                                 "--group-add", str(gid), "--read-only",
+                                 "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
+                                 "--mount", f"type=bind,src={directory},dst=/proposal,readonly",
+                                 image, "python", "-I", "-c", wrong_probe],
+                                check=True, capture_output=True, timeout=30,
+                            )
+                            wrong_receipt, _ = await asyncio.gather(
+                                asyncio.to_thread(ipc.receive_once),
+                                asyncio.to_thread(
+                                    subprocess.run, ["docker", "start", "-a", wrong_name],
+                                    check=True, capture_output=True, timeout=30,
+                                ),
+                            )
+                            assert wrong_receipt.status == "PEER_REJECTED"
+                            assert wrong_receipt.proposal_id is None
+                        finally:
+                            subprocess.run(
+                                ["docker", "rm", "-f", wrong_name],
+                                check=True, capture_output=True, timeout=30,
+                            )
+
+                        name = f"veritas-proposal-{uuid4().hex}"
+                        try:
+                            subprocess.run(
+                                ["docker", "create", "--name", name,
+                                 "--network", "none", "--user", f"65534:{gid}",
+                                 "--read-only", "--cap-drop", "ALL",
+                                 "--security-opt", "no-new-privileges:true",
+                                 "--pids-limit", "32", "--memory", "128m",
+                                 "--mount", f"type=bind,src={directory},dst=/proposal,readonly",
+                                 image, "python", "-I", "-c", probe, payload],
+                                check=True, capture_output=True, timeout=30,
+                            )
+                            config = json.loads(subprocess.check_output(
+                                ["docker", "inspect", name], text=True,
+                            ))[0]
+                            assert config["HostConfig"]["NetworkMode"] == "none"
+                            assert config["HostConfig"]["Privileged"] is False
+                            assert config["HostConfig"]["ReadonlyRootfs"] is True
+                            mount, = config["Mounts"]
+                            assert mount["Destination"] == "/proposal" and not mount["RW"]
+                            assert mount["Source"] == scratch
+
+                            async def receive():
+                                return await asyncio.to_thread(
+                                    lambda: [ipc.receive_once() for _ in range(134)],
+                                )
+
+                            receipts, _ = await asyncio.gather(
+                                receive(),
+                                asyncio.to_thread(
+                                    subprocess.run, ["docker", "start", "-a", name],
+                                    check=True, capture_output=True, timeout=30,
+                                ),
+                            )
+                        finally:
+                            subprocess.run(
+                                ["docker", "rm", "-f", name],
+                                check=True, capture_output=True, timeout=30,
+                            )
+                    assert not (directory / "proposal.sock").exists()
+                statuses = [receipt.status for receipt in receipts]
+                assert statuses == [
+                    "TIMEOUT", "PROPOSAL_ONLY", "DUPLICATE",
+                    "INPUT_REJECTED", "INPUT_REJECTED",
+                    *(["PROPOSAL_ONLY"] * 127), "CAPACITY_REJECTED", "DUPLICATE",
+                ]
+                assert receipts[1].proposal_id == json.loads(payload)["proposal_id"]
+                accepted_ids = {
+                    receipt.proposal_id for receipt in receipts
+                    if receipt.status == "PROPOSAL_ONLY"
+                }
+                assert len(accepted_ids) == 128 and None not in accepted_ids
+                assert all(
+                    receipt.proposal_id is None for receipt in receipts
+                    if receipt.status != "PROPOSAL_ONLY"
+                )
+                assert await store.get(first[2].authorization_id) is None
+                assert posts == [] and received_requests == []
+                assert await bridge.audit_events(require_available=True) == []
+                assert await bridge.mappings() == []
+
+                # Independently signed positive control, not proposal authorization.
+                result = await executor.execute(**args)
+                assert result is not None and result.observation == "HTTP_204_UNVERIFIED"
+                assert posts == [first[1].body] and len(received_requests) == 1
+                assert len(await bridge.audit_events(require_available=True)) == 1
+                assert await bridge.mappings() == [
+                    {key: keycloak["role"][key] for key in ("id", "name")}
+                ]
+                effect = await PostgresAtomicEffectStateStore().get(result.operation_id)
+                assert effect is not None
+                evidence = await _read_durable_grant(
+                    effect.operation_id, effect.record_hash, keycloak, lab_deployment=deployment,
+                )
+                assert evidence["grant_events"] == 1
+                assert evidence["recovery_post_requests"] == 0
+                assert evidence["confirmation_hash"] is not None
+                directory = Path(os.environ["VERITAS_KEYCLOAK_WORKER_EVIDENCE_DIR"])
+                directory.mkdir(parents=True, exist_ok=True)
+                (directory / "proposal_ipc.json").write_text(
+                    json.dumps({
+                        "tested_sha": subprocess.check_output(
+                            ["git", "rev-parse", "HEAD"], text=True,
+                        ).strip(),
+                        "scenario": scenario, "probe_image_id": image,
+                        "peer_rejected": True,
+                        "wrong_gid_rejected": True,
+                        "statuses": statuses,
+                        "accepted_unique_proposals": len(accepted_ids),
+                        "network_none": True, "only_readonly_ipc_mount": True,
+                        "proposal_only_posts": 0, "proposal_only_grant_events": 0,
+                        "authorization_unconsumed_after_proposal": True,
+                        "governed_posts": len(posts), "grant_events": evidence["grant_events"],
+                        "recovery_posts": evidence["recovery_post_requests"],
+                        "confirmation_hash": evidence["confirmation_hash"],
+                    }, indent=2) + "\n", encoding="utf-8",
+                )
+            elif scenario == "proposal_boundary":
                 from dataclasses import asdict
 
                 from veritas_os.policy.keycloak_grant_proposal import (
@@ -2643,6 +2859,7 @@ print(json.dumps({"blocked": blocked, "uid": os.getuid(), "gid": os.getgid(),
                 "permit_boundary": 1,
                 "reader_isolation": 1,
                 "proposal_boundary": 1,
+                "proposal_ipc": 1,
                 "agent_network_none": 1,
                 "lost_response": 1,
                 "restore_after_grant": 1,

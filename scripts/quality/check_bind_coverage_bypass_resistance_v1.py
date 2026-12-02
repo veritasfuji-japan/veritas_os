@@ -24,6 +24,7 @@ ROOT = Path(__file__).resolve().parents[2]
 OUTPUT = ROOT / "artifacts" / "bind-coverage-bypass-resistance-v1"
 POLICY_ROOT = ROOT / "veritas_os" / "policy"
 DECLARED_EFFECT_SINKS = {
+    ("veritas_os/policy/keycloak_proposal_ipc.py", "socket.socket"): "local_proposal_listener_outside_v1",
     ("veritas_os/policy/bundle.py", "archive_path.open"): "local_file_io",
     ("veritas_os/policy/bundle.py", "open"): "local_file_io",
     ("veritas_os/policy/bundle.py", "tarfile.open"): "local_file_io",
@@ -76,6 +77,8 @@ DECLARED_EFFECT_SINKS = {
 # An import is evidence that the module can acquire the capability.  It is not
 # a claim that every use is Bind-governed or that importing it performs I/O.
 DECLARED_EFFECT_CAPABILITIES = {
+    ("veritas_os/policy/keycloak_proposal_ipc.py", "os"): "local_proposal_listener_outside_v1",
+    ("veritas_os/policy/keycloak_proposal_ipc.py", "socket"): "local_proposal_listener_outside_v1",
     (
         "veritas_os/policy/keycloak_lab_executor.py",
         "asyncio",
@@ -149,6 +152,27 @@ DECLARED_EFFECT_CAPABILITIES = {
 # It is populated below from the reviewed policy tree and kept as source data,
 # not inferred at proof time.
 DECLARED_EFFECT_USAGES: dict[tuple[str, str], tuple[int, str]] = {
+    ("veritas_os/policy/keycloak_proposal_ipc.py", "os.chown"): (
+        1, "local_ipc_socket_ownership",
+    ),
+    ("veritas_os/policy/keycloak_proposal_ipc.py", "os.fspath"): (
+        1, "local_ipc_path_conversion",
+    ),
+    ("veritas_os/policy/keycloak_proposal_ipc.py", "os.geteuid"): (
+        2, "local_ipc_owner_validation",
+    ),
+    ("veritas_os/policy/keycloak_proposal_ipc.py", "socket.socket"): (
+        1, "local_proposal_listener_outside_v1",
+    ),
+    ("veritas_os/policy/keycloak_proposal_ipc.py", "socket.socket.bind"): (
+        1, "local_proposal_listener_outside_v1",
+    ),
+    ("veritas_os/policy/keycloak_proposal_ipc.py", "socket.socket.close"): (
+        1, "local_ipc_cleanup",
+    ),
+    ("veritas_os/policy/keycloak_proposal_ipc.py", "socket.socket.listen"): (
+        1, "local_proposal_listener_outside_v1",
+    ),
     ("veritas_os/policy/keycloak_lab_executor.py", "asyncio.open_connection"): (
         1,
         "isolated_keycloak_lab_outside_v1",
@@ -334,6 +358,41 @@ DECLARED_EFFECT_USAGES: dict[tuple[str, str], tuple[int, str]] = {
 # Lexical context is an authority-bearing inventory dimension; source lines are
 # retained only as evidence and deliberately do not participate in equality.
 DECLARED_EFFECT_USAGE_CONTEXTS: dict[tuple[str, str, str], tuple[int, str]] = {
+    (
+        "veritas_os/policy/keycloak_proposal_ipc.py",
+        "ProposalIPC.__init__",
+        "os.chown",
+    ): (1, "local_ipc_socket_ownership"),
+    (
+        "veritas_os/policy/keycloak_proposal_ipc.py",
+        "ProposalIPC.__init__",
+        "os.fspath",
+    ): (1, "local_ipc_path_conversion"),
+    (
+        "veritas_os/policy/keycloak_proposal_ipc.py",
+        "ProposalIPC.__init__",
+        "os.geteuid",
+    ): (2, "local_ipc_owner_validation"),
+    (
+        "veritas_os/policy/keycloak_proposal_ipc.py",
+        "ProposalIPC.__init__",
+        "socket.socket",
+    ): (1, "local_proposal_listener_outside_v1"),
+    (
+        "veritas_os/policy/keycloak_proposal_ipc.py",
+        "ProposalIPC.__init__",
+        "socket.socket.bind",
+    ): (1, "local_proposal_listener_outside_v1"),
+    (
+        "veritas_os/policy/keycloak_proposal_ipc.py",
+        "ProposalIPC.__init__",
+        "socket.socket.close",
+    ): (1, "local_ipc_cleanup"),
+    (
+        "veritas_os/policy/keycloak_proposal_ipc.py",
+        "ProposalIPC.__init__",
+        "socket.socket.listen",
+    ): (1, "local_proposal_listener_outside_v1"),
     (
         "veritas_os/policy/keycloak_lab_executor.py",
         "KeycloakLabExecutor._execute",
@@ -562,6 +621,11 @@ DECLARED_EFFECT_USAGE_CONTEXTS: dict[tuple[str, str, str], tuple[int, str]] = {
 
 DECLARED_EFFECT_SINK_CONTEXTS: dict[tuple[str, str, str], str] = {
     (
+        "veritas_os/policy/keycloak_proposal_ipc.py",
+        "ProposalIPC.__init__",
+        "socket.socket",
+    ): "local_proposal_listener_outside_v1",
+    (
         "veritas_os/policy/keycloak_lab_executor.py",
         "KeycloakLabExecutor._post_once",
         "asyncio.open_connection",
@@ -664,8 +728,11 @@ DECLARED_REVIEWED_DEPENDENCIES = {
     "secrets": "stdlib_non_effect",
     "socket": "effect_capable",
     "ssl": "non_effect_support",
+    "stat": "stdlib_non_effect",
+    "struct": "stdlib_non_effect",
     "tarfile": "local_io_capable",
     "threading": "stdlib_non_effect",
+    "time": "stdlib_non_effect",
     "typing": "stdlib_non_effect",
     "urllib.error": "non_effect_support",
     "urllib.parse": "non_effect_support",
@@ -4260,6 +4327,16 @@ def main() -> int:
     declared_capability_set = set(DECLARED_EFFECT_CAPABILITIES)
     declared_sink_set = set(DECLARED_EFFECT_SINKS)
     declared_dependency_set = set(DECLARED_REVIEWED_DEPENDENCIES)
+    # The bounded scanner does not propagate self._listener between methods.
+    # Keep the local IPC receiver subject to explicit source review, including
+    # accept/recv/peer credentials and cleanup that are outside that analysis.
+    # A changed or missing receiver requires review, never automatic approval.
+    ipc_path = POLICY_ROOT / "keycloak_proposal_ipc.py"
+    ipc_source_sha256 = (
+        hashlib.sha256(ipc_path.read_bytes()).hexdigest()
+        if ipc_path.is_file() else None
+    )
+    ipc_source_reviewed = ipc_source_sha256 == "00be86497450cf73112c0eb024cecf11444a03981709503f8a27f571e2e73027"
     regressions_passed, regression_results = run_static_inventory_regressions()
     attribute_regression_results = [
         row
@@ -4382,6 +4459,7 @@ def main() -> int:
     }
     passed = (
         validation.valid
+        and ipc_source_reviewed
         and not unsupported
         and nested_regressions_passed
         and unsupported_regressions_passed
@@ -4617,6 +4695,8 @@ def main() -> int:
         "proof-report.json",
         {
             **provenance,
+            "local_proposal_ipc_source_reviewed": ipc_source_reviewed,
+            "local_proposal_ipc_source_sha256": ipc_source_sha256,
             "dependency_set_equality": (
                 discovered_dependency_set == declared_dependency_set
             ),
