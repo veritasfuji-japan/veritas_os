@@ -96,6 +96,12 @@ jobs:
             sleep 2
           done
           exit 1
+      - name: Prepare disposable offline agent probe image
+        run: |
+          set -euo pipefail
+          docker pull python:3.12-slim
+          image_id="$(docker image inspect --format '{{.Id}}' python:3.12-slim)"
+          echo "VERITAS_AGENT_PROBE_IMAGE=$image_id" >> "$GITHUB_ENV"
       - name: Verify scoped grant and read-only reconciliation
         env:
           VERITAS_KEYCLOAK_EVIDENCE_DIR: ${{ runner.temp }}/keycloak-rehearsal-cases
@@ -114,7 +120,7 @@ jobs:
           for scenario in (
               "restore_after_grant", "restore_then_resume", "restore_then_resume_worker",
               "same_authorization_32_consumers", "permit_boundary",
-              "reader_isolation",
+              "reader_isolation", "agent_network_none",
               "missing_authority", "missing_human", "expired_authorization",
               "substituted_role", "current_risk_denial", "changed_gate_context",
               "tampered_signature", "untrusted_issuer_key",
@@ -310,6 +316,67 @@ jobs:
         with:
           name: keycloak-reader-isolation-evidence-${{ github.sha }}
           path: ${{ runner.temp }}/keycloak-worker-evidence/reader_isolation.json
+          if-no-files-found: error
+      - name: Verify offline agent isolation evidence
+        env:
+          WORKER_EVIDENCE_DIR: ${{ runner.temp }}/keycloak-worker-evidence
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python - "$WORKER_EVIDENCE_DIR/agent_network_none.json" <<'PYTHON'
+          import json
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          evidence = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          expected = {
+              "tested_sha": os.environ["GITHUB_SHA"],
+              "scenario": "agent_network_none",
+              "probe_image_id": os.environ["VERITAS_AGENT_PROBE_IMAGE"],
+              "container_network_mode": "none",
+              "no_mounts": True,
+              "read_only_rootfs": True,
+              "probe": {
+                  "blocked": dict.fromkeys((
+                      "provider_container", "provider_host_loopback",
+                      "database_host_loopback", "private_tls_loopback",
+                  ), True),
+                  "uid": 65534, "gid": 65534,
+                  "loopback_only": True,
+                  "no_effective_capabilities": True,
+                  "no_new_privileges": True,
+                  "protected_marker_absent": True,
+                  "selected_secret_env_absent": True,
+                  "docker_socket_absent": True,
+              },
+              "governed_posts": 1, "grant_events": 1, "recovery_posts": 0,
+          }
+          def exact(actual, wanted):
+              if type(actual) is not type(wanted):
+                  return False
+              if isinstance(wanted, dict):
+                  return actual.keys() == wanted.keys() and all(
+                      exact(actual[key], value) for key, value in wanted.items()
+                  )
+              return actual == wanted
+
+          if set(evidence) != set(expected) | {"confirmation_hash"}:
+              raise SystemExit("Unexpected offline agent isolation evidence fields")
+          for field, value in expected.items():
+              if not exact(evidence[field], value):
+                  raise SystemExit(f"Invalid offline agent isolation evidence: {field}")
+          if not re.fullmatch(r"sha256:[0-9a-f]{64}", evidence["probe_image_id"]):
+              raise SystemExit("Invalid probe image ID")
+          if not re.fullmatch(r"[0-9a-f]{64}", evidence["confirmation_hash"]):
+              raise SystemExit("Invalid confirmation hash")
+          PYTHON
+      - name: Upload offline agent isolation evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: keycloak-agent-network-none-evidence-${{ github.sha }}
+          path: ${{ runner.temp }}/keycloak-worker-evidence/agent_network_none.json
           if-no-files-found: error
       - name: Verify and bind worker restore evidence
         env:
