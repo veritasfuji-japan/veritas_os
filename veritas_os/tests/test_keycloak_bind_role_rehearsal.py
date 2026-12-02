@@ -1614,8 +1614,28 @@ assert not Path("/var/run/docker.sock").exists()
 assert not any(key in os.environ for key in (
     "KC_BOOTSTRAP_ADMIN_PASSWORD", "VERITAS_DATABASE_URL", "PGPASSWORD",
 ))
-for raw in (sys.argv[1].encode(), sys.argv[1].encode(), b"x" * 513,
-            b'{"authorization":"untrusted"}'):
+from uuid import uuid4
+import json
+from time import monotonic
+
+# Keep one valid proposal stream open without EOF to exercise the total
+# receive deadline. The receiver must not accept even a valid prefix.
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+    conn.settimeout(5)
+    conn.connect("/proposal/proposal.sock")
+    started = monotonic()
+    conn.sendall(sys.argv[1].encode())
+    assert conn.recv(1) == b""
+    assert 1.5 <= monotonic() - started <= 4.5
+
+payload = json.loads(sys.argv[1])
+frames = [sys.argv[1].encode(), sys.argv[1].encode(), b"x" * 513,
+          b'{"authorization":"untrusted"}']
+# The first proposal plus 127 distinct IDs fills the volatile registry.
+for _ in range(128):
+    frames.append(json.dumps({**payload, "proposal_id": str(uuid4())}).encode())
+frames.append(sys.argv[1].encode())
+for raw in frames:
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
         conn.settimeout(5)
         conn.connect("/proposal/proposal.sock")
@@ -1634,6 +1654,43 @@ for raw in (sys.argv[1].encode(), sys.argv[1].encode(), b"x" * 513,
                         ) as peer:
                             peer.connect(str(directory / "proposal.sock"))
                             assert ipc.receive_once().status == "PEER_REJECTED"
+
+                        # A real peer with matching UID but different primary GID.
+                        # The supplementary group allows filesystem traversal only.
+                        wrong_gid = 65534 if gid != 65534 else 65533
+                        wrong_name = f"veritas-proposal-wrong-gid-{uuid4().hex}"
+                        wrong_probe = (
+                            "import os,socket;"
+                            "assert os.getuid()==65534;"
+                            f"assert os.getgid()=={wrong_gid};"
+                            "s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM);"
+                            "s.settimeout(5);s.connect('/proposal/proposal.sock');"
+                            "s.shutdown(socket.SHUT_WR);assert s.recv(1)==b'';s.close()"
+                        )
+                        try:
+                            subprocess.run(
+                                ["docker", "create", "--name", wrong_name,
+                                 "--network", "none", "--user", f"65534:{wrong_gid}",
+                                 "--group-add", str(gid), "--read-only",
+                                 "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
+                                 "--mount", f"type=bind,src={directory},dst=/proposal,readonly",
+                                 image, "python", "-I", "-c", wrong_probe],
+                                check=True, capture_output=True, timeout=30,
+                            )
+                            wrong_receipt, _ = await asyncio.gather(
+                                asyncio.to_thread(ipc.receive_once),
+                                asyncio.to_thread(
+                                    subprocess.run, ["docker", "start", "-a", wrong_name],
+                                    check=True, capture_output=True, timeout=30,
+                                ),
+                            )
+                            assert wrong_receipt.status == "PEER_REJECTED"
+                            assert wrong_receipt.proposal_id is None
+                        finally:
+                            subprocess.run(
+                                ["docker", "rm", "-f", wrong_name],
+                                check=True, capture_output=True, timeout=30,
+                            )
 
                         name = f"veritas-proposal-{uuid4().hex}"
                         try:
@@ -1659,7 +1716,7 @@ for raw in (sys.argv[1].encode(), sys.argv[1].encode(), b"x" * 513,
 
                             async def receive():
                                 return await asyncio.to_thread(
-                                    lambda: [ipc.receive_once() for _ in range(4)],
+                                    lambda: [ipc.receive_once() for _ in range(134)],
                                 )
 
                             receipts, _ = await asyncio.gather(
@@ -1677,10 +1734,20 @@ for raw in (sys.argv[1].encode(), sys.argv[1].encode(), b"x" * 513,
                     assert not (directory / "proposal.sock").exists()
                 statuses = [receipt.status for receipt in receipts]
                 assert statuses == [
-                    "PROPOSAL_ONLY", "DUPLICATE", "INPUT_REJECTED", "INPUT_REJECTED",
+                    "TIMEOUT", "PROPOSAL_ONLY", "DUPLICATE",
+                    "INPUT_REJECTED", "INPUT_REJECTED",
+                    *(["PROPOSAL_ONLY"] * 127), "CAPACITY_REJECTED", "DUPLICATE",
                 ]
-                assert receipts[0].proposal_id == json.loads(payload)["proposal_id"]
-                assert all(receipt.proposal_id is None for receipt in receipts[1:])
+                assert receipts[1].proposal_id == json.loads(payload)["proposal_id"]
+                accepted_ids = {
+                    receipt.proposal_id for receipt in receipts
+                    if receipt.status == "PROPOSAL_ONLY"
+                }
+                assert len(accepted_ids) == 128 and None not in accepted_ids
+                assert all(
+                    receipt.proposal_id is None for receipt in receipts
+                    if receipt.status != "PROPOSAL_ONLY"
+                )
                 assert await store.get(first[2].authorization_id) is None
                 assert posts == [] and received_requests == []
                 assert await bridge.audit_events(require_available=True) == []
@@ -1710,7 +1777,10 @@ for raw in (sys.argv[1].encode(), sys.argv[1].encode(), b"x" * 513,
                             ["git", "rev-parse", "HEAD"], text=True,
                         ).strip(),
                         "scenario": scenario, "probe_image_id": image,
-                        "peer_rejected": True, "statuses": statuses,
+                        "peer_rejected": True,
+                        "wrong_gid_rejected": True,
+                        "statuses": statuses,
+                        "accepted_unique_proposals": len(accepted_ids),
                         "network_none": True, "only_readonly_ipc_mount": True,
                         "proposal_only_posts": 0, "proposal_only_grant_events": 0,
                         "authorization_unconsumed_after_proposal": True,
