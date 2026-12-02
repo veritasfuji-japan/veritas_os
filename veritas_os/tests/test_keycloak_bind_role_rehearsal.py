@@ -1250,6 +1250,7 @@ async def lab_db_pool(monkeypatch):
         "lost_commit",
         "contention",
         "same_authorization_32_consumers",
+        "permit_boundary",
         "substituted",
         "slow_recheck",
         "risk_expires",
@@ -1337,7 +1338,13 @@ async def test_keycloak_lab_executor_https_boundary(
 
         async def forward(reader, writer):
             try:
-                raw = await reader.readuntil(b"\r\n\r\n")
+                try:
+                    raw = await reader.readuntil(b"\r\n\r\n")
+                except asyncio.IncompleteReadError as exc:
+                    if scenario == "permit_boundary" and not exc.partial:
+                        # A TLS connection without HTTP bytes is not a POST.
+                        return
+                    raise
                 request, *lines = raw.decode("ascii").split("\r\n")[:-2]
                 method, path, _ = request.split(" ")
                 received_requests.append((method, path))
@@ -1557,7 +1564,117 @@ async def test_keycloak_lab_executor_https_boundary(
                         ),
                         403,
                     )
-            if scenario in NEGATIVE_GRANT_CASES:
+            if scenario == "permit_boundary":
+                import hashlib
+
+                from veritas_os.policy.bind_execution_capability import (
+                    BindExecutionCapabilityError,
+                    BoundExecutionPermit,
+                )
+
+                bridge = KeycloakBridge(upstream, keycloak, None)
+                assert await bridge.audit_events(require_available=True) == []
+                assert await bridge.mappings() == []
+                store = PostgresAtomicAuthorizationConsumptionStore()
+                assert await store.get(first[2].authorization_id) is None
+                actual_post = executor._post_once
+                observations = {}
+
+                async def probe(dispatch, binding, permit, credential, recheck):
+                    # Exercise the real sink with the genuine committed attempt.
+                    # Fault injection changes only the input to that sink.
+                    changed_body = dispatch.body_bytes + b" "
+                    altered = replace(
+                        dispatch, body_bytes=changed_body,
+                        body_digest=hashlib.sha256(changed_body).hexdigest(),
+                    )
+
+                    async def rejected(name, candidate, candidate_binding, candidate_permit, code):
+                        before = (len(received_requests), len(posts))
+                        with pytest.raises(BindExecutionCapabilityError, match=f"^{code}$"):
+                            await actual_post(
+                                candidate, candidate_binding, candidate_permit, credential, recheck,
+                            )
+                        assert (len(received_requests), len(posts)) == before
+                        observations[name] = {"code": code, "additional_posts": 0}
+
+                    await rejected(
+                        "missing_permit", dispatch, binding, None,
+                        "PERMIT_PROVENANCE_INVALID",
+                    )
+                    await rejected(
+                        "reconstructed_permit", dispatch, binding,
+                        object.__new__(BoundExecutionPermit), "PERMIT_PROVENANCE_INVALID",
+                    )
+                    await rejected(
+                        "changed_body", altered, binding, permit,
+                        "PERMIT_FINAL_DISPATCH_MISMATCH",
+                    )
+                    await rejected(
+                        "changed_binding", dispatch, replace(binding, operation_id="other"),
+                        permit, "PERMIT_BINDING_MISMATCH",
+                    )
+                    assert await bridge.audit_events(require_available=True) == []
+                    assert await bridge.mappings() == []
+                    assert received_requests == [] and posts == []
+
+                    result = await actual_post(dispatch, binding, permit, credential, recheck)
+                    assert result == "HTTP_204_UNVERIFIED"
+                    assert posts == [first[1].body]
+                    await rejected(
+                        "replayed_permit", dispatch, binding, permit, "PERMIT_NOT_ACTIVE",
+                    )
+                    return result
+
+                with monkeypatch.context() as probe_patch:
+                    probe_patch.setattr(executor, "_post_once", probe)
+                    result = await executor.execute(**args)
+                assert result is not None and result.observation == "HTTP_204_UNVERIFIED"
+                assert set(observations) == {
+                    "missing_permit", "reconstructed_permit", "changed_body",
+                    "changed_binding", "replayed_permit",
+                }
+                assert len(received_requests) == 1
+                assert posts == [first[1].body]
+                assert await store.get(first[2].authorization_id) is not None
+                events = await bridge.audit_events(require_available=True)
+                assert len(events) == 1
+                assert events[0]["authDetails"]["userId"] == keycloak["writer_user"]
+                assert events[0]["operationType"] == "CREATE"
+                assert events[0]["resourceType"] == "CLIENT_ROLE_MAPPING"
+                assert await bridge.mappings() == [
+                    {key: keycloak["role"][key] for key in ("id", "name")}
+                ]
+                effect = await PostgresAtomicEffectStateStore().get(result.operation_id)
+                assert effect is not None
+                evidence = await _read_durable_grant(
+                    effect.operation_id, effect.record_hash, keycloak, lab_deployment=deployment,
+                )
+                assert evidence["grant_events"] == 1
+                assert evidence["recovery_post_requests"] == 0
+                assert evidence["confirmation_hash"] is not None
+                assert posts == [first[1].body]
+
+                directory = os.getenv("VERITAS_KEYCLOAK_WORKER_EVIDENCE_DIR")
+                if directory:
+                    evidence_dir = Path(directory)
+                    evidence_dir.mkdir(parents=True, exist_ok=True)
+                    (evidence_dir / "permit_boundary.json").write_text(
+                        json.dumps({
+                            "tested_sha": subprocess.check_output(
+                                ["git", "rev-parse", "HEAD"], text=True
+                            ).strip(),
+                            "scenario": scenario,
+                            "rejections": observations,
+                            "received_requests": len(received_requests),
+                            "posts": len(posts),
+                            "grant_events": len(events),
+                            "recovery_posts": evidence["recovery_post_requests"],
+                            "confirmation_hash": evidence["confirmation_hash"],
+                            "role_mapping_verified": True,
+                        }, indent=2) + "\n", encoding="utf-8",
+                    )
+            elif scenario in NEGATIVE_GRANT_CASES:
                 import base64
 
                 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -2221,6 +2338,7 @@ async def test_keycloak_lab_executor_https_boundary(
             expected_posts = {
                 "contention": 1,
                 "same_authorization_32_consumers": 1,
+                "permit_boundary": 1,
                 "lost_response": 1,
                 "restore_after_grant": 1,
                 "restore_then_resume": 2,
