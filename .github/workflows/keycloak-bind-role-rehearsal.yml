@@ -114,6 +114,7 @@ jobs:
           for scenario in (
               "restore_after_grant", "restore_then_resume", "restore_then_resume_worker",
               "same_authorization_32_consumers", "permit_boundary",
+              "reader_isolation",
               "missing_authority", "missing_human", "expired_authorization",
               "substituted_role", "current_risk_denial", "changed_gate_context",
               "tampered_signature", "untrusted_issuer_key",
@@ -263,6 +264,52 @@ jobs:
         with:
           name: keycloak-permit-boundary-evidence-${{ github.sha }}
           path: ${{ runner.temp }}/keycloak-worker-evidence/permit_boundary.json
+          if-no-files-found: error
+      - name: Verify Keycloak reader isolation evidence
+        env:
+          WORKER_EVIDENCE_DIR: ${{ runner.temp }}/keycloak-worker-evidence
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python - "$WORKER_EVIDENCE_DIR/reader_isolation.json" <<'PYTHON'
+          import json
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          evidence = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          denials = {
+              f"{identity}:{operation}": 401 if identity == "anonymous" else 403
+              for identity in ("reader", "audit_reader", "anonymous")
+              for operation in ("grant", "remove_grant", "delete_audit")
+          }
+          denials.update({
+              f"{identity}:{operation}": 403
+              for identity in ("reader", "audit_reader")
+              for operation in ("remove_existing_grant", "delete_existing_audit")
+          })
+          expected = {
+              "tested_sha": os.environ["GITHUB_SHA"],
+              "scenario": "reader_isolation",
+              "denials": denials,
+              "governed_posts": 1, "grant_events": 1,
+              "existing_mapping_and_audit_preserved": True,
+              "recovery_posts": 0,
+          }
+          if set(evidence) != set(expected) | {"confirmation_hash"}:
+              raise SystemExit("Unexpected reader isolation evidence fields")
+          for field, value in expected.items():
+              if type(evidence[field]) is not type(value) or evidence[field] != value:
+                  raise SystemExit(f"Invalid reader isolation evidence: {field}")
+          if not re.fullmatch(r"[0-9a-f]{64}", evidence["confirmation_hash"]):
+              raise SystemExit("Invalid confirmation hash")
+          PYTHON
+      - name: Upload Keycloak reader isolation evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: keycloak-reader-isolation-evidence-${{ github.sha }}
+          path: ${{ runner.temp }}/keycloak-worker-evidence/reader_isolation.json
           if-no-files-found: error
       - name: Verify and bind worker restore evidence
         env:
