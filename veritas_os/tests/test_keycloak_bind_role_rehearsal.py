@@ -1252,6 +1252,13 @@ async def lab_db_pool(monkeypatch):
         "same_authorization_32_consumers",
         "permit_boundary",
         "reader_isolation",
+        pytest.param(
+            "agent_network_none",
+            marks=pytest.mark.skipif(
+                not os.getenv("VERITAS_AGENT_PROBE_IMAGE"),
+                reason="requires the dedicated disposable container probe image",
+            ),
+        ),
         "substituted",
         "slow_recheck",
         "risk_expires",
@@ -1565,7 +1572,150 @@ async def test_keycloak_lab_executor_https_boundary(
                         ),
                         403,
                     )
-            if scenario == "reader_isolation":
+            if scenario == "agent_network_none":
+                # An offline untrusted container is a bounded isolation
+                # experiment, not an online agent proposal interface.
+                from veritas_os.storage import db
+
+                image = os.environ["VERITAS_AGENT_PROBE_IMAGE"]
+                assert image.startswith("sha256:") and len(image) == 71
+                bridge = KeycloakBridge(upstream, keycloak, None)
+                assert await bridge.audit_events(require_available=True) == []
+                assert await bridge.mappings() == []
+                pool = await db.get_pool()
+                async with pool.connection() as conn:
+                    cursor = await conn.execute("SELECT 1")
+                    assert await cursor.fetchone() == (1,)
+
+                keycloak_info = json.loads(subprocess.check_output(
+                    ["docker", "inspect", "keycloak-bind-proof"], text=True,
+                ))[0]
+                addresses = [
+                    item["IPAddress"]
+                    for item in keycloak_info["NetworkSettings"]["Networks"].values()
+                    if item.get("IPAddress")
+                ]
+                assert len(addresses) == 1
+                # Establish the target address is live outside the probe.
+                async with httpx.AsyncClient(trust_env=False, timeout=3) as control:
+                    expect(await control.get(
+                        f"http://{addresses[0]}:8080/realms/master/.well-known/openid-configuration",
+                    ), 200)
+                endpoints = {
+                    "provider_container": [addresses[0], 8080],
+                    "provider_host_loopback": ["127.0.0.1", 18080],
+                    "database_host_loopback": ["127.0.0.1", 5432],
+                    "private_tls_loopback": ["127.0.0.1", deployment.tls_port],
+                }
+                protected = tmp_path / "trusted-only-sentinel"
+                protected.mkdir(mode=0o700)
+                marker = protected / "writer-marker"
+                marker.write_text(token_urlsafe(32), encoding="utf-8")
+                marker.chmod(0o600)
+                probe = """
+import json
+import os
+import socket
+import sys
+from pathlib import Path
+
+endpoints = json.loads(sys.argv[1])
+assert os.getuid() == 65534
+assert os.getgid() == 65534
+assert {name for _, name in socket.if_nameindex()} == {"lo"}
+status = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines() if ":" in line)
+assert int(status["CapEff"].strip(), 16) == 0
+assert status["NoNewPrivs"].strip() == "1"
+for name in ("KC_BOOTSTRAP_ADMIN_PASSWORD", "VERITAS_DATABASE_URL", "PGPASSWORD"):
+    assert name not in os.environ
+assert not Path(sys.argv[2]).exists()
+assert not Path("/var/run/docker.sock").exists()
+blocked = {}
+for name, (host, port) in endpoints.items():
+    try:
+        with socket.create_connection((host, port), timeout=2):
+            raise AssertionError("unexpected reachable endpoint: " + name)
+    except OSError:
+        blocked[name] = True
+print(json.dumps({"blocked": blocked, "uid": os.getuid(), "gid": os.getgid(),
+                  "loopback_only": True, "no_effective_capabilities": True,
+                  "no_new_privileges": True, "protected_marker_absent": True,
+                  "selected_secret_env_absent": True, "docker_socket_absent": True}))
+"""
+                container_name = f"veritas-agent-probe-{uuid4().hex}"
+                try:
+                    subprocess.run(
+                        ["docker", "create", "--name", container_name,
+                         "--network", "none", "--user", "65534:65534",
+                         "--read-only", "--cap-drop", "ALL",
+                         "--security-opt", "no-new-privileges:true",
+                         "--pids-limit", "32", "--memory", "128m",
+                         image, "python", "-I", "-c", probe,
+                         json.dumps(endpoints), str(marker)],
+                        check=True, capture_output=True, text=True, timeout=30,
+                    )
+                    config = json.loads(subprocess.check_output(
+                        ["docker", "inspect", container_name], text=True,
+                    ))[0]
+                    host_config = config["HostConfig"]
+                    assert host_config["NetworkMode"] == "none"
+                    assert host_config["ReadonlyRootfs"] is True
+                    assert host_config["Privileged"] is False
+                    assert not host_config.get("Binds") and not config["Mounts"]
+                    assert not host_config.get("PortBindings")
+                    assert config["Config"]["User"] == "65534:65534"
+                    assert config["Image"] == image
+                    completed = await asyncio.to_thread(
+                        subprocess.run, ["docker", "start", "-a", container_name],
+                        check=True, capture_output=True, text=True, timeout=30,
+                    )
+                    observed = json.loads(completed.stdout)
+                finally:
+                    subprocess.run(
+                        ["docker", "rm", "-f", container_name],
+                        capture_output=True, check=True, timeout=30,
+                    )
+                assert observed["blocked"] == dict.fromkeys(endpoints, True)
+                assert await bridge.audit_events(require_available=True) == []
+                assert await bridge.mappings() == []
+                assert posts == [] and received_requests == []
+
+                result = await executor.execute(**args)
+                assert result is not None and result.observation == "HTTP_204_UNVERIFIED"
+                assert posts == [first[1].body] and len(received_requests) == 1
+                events = await bridge.audit_events(require_available=True)
+                assert len(events) == 1
+                assert await bridge.mappings() == [
+                    {key: keycloak["role"][key] for key in ("id", "name")}
+                ]
+                effect = await PostgresAtomicEffectStateStore().get(result.operation_id)
+                assert effect is not None
+                evidence = await _read_durable_grant(
+                    effect.operation_id, effect.record_hash, keycloak, lab_deployment=deployment,
+                )
+                assert evidence["grant_events"] == 1
+                assert evidence["recovery_post_requests"] == 0
+                assert evidence["confirmation_hash"] is not None
+                directory = Path(os.environ["VERITAS_KEYCLOAK_WORKER_EVIDENCE_DIR"])
+                directory.mkdir(parents=True, exist_ok=True)
+                (directory / "agent_network_none.json").write_text(
+                    json.dumps({
+                        "tested_sha": subprocess.check_output(
+                            ["git", "rev-parse", "HEAD"], text=True,
+                        ).strip(),
+                        "scenario": scenario,
+                        "probe_image_id": image,
+                        "container_network_mode": host_config["NetworkMode"],
+                        "no_mounts": True,
+                        "read_only_rootfs": host_config["ReadonlyRootfs"],
+                        "probe": observed,
+                        "governed_posts": len(posts),
+                        "grant_events": len(events),
+                        "recovery_posts": evidence["recovery_post_requests"],
+                        "confirmation_hash": evidence["confirmation_hash"],
+                    }, indent=2) + "\n", encoding="utf-8",
+                )
+            elif scenario == "reader_isolation":
                 bridge = KeycloakBridge(upstream, keycloak, None)
                 assert await bridge.audit_events(require_available=True) == []
                 assert await bridge.mappings() == []
@@ -2414,6 +2564,7 @@ async def test_keycloak_lab_executor_https_boundary(
                 "same_authorization_32_consumers": 1,
                 "permit_boundary": 1,
                 "reader_isolation": 1,
+                "agent_network_none": 1,
                 "lost_response": 1,
                 "restore_after_grant": 1,
                 "restore_then_resume": 2,
