@@ -46,7 +46,7 @@ def issue_for_payload(directory: Path, payload: dict[str, str]):
     )
 
 
-def issue_for_action(directory, overrides, action_contract, *, endpoint_overrides, credential_overrides):
+def issue_for_action(directory, overrides, action_contract, *, endpoint_overrides, credential_overrides, prepare_only=False):
     """Capture an API decision and issue a native grant using synthetic authority sources."""
     output = directory / "capture.json"
     code = (
@@ -71,7 +71,10 @@ def issue_for_action(directory, overrides, action_contract, *, endpoint_override
         promotion, now, endpoint_overrides=endpoint_overrides,
         credential_overrides=credential_overrides,
     )
-    artifact, inputs, *_ = _setup(source, action_contract, now)
+    prepared = _setup(source, action_contract, now, prepare_only=prepare_only)
+    if prepare_only:
+        return prepared
+    artifact, inputs, *_ = prepared
     return artifact, inputs
 
 
