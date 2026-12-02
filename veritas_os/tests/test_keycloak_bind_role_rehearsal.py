@@ -1251,6 +1251,7 @@ async def lab_db_pool(monkeypatch):
         "contention",
         "same_authorization_32_consumers",
         "permit_boundary",
+        "reader_isolation",
         "substituted",
         "slow_recheck",
         "risk_expires",
@@ -1564,7 +1565,80 @@ async def test_keycloak_lab_executor_https_boundary(
                         ),
                         403,
                     )
-            if scenario == "permit_boundary":
+            if scenario == "reader_isolation":
+                bridge = KeycloakBridge(upstream, keycloak, None)
+                assert await bridge.audit_events(require_available=True) == []
+                assert await bridge.mappings() == []
+                resource = f"/admin/realms/{target.realm_name}"
+                event_path = resource + "/admin-events"
+                denied = {}
+                # The identities are intentionally synthetic, in a fresh realm.
+                # Use a real non-empty grant payload rather than an empty no-op.
+                grant = json.loads(first[1].body)
+                for identity in ("reader", "audit_reader", "anonymous"):
+                    headers = {} if identity == "anonymous" else bearer(keycloak[identity])
+                    status = 401 if identity == "anonymous" else 403
+                    for operation, method, path, options in (
+                        ("grant", "POST", expected_path, {"json": grant}),
+                        ("remove_grant", "DELETE", expected_path, {"json": grant}),
+                        ("delete_audit", "DELETE", event_path, {}),
+                    ):
+                        response = await upstream.request(method, path, headers=headers, **options)
+                        assert response.status_code == status, (identity, operation, response.status_code)
+                        denied[f"{identity}:{operation}"] = response.status_code
+                assert await bridge.audit_events(require_available=True) == []
+                assert await bridge.mappings() == []
+                assert posts == [] and received_requests == []
+
+                # A valid governed grant supplies a positive control with the
+                # exact same non-empty payload. Then verify that the readers
+                # cannot remove it or delete the corresponding audit record.
+                result = await executor.execute(**args)
+                assert result is not None and result.observation == "HTTP_204_UNVERIFIED"
+                assert posts == [first[1].body]
+                events = await bridge.audit_events(require_available=True)
+                mappings = await bridge.mappings()
+                assert len(events) == 1
+                assert mappings == [{key: keycloak["role"][key] for key in ("id", "name")}]
+                for identity in ("reader", "audit_reader"):
+                    headers = bearer(keycloak[identity])
+                    for operation, path, options in (
+                        ("remove_existing_grant", expected_path, {"json": grant}),
+                        ("delete_existing_audit", event_path, {}),
+                    ):
+                        response = await upstream.request("DELETE", path, headers=headers, **options)
+                        assert response.status_code == 403
+                        denied[f"{identity}:{operation}"] = response.status_code
+                assert await bridge.audit_events(require_available=True) == events
+                assert await bridge.mappings() == mappings
+                assert len(received_requests) == 1 and posts == [first[1].body]
+                effect = await PostgresAtomicEffectStateStore().get(result.operation_id)
+                assert effect is not None
+                evidence = await _read_durable_grant(
+                    effect.operation_id, effect.record_hash, keycloak, lab_deployment=deployment,
+                )
+                assert evidence["grant_events"] == 1
+                assert evidence["recovery_post_requests"] == 0
+                assert evidence["confirmation_hash"] is not None
+                directory = os.getenv("VERITAS_KEYCLOAK_WORKER_EVIDENCE_DIR")
+                if directory:
+                    evidence_dir = Path(directory)
+                    evidence_dir.mkdir(parents=True, exist_ok=True)
+                    (evidence_dir / "reader_isolation.json").write_text(
+                        json.dumps({
+                            "tested_sha": subprocess.check_output(
+                                ["git", "rev-parse", "HEAD"], text=True
+                            ).strip(),
+                            "scenario": scenario,
+                            "denials": denied,
+                            "governed_posts": len(posts),
+                            "grant_events": len(events),
+                            "existing_mapping_and_audit_preserved": True,
+                            "recovery_posts": evidence["recovery_post_requests"],
+                            "confirmation_hash": evidence["confirmation_hash"],
+                        }, indent=2) + "\n", encoding="utf-8",
+                    )
+            elif scenario == "permit_boundary":
                 import hashlib
 
                 from veritas_os.policy.bind_execution_capability import (
@@ -2339,6 +2413,7 @@ async def test_keycloak_lab_executor_https_boundary(
                 "contention": 1,
                 "same_authorization_32_consumers": 1,
                 "permit_boundary": 1,
+                "reader_isolation": 1,
                 "lost_response": 1,
                 "restore_after_grant": 1,
                 "restore_then_resume": 2,
