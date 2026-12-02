@@ -275,6 +275,34 @@ def _signed_authority_artifact(
     return artifact, contract, verifier, policy
 
 
+@pytest.mark.parametrize("malformed", [None, [], "", 0, True])
+def test_authority_artifact_requires_object(malformed) -> None:
+    """Reject missing and non-object evidence before invoking trust backends."""
+    _, contract, _, policy = _signed_authority_artifact()
+
+    class ForbiddenVerifier:
+        def verify(self, artifact):
+            pytest.fail("malformed authority evidence reached signature verification")
+
+    class ForbiddenRevocation:
+        def check(self, evidence_id, *, now):
+            pytest.fail("malformed authority evidence reached revocation checking")
+
+    with pytest.raises(ValueError, match="^authority_artifact_object_required$"):
+        verify_authority_evidence_artifact_to_proof(
+            malformed,
+            action_contract=contract,
+            actor_identity="operator:alice",
+            requested_scope=["customer:risk_escalation"],
+            policy_snapshot_id="policy-snapshot-001",
+            signature_verifier=ForbiddenVerifier(),
+            signer_policy=policy,
+            revocation_checker=ForbiddenRevocation(),
+            revocation_policy=AuthorityRevocationPolicy(60, ["revocation-control"]),
+            now=datetime(2026, 4, 26, tzinfo=UTC),
+        )
+
+
 def test_authority_artifact_rejects_future_signed_at() -> None:
     """An artifact cannot claim it was signed after verification time."""
     artifact, contract, verifier, policy = _signed_authority_artifact(
