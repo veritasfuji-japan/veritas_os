@@ -1252,6 +1252,7 @@ async def lab_db_pool(monkeypatch):
         "same_authorization_32_consumers",
         "permit_boundary",
         "reader_isolation",
+        "proposal_boundary",
         pytest.param(
             "agent_network_none",
             marks=pytest.mark.skipif(
@@ -1572,7 +1573,84 @@ async def test_keycloak_lab_executor_https_boundary(
                         ),
                         403,
                     )
-            if scenario == "agent_network_none":
+            if scenario == "proposal_boundary":
+                from dataclasses import asdict
+
+                from veritas_os.policy.keycloak_grant_proposal import (
+                    PROPOSAL_ACTION,
+                    PROPOSAL_SCHEMA,
+                    KeycloakProposalRejected,
+                    parse_keycloak_grant_proposal,
+                )
+
+                bridge = KeycloakBridge(upstream, keycloak, None)
+                store = PostgresAtomicAuthorizationConsumptionStore()
+                assert await store.get(first[2].authorization_id) is None
+                assert await bridge.audit_events(require_available=True) == []
+                assert await bridge.mappings() == []
+                payload = {
+                    "schema": PROPOSAL_SCHEMA,
+                    "action": PROPOSAL_ACTION,
+                    "proposal_id": str(uuid4()),
+                }
+                proposal = parse_keycloak_grant_proposal(json.dumps(payload).encode())
+                assert asdict(proposal) == {"proposal_id": payload["proposal_id"]}
+                assert proposal.proposal_id != event_id
+                rejected_fields = (
+                    "authorization", "human_approval", "permit", "credential",
+                    "endpoint", "target", "event_id", "attempt_id", "callback",
+                )
+                for field in rejected_fields:
+                    with pytest.raises(KeycloakProposalRejected, match="^KGP_FIELDS_INVALID$"):
+                        parse_keycloak_grant_proposal(
+                            json.dumps({**payload, field: "untrusted"}).encode(),
+                        )
+                assert await store.get(first[2].authorization_id) is None
+                assert posts == [] and received_requests == []
+                assert await bridge.audit_events(require_available=True) == []
+                assert await bridge.mappings() == []
+
+                # A separately issued, signed fixture is the positive control.
+                # The proposal identifier is never used to authorize or reserve it.
+                result = await executor.execute(**args)
+                assert result is not None and result.observation == "HTTP_204_UNVERIFIED"
+                assert posts == [first[1].body] and len(received_requests) == 1
+                events = await bridge.audit_events(require_available=True)
+                assert len(events) == 1
+                assert await bridge.mappings() == [
+                    {key: keycloak["role"][key] for key in ("id", "name")}
+                ]
+                assert await store.get(first[2].authorization_id) is not None
+                effect = await PostgresAtomicEffectStateStore().get(result.operation_id)
+                assert effect is not None
+                evidence = await _read_durable_grant(
+                    effect.operation_id, effect.record_hash, keycloak, lab_deployment=deployment,
+                )
+                assert evidence["grant_events"] == 1
+                assert evidence["recovery_post_requests"] == 0
+                assert evidence["confirmation_hash"] is not None
+                directory = os.getenv("VERITAS_KEYCLOAK_WORKER_EVIDENCE_DIR")
+                if directory:
+                    evidence_dir = Path(directory)
+                    evidence_dir.mkdir(parents=True, exist_ok=True)
+                    (evidence_dir / "proposal_boundary.json").write_text(
+                        json.dumps({
+                            "tested_sha": subprocess.check_output(
+                                ["git", "rev-parse", "HEAD"], text=True,
+                            ).strip(),
+                            "scenario": scenario,
+                            "rejected_fields": sorted(rejected_fields),
+                            "proposal_only_posts": 0,
+                            "proposal_only_grant_events": 0,
+                            "authorization_unconsumed_after_proposal": True,
+                            "separate_signed_control": True,
+                            "governed_posts": len(posts),
+                            "grant_events": len(events),
+                            "recovery_posts": evidence["recovery_post_requests"],
+                            "confirmation_hash": evidence["confirmation_hash"],
+                        }, indent=2) + "\n", encoding="utf-8",
+                    )
+            elif scenario == "agent_network_none":
                 # An offline untrusted container is a bounded isolation
                 # experiment, not an online agent proposal interface.
                 from veritas_os.storage import db
@@ -2564,6 +2642,7 @@ print(json.dumps({"blocked": blocked, "uid": os.getuid(), "gid": os.getgid(),
                 "same_authorization_32_consumers": 1,
                 "permit_boundary": 1,
                 "reader_isolation": 1,
+                "proposal_boundary": 1,
                 "agent_network_none": 1,
                 "lost_response": 1,
                 "restore_after_grant": 1,

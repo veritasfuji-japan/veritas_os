@@ -9,6 +9,7 @@ on:
       - 'veritas_os/policy/sandbox_*.py'
       - 'veritas_os/policy/bind_effect_reconciliation.py'
       - 'veritas_os/policy/keycloak_*.py'
+      - 'tests/policy/test_keycloak_grant_proposal.py'
       - 'veritas_os/policy/native_bind_authorization_consumption.py'
       - 'veritas_os/policy/bind_coverage_registry.py'
       - 'veritas_os/policy/bind_execution_capability.py'
@@ -120,7 +121,7 @@ jobs:
           for scenario in (
               "restore_after_grant", "restore_then_resume", "restore_then_resume_worker",
               "same_authorization_32_consumers", "permit_boundary",
-              "reader_isolation", "agent_network_none",
+              "reader_isolation", "agent_network_none", "proposal_boundary",
               "missing_authority", "missing_human", "expired_authorization",
               "substituted_role", "current_risk_denial", "changed_gate_context",
               "tampered_signature", "untrusted_issuer_key",
@@ -377,6 +378,47 @@ jobs:
         with:
           name: keycloak-agent-network-none-evidence-${{ github.sha }}
           path: ${{ runner.temp }}/keycloak-worker-evidence/agent_network_none.json
+          if-no-files-found: error
+      - name: Verify proposal-only boundary evidence
+        env:
+          WORKER_EVIDENCE_DIR: ${{ runner.temp }}/keycloak-worker-evidence
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python -m pytest -q tests/policy/test_keycloak_grant_proposal.py
+          python - "$WORKER_EVIDENCE_DIR/proposal_boundary.json" <<'PYTHON'
+          import json
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          evidence = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          expected = {
+              "tested_sha": os.environ["GITHUB_SHA"],
+              "scenario": "proposal_boundary",
+              "rejected_fields": sorted((
+                  "authorization", "human_approval", "permit", "credential",
+                  "endpoint", "target", "event_id", "attempt_id", "callback",
+              )),
+              "proposal_only_posts": 0, "proposal_only_grant_events": 0,
+              "authorization_unconsumed_after_proposal": True,
+              "separate_signed_control": True,
+              "governed_posts": 1, "grant_events": 1, "recovery_posts": 0,
+          }
+          if set(evidence) != set(expected) | {"confirmation_hash"}:
+              raise SystemExit("Unexpected proposal boundary evidence fields")
+          for field, value in expected.items():
+              if type(evidence[field]) is not type(value) or evidence[field] != value:
+                  raise SystemExit(f"Invalid proposal boundary evidence: {field}")
+          if not re.fullmatch(r"[0-9a-f]{64}", evidence["confirmation_hash"]):
+              raise SystemExit("Invalid confirmation hash")
+          PYTHON
+      - name: Upload proposal boundary evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: keycloak-proposal-boundary-evidence-${{ github.sha }}
+          path: ${{ runner.temp }}/keycloak-worker-evidence/proposal_boundary.json
           if-no-files-found: error
       - name: Verify and bind worker restore evidence
         env:
