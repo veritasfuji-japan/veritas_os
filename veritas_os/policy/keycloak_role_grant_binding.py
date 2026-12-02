@@ -57,10 +57,13 @@ class KeycloakLabDeployment:
     writer_reference_id: str
     writer_scope: str
     require_proposal_association: bool = False
+    require_issuance_claim: bool = False
 
     def __post_init__(self) -> None:
         if (
-            type(self.require_proposal_association) is not bool
+            type(self.require_issuance_claim) is not bool
+            or (self.require_issuance_claim and not self.require_proposal_association)
+            or type(self.require_proposal_association) is not bool
             or type(self.target) is not KeycloakRoleGrantTarget
             or type(self.target.realm_name) is not str
             or not self.target.realm_name.startswith("veritas-rehearsal-")
@@ -97,6 +100,8 @@ class KeycloakLabDeployment:
     def digest(self) -> str:
         """Bind the local TLS peer, target and distinct credential identities."""
         policy = asdict(self)
+        if not self.require_issuance_claim:
+            del policy["require_issuance_claim"]
         # Preserve historical lab digests; the new profile is explicitly bound.
         if not self.require_proposal_association:
             del policy["require_proposal_association"]

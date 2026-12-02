@@ -1256,6 +1256,7 @@ async def lab_db_pool(monkeypatch):
         "proposal_association",
         "mandatory_association",
         "atomic_issuance_claim",
+        "mandatory_issuance",
         pytest.param(
             "proposal_ipc",
             marks=pytest.mark.skipif(
@@ -1403,8 +1404,11 @@ async def test_keycloak_lab_executor_https_boundary(
                 "keycloak:role-grant",
             )
 
-            if scenario in ("mandatory_association", "atomic_issuance_claim"):
-                deployment = replace(deployment, require_proposal_association=True)
+            if scenario in ("mandatory_association", "atomic_issuance_claim", "mandatory_issuance"):
+                deployment = replace(
+                    deployment, require_proposal_association=True,
+                    require_issuance_claim=scenario == "mandatory_issuance",
+                )
 
             def issue(directory, *, deployment=deployment, event_id=event_id, attempt_id=None, prepare_only=False):
                 attempt_id = attempt_id or str(uuid4())
@@ -1447,7 +1451,7 @@ async def test_keycloak_lab_executor_https_boundary(
                 return attempt_id, binding, artifact, inputs
 
             association = None
-            if scenario in ("proposal_association", "mandatory_association", "atomic_issuance_claim"):
+            if scenario in ("proposal_association", "mandatory_association", "atomic_issuance_claim", "mandatory_issuance"):
                 from veritas_os.policy.keycloak_proposal_association import (
                     KeycloakProposalAssociationError,
                     associate_keycloak_proposal,
@@ -1523,7 +1527,7 @@ async def test_keycloak_lab_executor_https_boundary(
                 assert posts == [] and received_requests == []
                 assert await bridge.mappings() == []
                 assert await bridge.audit_events(require_available=True) == []
-            if scenario == "atomic_issuance_claim":
+            if scenario in ("atomic_issuance_claim", "mandatory_issuance"):
                 from veritas_os.policy.keycloak_issuance_claim import (
                     KeycloakIssuanceClaimError,
                     issue_associated_keycloak_authorization,
@@ -1771,7 +1775,138 @@ async def test_keycloak_lab_executor_https_boundary(
                         ),
                         403,
                     )
-            if scenario == "atomic_issuance_claim":
+            if scenario == "mandatory_issuance":
+                from veritas_os.policy.native_bind_authorization import issue_native_bind_authorization
+                from veritas_os.policy.keycloak_issuance_claim import require_keycloak_issued_authorization
+
+                store = PostgresAtomicAuthorizationConsumptionStore()
+                assert await store.get(first[2].authorization_id) is None
+                # A genuine generic signature for an associated event without
+                # an issuance claim must not authorize consumption.
+                bypass_event = f"bypass-{uuid4()}"
+                bypass_association = await associate_keycloak_proposal(
+                    receipt=ProposalIPCReceipt("PROPOSAL_ONLY", str(uuid4())),
+                    event_id=bypass_event, deployment=deployment,
+                )
+                assert bypass_association is not None
+                bypass = issue(
+                    tmp_path / "bypass", event_id=bypass_event,
+                    attempt_id=bypass_association.attempt_id,
+                )
+                # The earlier failed signer left CLAIMED_UNKNOWN. A genuine
+                # generic artifact for precisely that request still must fail.
+                _, failed_inputs, failed_signer, failed_risk, failed_decision, failed_start, failed_end = failed_prepared
+                failed_artifact = issue_native_bind_authorization(
+                    failed_risk, failed_decision, failed_start, failed_end,
+                    **failed_inputs, authorization_issuer_signer=failed_signer,
+                )
+                failed_binding = build_keycloak_role_grant_binding(
+                    target=deployment.target, event_id=failed_event,
+                    attempt_id=failed_association.attempt_id,
+                    deployment_policy_digest=deployment.digest(),
+                )
+                unknown = (
+                    failed_association.attempt_id, failed_binding, failed_artifact, failed_inputs,
+                )
+                rejected = []
+                for label, candidate, trusted_event in (
+                    ("missing_claim", bypass, bypass_event),
+                    ("claimed_unknown", unknown, failed_event),
+                ):
+                    sender, inputs = wiring(candidate, event_id=trusted_event)
+                    with pytest.raises(module.KeycloakLabExecutionError, match="KGR_LAB_EXECUTION_STOPPED"):
+                        await sender.execute(**inputs)
+                    assert await store.get(candidate[2].authorization_id) is None
+                    rejected.append(label)
+                # Exact valid signature and association remain unchanged while
+                # a privileged test fixture perturbs only the issuance record.
+                pool = await get_pool()
+                for field, replacement, original in (
+                    ("authorization_id", "laba:v2:sha256:" + "0" * 64, first[2].authorization_id),
+                    ("signature_digest", "0" * 64, issued_row[2]),
+                    ("association_digest", "0" * 64, association.association_digest),
+                ):
+                    async with pool.connection() as conn:
+                        await conn.execute(
+                            f"UPDATE public.bind_keycloak_issuance_claims SET {field} = %s "
+                            "WHERE business_event_key = %s",
+                            (replacement, association.business_event_key),
+                        )
+                    try:
+                        with pytest.raises(KeycloakIssuanceClaimError, match="KIC_ISSUED_RECORD_REQUIRED"):
+                            await require_keycloak_issued_authorization(
+                                event_id=event_id, attempt_id=association.attempt_id,
+                                deployment=deployment, verified=first[2],
+                            )
+                        with pytest.raises(module.KeycloakLabExecutionError, match="KGR_LAB_EXECUTION_STOPPED"):
+                            await executor.execute(**args)
+                        assert await store.get(first[2].authorization_id) is None
+                        rejected.append(field)
+                    finally:
+                        async with pool.connection() as conn:
+                            await conn.execute(
+                                f"UPDATE public.bind_keycloak_issuance_claims SET {field} = %s "
+                                "WHERE business_event_key = %s",
+                                (original, association.business_event_key),
+                            )
+                # Check fail-closed behaviour on an actual PostgreSQL read
+                # error using a reversible table rename in the disposable DB.
+                async with pool.connection() as conn:
+                    await conn.execute(
+                        "ALTER TABLE public.bind_keycloak_issuance_claims "
+                        "RENAME TO bind_keycloak_issuance_claims_test_unavailable"
+                    )
+                try:
+                    with pytest.raises(KeycloakIssuanceClaimError, match="KIC_ISSUED_RECORD_READ_FAILED"):
+                        await require_keycloak_issued_authorization(
+                            event_id=event_id, attempt_id=association.attempt_id,
+                            deployment=deployment, verified=first[2],
+                        )
+                    with pytest.raises(module.KeycloakLabExecutionError, match="KGR_LAB_EXECUTION_STOPPED"):
+                        await executor.execute(**args)
+                    assert await store.get(first[2].authorization_id) is None
+                    rejected.append("read_failure")
+                finally:
+                    async with pool.connection() as conn:
+                        await conn.execute(
+                            "ALTER TABLE public.bind_keycloak_issuance_claims_test_unavailable "
+                            "RENAME TO bind_keycloak_issuance_claims"
+                        )
+                assert posts == [] and received_requests == []
+                assert await bridge.mappings() == []
+                assert await bridge.audit_events(require_available=True) == []
+                result = await executor.execute(**args)
+                assert result is not None and result.observation == "HTTP_204_UNVERIFIED"
+                assert posts == [first[1].body] and len(received_requests) == 1
+                assert len(await bridge.audit_events(require_available=True)) == 1
+                effect = await PostgresAtomicEffectStateStore().get(result.operation_id)
+                assert effect is not None
+                evidence = await _read_durable_grant(
+                    effect.operation_id, effect.record_hash, keycloak, lab_deployment=deployment,
+                )
+                assert evidence["grant_events"] == 1
+                assert evidence["recovery_post_requests"] == 0
+                assert evidence["confirmation_hash"] is not None
+                directory = os.getenv("VERITAS_KEYCLOAK_WORKER_EVIDENCE_DIR")
+                if directory:
+                    evidence_dir = Path(directory)
+                    evidence_dir.mkdir(parents=True, exist_ok=True)
+                    (evidence_dir / "mandatory_issuance.json").write_text(
+                        json.dumps({
+                            "tested_sha": subprocess.check_output(
+                                ["git", "rev-parse", "HEAD"], text=True,
+                            ).strip(),
+                            "scenario": scenario,
+                            "rejected": rejected,
+                            "negative_authorizations_unconsumed": True,
+                            "negative_posts": 0, "negative_grant_events": 0,
+                            "governed_posts": len(posts),
+                            "grant_events": evidence["grant_events"],
+                            "recovery_posts": evidence["recovery_post_requests"],
+                            "confirmation_hash": evidence["confirmation_hash"],
+                        }, indent=2) + "\n", encoding="utf-8",
+                    )
+            elif scenario == "atomic_issuance_claim":
                 store = PostgresAtomicAuthorizationConsumptionStore()
                 assert await store.get(first[2].authorization_id) is None
                 assert posts == [] and received_requests == []
@@ -3244,6 +3379,7 @@ print(json.dumps({"blocked": blocked, "uid": os.getuid(), "gid": os.getgid(),
                 "proposal_association": 1,
                 "mandatory_association": 1,
                 "atomic_issuance_claim": 1,
+                "mandatory_issuance": 1,
                 "agent_network_none": 1,
                 "lost_response": 1,
                 "restore_after_grant": 1,

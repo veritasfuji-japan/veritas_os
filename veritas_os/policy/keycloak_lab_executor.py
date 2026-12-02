@@ -28,6 +28,7 @@ from veritas_os.policy.keycloak_dispatch_reservation import (
     _verify_keycloak_dispatch,
     reserve_and_commit_keycloak_dispatch,
 )
+from veritas_os.policy.keycloak_issuance_claim import require_keycloak_issued_authorization
 from veritas_os.policy.keycloak_proposal_association import require_keycloak_proposal_association
 from veritas_os.policy.keycloak_role_grant_binding import ACTION, KeycloakLabDeployment
 from veritas_os.policy.live_adapter_bind_authorization_consumption_store import (
@@ -181,7 +182,12 @@ class KeycloakLabExecutor:
             trust_inputs=trust_inputs,
         )
         verified, binding = _verify_keycloak_dispatch(**request)
-        if deployment.require_proposal_association:
+        if deployment.require_issuance_claim:
+            await require_keycloak_issued_authorization(
+                event_id=event_id, attempt_id=attempt_id, deployment=deployment,
+                verified=verified,
+            )
+        elif deployment.require_proposal_association:
             await require_keycloak_proposal_association(
                 event_id=event_id, attempt_id=attempt_id, deployment=deployment,
                 request_reference=binding.reference,
@@ -253,7 +259,12 @@ class KeycloakLabExecutor:
                 raise KeycloakLabExecutionError("KGR_LAB_SEND_WINDOW_INVALID")
 
         recheck()
-        if deployment.require_proposal_association:
+        if deployment.require_issuance_claim:
+            await require_keycloak_issued_authorization(
+                event_id=event_id, attempt_id=attempt_id, deployment=deployment,
+                verified=verified,
+            )
+        elif deployment.require_proposal_association:
             await require_keycloak_proposal_association(
                 event_id=event_id, attempt_id=attempt_id, deployment=deployment,
                 request_reference=binding.reference,
