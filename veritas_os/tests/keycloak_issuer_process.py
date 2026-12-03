@@ -186,6 +186,10 @@ async def run(payload, signer):
     assert trust.authorization_issuer_signature_verifier.trusted_public_keys == {
         KEY_ID: signer.private_key.public_key().public_bytes_raw(),
     }
+    mark("decode_risk")
+    risk = decode(payload["risk"])
+    begin = datetime.fromisoformat(payload["begin"])
+    end = datetime.fromisoformat(payload["end"])
     mark("deployment")
     deployment = decode(payload["deployment"])
     assert deployment.require_proposal_association and deployment.require_issuance_claim
@@ -216,13 +220,18 @@ async def run(payload, signer):
         try:
             async def issue():
                 return await issue_associated_keycloak_authorization(
-                    decode(payload["risk"]), payload["decision"],
-                    datetime.fromisoformat(payload["begin"]), datetime.fromisoformat(payload["end"]),
+                    risk, payload["decision"], begin, end,
                     event_id=payload["event_id"],
                     attempt_id=payload["attempt_id"], deployment=deployment,
                     **anchors, authorization_issuer_signer=signer,
                 )
 
+            mark("preflight_source")
+            from veritas_os.policy.native_bind_authorization import _verified_source, _approved_issuer_binding
+
+            _verified_source(risk, anchors["source_inputs"], anchors["governance_inputs"])
+            mark("preflight_issuer")
+            _approved_issuer_binding(signer, trust, anchors["governance_inputs"].verification_now)
             mark("issue")
             artifact = await issue()
             assert signer.calls == 1
@@ -289,11 +298,25 @@ def main():
                 "line": tb.tb_lineno,
             })
             tb = tb.tb_next
+        # Only exact, source-defined error identifiers may cross the boundary.
+        allowed_codes = {
+            "KIC_PROFILE_REQUIRED", "KIC_SIGNED_REQUEST_MISMATCH",
+            "KIC_CLAIM_REJECTED", "KIC_ISSUANCE_FAILED_OR_UNKNOWN",
+            "KIC_FINALIZATION_UNKNOWN", "KIC_RESTORE_PENDING",
+            "KPA_ASSOCIATION_REQUIRED", "KPA_ASSOCIATION_REQUEST_MISMATCH",
+            "KPA_ASSOCIATION_MISMATCH", "KPA_READ_FAILED",
+            "NABA_INDEPENDENT_INPUTS_REQUIRED", "NABA_RECONSTRUCTION_MISMATCH",
+            "NABA_VALIDITY_OUTSIDE_CURRENT_RISK", "LABA_SIGNATURE_INVALID",
+            "LABA_AUTHORITY_VERIFICATION_FAILED", "LABA_HUMAN_APPROVAL_REQUIRED",
+            "PRRR_RECONSTRUCTION_MISMATCH", "PRRR_RISK_NOT_ACCEPTABLE",
+        }
+        code = str(exc) if type(exc).__module__.startswith("veritas_os.") else ""
         print(json.dumps({
+            "code": code if code in allowed_codes else "UNCLASSIFIED",
             "error": "isolated_issuer_failed",
             "stage": _STAGE,
             "exception_type": type(exc).__name__,
-            "frames": frames[-8:],
+            "frames": frames,
         }), flush=True)
         raise SystemExit(1) from None
 
