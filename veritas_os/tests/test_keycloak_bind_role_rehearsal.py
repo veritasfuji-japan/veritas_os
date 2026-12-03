@@ -2364,7 +2364,39 @@ async def test_keycloak_lab_executor_https_boundary(
                         stdout, _ = await asyncio.wait_for(
                             issuer_proc.communicate(input=issuer_input), timeout=90,
                         )
-                        assert issuer_proc.returncode == 0, "isolated issuer process failed"
+                        if issuer_proc.returncode != 0:
+                            # The worker emits only fixed metadata on failure.
+                            # Validate its shape before showing any diagnostic.
+                            try:
+                                diagnostic = json.loads(stdout)
+                            except (ValueError, UnicodeError):
+                                diagnostic = {}
+                            allowed_stages = {
+                                "startup", "stdin", "decode_anchors", "pin_check",
+                                "deployment", "database_pool", "database_identity",
+                                "issue", "duplicate", "report",
+                                "denial_associate", "denial_consume", "denial_reserve",
+                                "denial_confirm", "denial_receipt",
+                            }
+                            stage = diagnostic.get("stage") if isinstance(diagnostic, dict) else None
+                            safe_stage = stage if stage in allowed_stages else "unknown"
+                            frames = diagnostic.get("frames", []) if isinstance(diagnostic, dict) else []
+                            locations = []
+                            for frame in frames[-8:]:
+                                name = frame.get("file", "")
+                                line = frame.get("line")
+                                if (
+                                    name in {
+                                        "keycloak_issuer_process.py", "keycloak_issuance_claim.py",
+                                        "native_bind_authorization.py", "keycloak_proposal_association.py",
+                                        "live_adapter_bind_authorization.py",
+                                        "live_adapter_bind_authorization_validation.py",
+                                        "promotion_requirement_runtime_risk.py",
+                                    }
+                                    and type(line) is int and 0 < line < 100000
+                                ):
+                                    locations.append(f"{name}:{line}")
+                            pytest.fail(f"isolated issuer failed: {safe_stage}; locations={locations}")
                         issuer_report = json.loads(stdout)
                         assert set(issuer_report) == {
                             "artifact", "sign_calls", "duplicate_rejected", "denials",
