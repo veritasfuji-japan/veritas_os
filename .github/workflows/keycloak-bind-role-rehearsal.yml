@@ -622,6 +622,11 @@ jobs:
               ],
               "db_principal_reads": ["association", "issuer", "executor", "reader"],
               "restricted_executor_lock_verified": True,
+              "restricted_association_created": True,
+              "restricted_issuer_sign_calls": 1,
+              "restricted_issuer_replay_rejected": True,
+              "issuance_transition_denials": ["backward", "replace_signature", "direct_issued_insert"],
+              "restricted_reader_verified_issued": True,
               "negative_posts": 0, "negative_grant_events": 0,
               "governed_posts": 1, "grant_events": 1, "recovery_posts": 0,
           }
