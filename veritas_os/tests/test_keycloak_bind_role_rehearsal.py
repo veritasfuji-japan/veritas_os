@@ -2017,14 +2017,32 @@ async def test_keycloak_lab_executor_https_boundary(
                             "GRANT EXECUTE ON FUNCTION public.commit_keycloak_dispatch_order(text,text,text) TO {}"
                         ).format(sql.Identifier(roles["executor"])))
 
+                    # Separate the read-only principal from the trusted evidence
+                    # verifier. The verifier is deliberately not counted as an
+                    # isolated worker in this stage.
+                    roles["verifier"] = f"kc_probe_verifier_{uuid4().hex[:12]}"
+                    passwords["verifier"] = token_urlsafe(32)
                     async with pool.connection() as conn:
+                        await conn.execute(sql.SQL(
+                            "CREATE ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
+                            "NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD {}"
+                        ).format(sql.Identifier(roles["verifier"]), sql.Literal(passwords["verifier"])))
+                        created_roles.append(roles["verifier"])
+                        await conn.execute(sql.SQL("GRANT USAGE ON SCHEMA public TO {}").format(
+                            sql.Identifier(roles["verifier"]),
+                        ))
+                        for name, privileges, table in grants:
+                            if name == "reader":
+                                await conn.execute(sql.SQL("GRANT {} ON public.{} TO {}").format(
+                                    sql.SQL(privileges), sql.Identifier(table), sql.Identifier(roles["verifier"]),
+                                ))
                         for signature in (
                             "archive_keycloak_observation(text,text,jsonb,text,text)",
                             "confirm_keycloak_effect(text,integer,text,jsonb,jsonb,integer,timestamptz,text,jsonb,boolean)",
                             "archive_keycloak_receipt_bundle(text,text,jsonb,jsonb,jsonb,jsonb)",
                         ):
                             await conn.execute(sql.SQL("GRANT EXECUTE ON FUNCTION public.{} TO {}").format(
-                                sql.SQL(signature), sql.Identifier(roles["reader"]),
+                                sql.SQL(signature), sql.Identifier(roles["verifier"]),
                             ))
 
                     async def principal_connection(name):
@@ -2032,7 +2050,7 @@ async def test_keycloak_lab_executor_https_boundary(
                             build_conninfo(), user=roles[name], password=passwords[name],
                         )
 
-                    for name in roles:
+                    for name in ("association", "issuer", "executor", "reader"):
                         async with await principal_connection(name) as conn:
                             cursor = await conn.execute(
                                 "SELECT session_user, current_user, rolsuper, rolcreaterole, "
@@ -2072,7 +2090,7 @@ async def test_keycloak_lab_executor_https_boundary(
                         "PYTHON_GET_PIP_URL", "PYTHON_GET_PIP_SHA256",
                     }
                     probe_source = Path(__file__).with_name("keycloak_principal_process_probe.py").read_text()
-                    for name in roles:
+                    for name in ("association", "issuer", "executor", "reader"):
                         container_name = f"kc-principal-{uuid4().hex}"
                         # Password is not placed in the docker command line.
                         env = {
@@ -2175,7 +2193,7 @@ async def test_keycloak_lab_executor_https_boundary(
                                 await conn.execute(statement)
                         assert denied.value.sqlstate == "42501"
                         principal_denials.append(f"{name}:{label}")
-                    for name in roles:
+                    for name in ("association", "issuer", "executor", "reader"):
                         with pytest.raises(InsufficientPrivilege):
                             async with await principal_connection(name) as conn:
                                 await conn.execute(sql.SQL("SET ROLE {}").format(
@@ -2678,6 +2696,14 @@ async def test_keycloak_lab_executor_https_boundary(
                     }
 
                     async def archive_probe(conn, observation):
+                        try:
+                            async with conn.transaction():
+                                return await archive_call(conn, observation)
+                        except InsufficientPrivilege as exc:
+                            assert exc.sqlstate == "42501"
+                            return False
+
+                    async def archive_call(conn, observation):
                         cursor = await conn.execute(
                             "SELECT * FROM public.archive_keycloak_observation(%s,%s,%s,%s,%s)",
                             (effect.operation_id, effect.record_hash, Jsonb(observation),
@@ -2686,6 +2712,14 @@ async def test_keycloak_lab_executor_https_boundary(
                         return await cursor.fetchone() is not None
 
                     async def confirm_probe(conn, observation, require_commitment):
+                        try:
+                            async with conn.transaction():
+                                return await confirm_call(conn, observation, require_commitment)
+                        except InsufficientPrivilege as exc:
+                            assert exc.sqlstate == "42501"
+                            return False
+
+                    async def confirm_call(conn, observation, require_commitment):
                         now = datetime.now(UTC).isoformat()
                         candidate = {
                             **pending, "state": "CONFIRMED_EFFECT",
@@ -2717,7 +2751,7 @@ async def test_keycloak_lab_executor_https_boundary(
                             archived = await archive_probe(conn, synthetic)
                             reader_boundary["unverified_observation_accepted"] = archived
                             reader_boundary["unverified_confirmation_accepted"] = (
-                                await confirm_probe(conn, synthetic, True) if archived else False
+                                await confirm_probe(conn, synthetic, True)
                             )
 
                     # Owner-only fault injection: emulate a reserved but not
@@ -2739,10 +2773,17 @@ async def test_keycloak_lab_executor_https_boundary(
                         ):
                             async with await principal_connection("reader") as conn:
                                 async with conn.transaction(force_rollback=True):
-                                    archived = await archive_probe(conn, synthetic)
+                                    await archive_probe(conn, synthetic)
                                     reader_boundary[label] = (
-                                        await confirm_probe(conn, synthetic, flag) if archived else False
+                                        await confirm_probe(conn, synthetic, flag)
                                     )
+                        # Exercise the actual stored-order guard with the trusted
+                        # verifier, not merely a role without function privileges.
+                        for flag in (True, False):
+                            async with await principal_connection("verifier") as conn:
+                                async with conn.transaction(force_rollback=True):
+                                    assert await archive_call(conn, synthetic)
+                                    assert not await confirm_call(conn, synthetic, flag)
                     finally:
                         async with pool.connection() as conn:
                             cursor = await conn.execute(
@@ -2757,6 +2798,12 @@ async def test_keycloak_lab_executor_https_boundary(
                     assert posts == [principal_binding.body] and len(received_requests) == 1
                     reader_boundary["pending_state_restored"] = True
 
+                    # Reader cannot assume the separately authenticated verifier.
+                    with pytest.raises(InsufficientPrivilege):
+                        async with await principal_connection("reader") as conn:
+                            await conn.execute(sql.SQL("SET ROLE {}").format(
+                                sql.Identifier(roles["verifier"]),
+                            ))
                     # Only read credentials are passed to the recovery routine.
                     reader_keycloak = {k: v for k, v in keycloak.items() if k != "writer"}
 
@@ -2766,7 +2813,7 @@ async def test_keycloak_lab_executor_https_boundary(
                             lab_deployment=deployment, close_owned_pool=False,
                         )
 
-                    evidence = await run_as("reader", reconcile_as_principal)
+                    evidence = await run_as("verifier", reconcile_as_principal)
                     # The helper must not close the independently owned admin pool.
                     assert await db.get_pool() is pool
                     async with pool.connection() as owner_conn:
@@ -2792,24 +2839,31 @@ async def test_keycloak_lab_executor_https_boundary(
                     stored_observation = confirmation.observation.model_dump(mode="json")
 
                     async def receipt_probe(conn, payload):
-                        await conn.execute(
-                            "SELECT public.archive_keycloak_receipt_bundle(%s,%s,%s,%s,%s,%s)",
-                            (effect.operation_id, confirmation.record.record_hash,
-                             Jsonb(confirmed_record), Jsonb(payload), Jsonb(stored_intent),
-                             Jsonb(stored_observation)),
-                        )
+                        try:
+                            async with conn.transaction():
+                                await receipt_call(conn, payload)
+                        except InsufficientPrivilege as exc:
+                            assert exc.sqlstate == "42501"
                         cursor = await conn.execute(
                             "SELECT receipt_bundle FROM public.bind_keycloak_dispatch_intents "
                             "WHERE operation_id=%s", (effect.operation_id,),
                         )
                         return (await cursor.fetchone())[0]
 
+                    async def receipt_call(conn, payload):
+                        await conn.execute(
+                            "SELECT public.archive_keycloak_receipt_bundle(%s,%s,%s,%s,%s,%s)",
+                            (effect.operation_id, confirmation.record.record_hash,
+                             Jsonb(confirmed_record), Jsonb(payload), Jsonb(stored_intent),
+                             Jsonb(stored_observation)),
+                        )
+
                     async with await principal_connection("reader") as conn:
                         async with conn.transaction(force_rollback=True):
                             reader_boundary["malformed_receipt_accepted"] = await receipt_probe(conn, {}) == {}
                     assert await read_verified_keycloak_receipts(effect.operation_id) is None
-                    bundle = await run_as("reader", publish_as_principal)
-                    assert await run_as("reader", publish_as_principal) == bundle
+                    bundle = await run_as("verifier", publish_as_principal)
+                    assert await run_as("verifier", publish_as_principal) == bundle
                     assert bundle.bundle_hash
                     async with await principal_connection("reader") as conn:
                         async with conn.transaction(force_rollback=True):
