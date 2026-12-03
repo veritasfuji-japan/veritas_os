@@ -8,6 +8,8 @@ on:
       - 'veritas_os/tests/keycloak_principal_process_probe.py'
       - 'veritas_os/tests/keycloak_association_process.py'
       - 'veritas_os/tests/keycloak_issuer_process.py'
+      - 'policies/action_contracts/schema.json'
+      - 'veritas_os/governance/action_contracts.py'
       - 'veritas_os/tests/test_saas_role_grant_bind_rehearsal.py'
       - 'veritas_os/policy/sandbox_*.py'
       - 'veritas_os/policy/bind_effect_reconciliation.py'
@@ -121,7 +123,8 @@ jobs:
           context="$(mktemp -d)"
           trap 'rm -rf "$context"' EXIT
           # Only committed source; exclude test fixtures and sample data.
-          git archive HEAD veritas_os pyproject.toml README.md LICENSE | tar -xf - -C "$context"
+          # Native issuance revalidates the action contract against this committed schema.
+          git archive HEAD veritas_os pyproject.toml README.md LICENSE policies/action_contracts/schema.json | tar -xf - -C "$context"
           cp "$context/veritas_os/tests/keycloak_association_process.py" "$context/worker.py"
           cp "$context/veritas_os/tests/keycloak_issuer_process.py" "$context/issuer.py"
           rm -rf "$context/veritas_os/tests" "$context/veritas_os/sample_data"
@@ -135,8 +138,9 @@ jobs:
           ENV PYTHONDONTWRITEBYTECODE=1
           COPY pyproject.toml README.md LICENSE ./
           COPY veritas_os ./veritas_os
+          COPY policies/action_contracts/schema.json ./policies/action_contracts/schema.json
           RUN python -m pip install --no-cache-dir ".[postgresql,signing]" psutil==6.0.0 prometheus-client==0.20.0
-          RUN python -c 'import veritas_os.tests.keycloak_association_process; import veritas_os.tests.keycloak_issuer_process'
+          RUN python -c 'import veritas_os.tests.keycloak_association_process; import veritas_os.tests.keycloak_issuer_process; from veritas_os.governance.action_contracts import SCHEMA_PATH, load_action_contract_schema; load_action_contract_schema(SCHEMA_PATH)'
           DOCKERFILE
           docker build -t veritas-association-worker:ci "$context"
           echo "VERITAS_ASSOCIATION_WORKER_IMAGE=$(docker image inspect --format '{{.Id}}' veritas-association-worker:ci)" >> "$GITHUB_ENV"
