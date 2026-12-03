@@ -656,6 +656,7 @@ jobs:
               "isolated_db_process_probes": ["association", "issuer", "executor", "reader"],
               "isolated_db_process_no_host_mounts": True,
               "isolated_db_environment_injection_rejected": True,
+              "isolated_db_password_stdin_only": True,
               "restricted_receipt_replay_identical": True,
               "negative_posts": 0, "negative_grant_events": 0,
               "governed_posts": 1, "grant_events": 1, "recovery_posts": 0,
