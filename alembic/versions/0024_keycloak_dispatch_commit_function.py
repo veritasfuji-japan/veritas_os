@@ -20,9 +20,9 @@ def upgrade() -> None:
         SET search_path = pg_catalog, pg_temp
         AS $function$
             UPDATE public.bind_sandbox_dispatch_order AS ordering
-            SET resolution = 'COMMITTED'
+            SET resolution = 'KEYCLOAK_DISPATCH_ALREADY_COMMITTED'
             WHERE ordering.authorization_id = expected_authorization_id
-              AND ordering.resolution = 'RESERVED'
+              AND ordering.resolution = 'KEYCLOAK_RESERVED'
               AND EXISTS (
                   SELECT 1 FROM public.bind_effect_states AS effect
                   JOIN public.bind_keycloak_dispatch_intents AS intent USING (operation_id)
