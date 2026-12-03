@@ -6,6 +6,31 @@ import subprocess
 import sys
 
 
+def verify_probe_environment(observed, expected, image_defaults, forbidden):
+    """Reject unexpected environment or forbidden credentials without exposing values."""
+    allowed = {**image_defaults, **expected}
+    # Docker may provide this generated value; it is not a credential.
+    if "HOSTNAME" in observed and "HOSTNAME" not in allowed:
+        hostname = observed["HOSTNAME"]
+        if len(hostname) != 12 or any(c not in "0123456789abcdef" for c in hostname):
+            raise ValueError("unexpected generated HOSTNAME")
+        allowed["HOSTNAME"] = hostname
+    for key in sorted(set(observed) | set(allowed)):
+        if key not in observed or key not in allowed or observed[key] != allowed[key]:
+            raise ValueError(f"unexpected or changed environment field: {key}")
+    for label, secret in forbidden.items():
+        if not isinstance(secret, str) or not secret:
+            raise ValueError(f"missing forbidden credential: {label}")
+        for key, value in observed.items():
+            # Check full values, and embedded credentials in all non-baseline
+            # values. The trusted image's unchanged public metadata may
+            # coincidentally contain a short fixture password as a substring.
+            if secret == value or (secret in value and key not in image_defaults):
+                raise ValueError(f"forbidden credential {label} in environment field {key}")
+            if secret in value and value != image_defaults.get(key):
+                raise ValueError(f"forbidden credential {label} in environment field {key}")
+
+
 def main():
     assert os.getuid() == os.getgid() == 65534
     status = dict(
