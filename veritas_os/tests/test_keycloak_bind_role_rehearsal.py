@@ -2300,19 +2300,145 @@ async def test_keycloak_lab_executor_https_boundary(
                         tmp_path / "principal-issuance", event_id=principal_event,
                         attempt_id=principal_association.attempt_id, prepare_only=True,
                     )
-                    principal_signer = CountingSigner(principal_prepared[2])
+                    from veritas_os.tests.keycloak_issuer_process import (
+                        FixtureRevocationChecker, encode, decode, pin_issuer_public_key,
+                    )
+                    from veritas_os.policy.native_bind_authorization import verify_native_bind_authorization
 
-                    async def issue_as_principal():
-                        return await claim(
-                            event=principal_event, attempt=principal_attempt,
-                            prepared=principal_prepared, signer=principal_signer,
+                    issuer_env = {**worker_env, "PGUSER": roles["issuer"]}
+                    issuer_name = f"kc-issuer-{uuid4().hex}"
+                    issuer_proc = None
+                    try:
+                        subprocess.run([
+                            "docker", "create", "-i", "--name", issuer_name,
+                            "--network", "bridge", "--add-host", "host.docker.internal:host-gateway",
+                            "--user", "65534:65534", "--read-only", "--cap-drop", "ALL",
+                            "--security-opt", "no-new-privileges:true", "--pids-limit", "64",
+                            "--memory", "512m",
+                            *[arg for key, value in issuer_env.items() for arg in ("--env", f"{key}={value}")],
+                            "--entrypoint", "python3", worker_image, "-m",
+                            "veritas_os.tests.keycloak_issuer_process",
+                        ], check=True, capture_output=True, timeout=30)
+                        issuer_info = json.loads(subprocess.check_output(
+                            ["docker", "inspect", issuer_name], text=True, timeout=10,
+                        ))[0]
+                        cfg = issuer_info["HostConfig"]
+                        assert not cfg["Privileged"] and cfg["ReadonlyRootfs"]
+                        assert cfg["CapDrop"] == ["ALL"]
+                        assert not cfg["Binds"] and not issuer_info["Mounts"]
+                        assert cfg["PidMode"] != "host" and cfg["NetworkMode"] == "bridge"
+                        assert not cfg["PortBindings"]
+                        verify_probe_environment(
+                            dict(entry.split("=", 1) for entry in issuer_info["Config"]["Env"]),
+                            issuer_env, worker_defaults, worker_forbidden,
                         )
-
-                    principal_artifact = await run_as("issuer", issue_as_principal)
-                    assert principal_signer.calls == 1
-                    with pytest.raises(KeycloakIssuanceClaimError, match="KIC_CLAIM_REJECTED"):
-                        await run_as("issuer", issue_as_principal)
-                    assert principal_signer.calls == 1
+                        issuer_proc = await asyncio.create_subprocess_exec(
+                            "docker", "start", "-a", "-i", issuer_name,
+                            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.DEVNULL,
+                        )
+                        hello = json.loads(await asyncio.wait_for(issuer_proc.stdout.readline(), timeout=30))
+                        assert set(hello) == {"public_key"}
+                        public_key = bytes.fromhex(hello["public_key"])
+                        assert len(public_key) == 32
+                        _, anchors, unused_signer, packet, signed_decision, begin, end_at = principal_prepared
+                        assert public_key != unused_signer.private_key.public_key().public_bytes_raw()
+                        # The fixture's unrelated issuer key is never trusted for this
+                        # operation. Pin only the public key of the launched worker.
+                        anchors = {
+                            **anchors,
+                            "trust_inputs": pin_issuer_public_key(anchors["trust_inputs"], public_key),
+                            "governance_inputs": replace(
+                                anchors["governance_inputs"],
+                                authority_revocation_checker=FixtureRevocationChecker(),
+                            ),
+                        }
+                        public_anchors = encode(anchors)
+                        assert encode(decode(public_anchors)) == public_anchors
+                        issuer_input = json.dumps({
+                            "password": passwords["issuer"], "event_id": principal_event,
+                            "attempt_id": principal_attempt, "deployment": encode(deployment),
+                            "anchors": public_anchors, "risk": encode(packet),
+                            "decision": signed_decision, "begin": begin.isoformat(), "end": end_at.isoformat(),
+                        }).encode()
+                        stdout, _ = await asyncio.wait_for(
+                            issuer_proc.communicate(input=issuer_input), timeout=90,
+                        )
+                        if issuer_proc.returncode != 0:
+                            # The worker emits only fixed metadata on failure.
+                            # Validate its shape before showing any diagnostic.
+                            try:
+                                diagnostic = json.loads(stdout)
+                            except (ValueError, UnicodeError):
+                                diagnostic = {}
+                            allowed_stages = {
+                                "startup", "stdin", "decode_anchors", "pin_check",
+                                "deployment", "database_pool", "database_identity",
+                                "decode_risk", "preflight_source", "preflight_issuer", "issue", "duplicate", "report",
+                                "denial_associate", "denial_consume", "denial_reserve",
+                                "denial_confirm", "denial_receipt",
+                            }
+                            stage = diagnostic.get("stage") if isinstance(diagnostic, dict) else None
+                            safe_stage = stage if stage in allowed_stages else "unknown"
+                            frames = diagnostic.get("frames", []) if isinstance(diagnostic, dict) else []
+                            locations = []
+                            for frame in frames:
+                                name = frame.get("file", "")
+                                line = frame.get("line")
+                                if (
+                                    name in {
+                                        "keycloak_issuer_process.py", "keycloak_issuance_claim.py",
+                                        "native_bind_authorization.py", "keycloak_proposal_association.py",
+                                        "live_adapter_bind_authorization.py",
+                                        "live_adapter_bind_authorization_validation.py",
+                                        "promotion_requirement_runtime_risk.py",
+                                    }
+                                    and type(line) is int and 0 < line < 100000
+                                ):
+                                    locations.append(f"{name}:{line}")
+                            code = diagnostic.get("code") if isinstance(diagnostic, dict) else None
+                            allowed_codes = {
+                                "KIC_PROFILE_REQUIRED", "KIC_SIGNED_REQUEST_MISMATCH",
+                                "KIC_CLAIM_REJECTED", "KIC_ISSUANCE_FAILED_OR_UNKNOWN",
+                                "KIC_FINALIZATION_UNKNOWN", "KIC_RESTORE_PENDING",
+                                "KPA_ASSOCIATION_REQUIRED", "KPA_ASSOCIATION_REQUEST_MISMATCH",
+                                "KPA_ASSOCIATION_MISMATCH", "KPA_READ_FAILED",
+                                "NABA_INDEPENDENT_INPUTS_REQUIRED", "NABA_RECONSTRUCTION_MISMATCH",
+                                "NABA_VALIDITY_OUTSIDE_CURRENT_RISK", "LABA_SIGNATURE_INVALID",
+                                "LABA_AUTHORITY_VERIFICATION_FAILED", "LABA_HUMAN_APPROVAL_REQUIRED",
+                                "PRRR_RECONSTRUCTION_MISMATCH", "PRRR_RISK_NOT_ACCEPTABLE",
+                            }
+                            safe_code = code if isinstance(code, str) and code in allowed_codes else "UNCLASSIFIED"
+                            pytest.fail(
+                                f"isolated issuer failed: {safe_stage}; code={safe_code}; locations={locations}"
+                            )
+                        issuer_report = json.loads(stdout)
+                        assert set(issuer_report) == {
+                            "artifact", "sign_calls", "duplicate_rejected", "denials",
+                            "pid_namespace", "mount_namespace", "network_namespace",
+                        }
+                        for field, namespace in (("pid_namespace", "pid"), ("mount_namespace", "mnt"),
+                                                 ("network_namespace", "net")):
+                            assert issuer_report[field] != os.readlink(f"/proc/self/ns/{namespace}")
+                        assert issuer_report["sign_calls"] == 1
+                        assert issuer_report["duplicate_rejected"] is True
+                        assert issuer_report["denials"] == ["associate", "consume", "reserve", "confirm", "receipt"]
+                        principal_artifact = verify_native_bind_authorization(
+                            issuer_report["artifact"], **anchors,
+                        )
+                        # Downstream verification uses public anchors only, not the
+                        # unrelated private signer from the legacy fixture.
+                        principal_prepared = (None, anchors, None, packet, signed_decision, begin, end_at)
+                        del unused_signer
+                        assert posts == [] and received_requests == []
+                    finally:
+                        if issuer_proc is not None and issuer_proc.returncode is None:
+                            issuer_proc.kill()
+                            await issuer_proc.wait()
+                        subprocess.run(
+                            ["docker", "rm", "-f", issuer_name],
+                            capture_output=True, timeout=15, check=True,
+                        )
 
                     # The issuer has column UPDATE grants, but the transition
                     # trigger rejects valid-shaped backward and replacement writes.
@@ -2518,7 +2644,7 @@ async def test_keycloak_lab_executor_https_boundary(
                             "db_principal_reads": principal_reads,
                             "restricted_executor_lock_verified": True,
                             "restricted_association_created": True,
-                            "restricted_issuer_sign_calls": principal_signer.calls,
+                            "restricted_issuer_sign_calls": issuer_report["sign_calls"],
                             "restricted_issuer_replay_rejected": True,
                             "issuance_transition_denials": transition_denials,
                             "restricted_reader_verified_issued": True,
@@ -2537,6 +2663,10 @@ async def test_keycloak_lab_executor_https_boundary(
                             "isolated_association_worker_duplicate_rejected": True,
                             "isolated_association_worker_denials": worker_report["denials"],
                             "isolated_association_worker_digest": principal_association.association_digest,
+                            "isolated_issuer_worker_committed": True,
+                            "isolated_issuer_worker_duplicate_rejected": True,
+                            "isolated_issuer_worker_denials": issuer_report["denials"],
+                            "isolated_issuer_public_key_sha256": sha256_hex(public_key),
                             "restricted_receipt_bundle_hash": bundle.bundle_hash,
                             "restricted_receipt_replay_identical": True,
                             "negative_posts": 0, "negative_grant_events": 0,
