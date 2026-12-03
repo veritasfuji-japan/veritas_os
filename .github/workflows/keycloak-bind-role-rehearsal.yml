@@ -627,6 +627,15 @@ jobs:
               "restricted_issuer_replay_rejected": True,
               "issuance_transition_denials": ["backward", "replace_signature", "direct_issued_insert"],
               "restricted_reader_verified_issued": True,
+              "restricted_executor_consumption_rows": 1,
+              "restricted_executor_committed": True,
+              "restricted_executor_replay_rejected": True,
+              "restricted_executor_denials": [
+                  "rewrite_consumption", "rewrite_effect", "rewrite_order",
+                  "rewrite_intent", "delete_consumption", "delete_effect",
+                  "association:commit_function", "issuer:commit_function", "reader:commit_function",
+              ],
+              "same_principal_issued_authorization_executed": True,
               "negative_posts": 0, "negative_grant_events": 0,
               "governed_posts": 1, "grant_events": 1, "recovery_posts": 0,
           }
