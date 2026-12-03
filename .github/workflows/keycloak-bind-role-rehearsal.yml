@@ -8,6 +8,7 @@ on:
       - 'veritas_os/tests/keycloak_principal_process_probe.py'
       - 'veritas_os/tests/keycloak_association_process.py'
       - 'veritas_os/tests/keycloak_issuer_process.py'
+      - 'veritas_os/tests/keycloak_executor_process.py'
       - 'policies/action_contracts/schema.json'
       - 'veritas_os/governance/action_contracts.py'
       - 'veritas_os/tests/test_saas_role_grant_bind_rehearsal.py'
@@ -127,10 +128,12 @@ jobs:
           git archive HEAD veritas_os pyproject.toml README.md LICENSE policies/action_contracts/schema.json | tar -xf - -C "$context"
           cp "$context/veritas_os/tests/keycloak_association_process.py" "$context/worker.py"
           cp "$context/veritas_os/tests/keycloak_issuer_process.py" "$context/issuer.py"
+          cp "$context/veritas_os/tests/keycloak_executor_process.py" "$context/executor.py"
           rm -rf "$context/veritas_os/tests" "$context/veritas_os/sample_data"
           mkdir "$context/veritas_os/tests"
           mv "$context/worker.py" "$context/veritas_os/tests/keycloak_association_process.py"
           mv "$context/issuer.py" "$context/veritas_os/tests/keycloak_issuer_process.py"
+          mv "$context/executor.py" "$context/veritas_os/tests/keycloak_executor_process.py"
           touch "$context/veritas_os/tests/__init__.py"
           cat > "$context/Dockerfile" <<'DOCKERFILE'
           FROM python:3.12-slim
@@ -140,7 +143,7 @@ jobs:
           COPY veritas_os ./veritas_os
           COPY policies/action_contracts/schema.json ./policies/action_contracts/schema.json
           RUN python -m pip install --no-cache-dir ".[postgresql,signing]" psutil==6.0.0 prometheus-client==0.20.0
-          RUN python -c 'import veritas_os.tests.keycloak_association_process; import veritas_os.tests.keycloak_issuer_process; from veritas_os.governance.action_contracts import SCHEMA_PATH, load_action_contract_schema; load_action_contract_schema(SCHEMA_PATH)'
+          RUN python -c 'import veritas_os.tests.keycloak_association_process; import veritas_os.tests.keycloak_issuer_process; import veritas_os.tests.keycloak_executor_process; from veritas_os.governance.action_contracts import SCHEMA_PATH, load_action_contract_schema; load_action_contract_schema(SCHEMA_PATH)'
           DOCKERFILE
           docker build -t veritas-association-worker:ci "$context"
           echo "VERITAS_ASSOCIATION_WORKER_IMAGE=$(docker image inspect --format '{{.Id}}' veritas-association-worker:ci)" >> "$GITHUB_ENV"
@@ -695,6 +698,11 @@ jobs:
               "isolated_issuer_worker_committed": True,
               "isolated_issuer_worker_duplicate_rejected": True,
               "isolated_issuer_worker_denials": ["associate", "consume", "reserve", "confirm", "receipt"],
+              "isolated_executor_worker_committed": True,
+              "isolated_executor_worker_negative_rejected": True,
+              "isolated_executor_worker_replay_rejected": True,
+              "isolated_executor_worker_credential_resolutions": 1,
+              "isolated_executor_worker_lock_calls": 2,
               "restricted_receipt_replay_identical": True,
               "negative_posts": 0, "negative_grant_events": 0,
               "governed_posts": 1, "grant_events": 1, "recovery_posts": 0,
