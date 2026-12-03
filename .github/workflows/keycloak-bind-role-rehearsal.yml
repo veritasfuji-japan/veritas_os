@@ -6,6 +6,7 @@ on:
       - '.github/workflows/keycloak-bind-role-rehearsal.yml'
       - 'veritas_os/tests/test_keycloak_bind_role_rehearsal.py'
       - 'veritas_os/tests/keycloak_principal_process_probe.py'
+      - 'veritas_os/tests/keycloak_association_process.py'
       - 'veritas_os/tests/test_saas_role_grant_bind_rehearsal.py'
       - 'veritas_os/policy/sandbox_*.py'
       - 'veritas_os/policy/bind_effect_reconciliation.py'
@@ -112,6 +113,30 @@ jobs:
           RUN apt-get update && apt-get install -y --no-install-recommends postgresql-client && rm -rf /var/lib/apt/lists/*
           DOCKERFILE
           echo "VERITAS_PRINCIPAL_PROBE_IMAGE=$(docker image inspect --format '{{.Id}}' veritas-principal-probe:ci)" >> "$GITHUB_ENV"
+      - name: Build disposable association worker from checked-out source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          context="$(mktemp -d)"
+          trap 'rm -rf "$context"' EXIT
+          # Only committed source; exclude test fixtures and sample data.
+          git archive HEAD veritas_os pyproject.toml README.md LICENSE | tar -xf - -C "$context"
+          cp "$context/veritas_os/tests/keycloak_association_process.py" "$context/worker.py"
+          rm -rf "$context/veritas_os/tests" "$context/veritas_os/sample_data"
+          mkdir "$context/veritas_os/tests"
+          mv "$context/worker.py" "$context/veritas_os/tests/keycloak_association_process.py"
+          touch "$context/veritas_os/tests/__init__.py"
+          cat > "$context/Dockerfile" <<'DOCKERFILE'
+          FROM python:3.12-slim
+          WORKDIR /app
+          ENV PYTHONDONTWRITEBYTECODE=1
+          COPY pyproject.toml README.md LICENSE ./
+          COPY veritas_os ./veritas_os
+          RUN python -m pip install --no-cache-dir ".[postgresql,signing]" psutil==6.0.0 prometheus-client==0.20.0
+          RUN python -c 'import veritas_os.tests.keycloak_association_process'
+          DOCKERFILE
+          docker build -t veritas-association-worker:ci "$context"
+          echo "VERITAS_ASSOCIATION_WORKER_IMAGE=$(docker image inspect --format '{{.Id}}' veritas-association-worker:ci)" >> "$GITHUB_ENV"
       - name: Verify scoped grant and read-only reconciliation
         env:
           VERITAS_KEYCLOAK_EVIDENCE_DIR: ${{ runner.temp }}/keycloak-rehearsal-cases
@@ -657,11 +682,14 @@ jobs:
               "isolated_db_process_no_host_mounts": True,
               "isolated_db_environment_injection_rejected": True,
               "isolated_db_password_stdin_only": True,
+              "isolated_association_worker_committed": True,
+              "isolated_association_worker_duplicate_rejected": True,
+              "isolated_association_worker_denials": ["issue", "consume", "reserve", "confirm", "receipt"],
               "restricted_receipt_replay_identical": True,
               "negative_posts": 0, "negative_grant_events": 0,
               "governed_posts": 1, "grant_events": 1, "recovery_posts": 0,
           }
-          if set(evidence) != set(expected) | {"confirmation_hash", "restricted_receipt_bundle_hash"}:
+          if set(evidence) != set(expected) | {"confirmation_hash", "restricted_receipt_bundle_hash", "isolated_association_worker_digest"}:
               raise SystemExit("Unexpected mandatory issuance evidence fields")
           for field, value in expected.items():
               if type(evidence[field]) is not type(value) or evidence[field] != value:
@@ -670,6 +698,8 @@ jobs:
               raise SystemExit("Invalid confirmation hash")
           if not re.fullmatch(r"[0-9a-f]{64}", evidence["restricted_receipt_bundle_hash"]):
               raise SystemExit("Invalid restricted receipt bundle hash")
+          if not re.fullmatch(r"[0-9a-f]{64}", evidence["isolated_association_worker_digest"]):
+              raise SystemExit("Invalid isolated association digest")
           PYTHON
       - name: Upload mandatory issuance evidence
         uses: actions/upload-artifact@v4
