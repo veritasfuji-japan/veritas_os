@@ -610,6 +610,18 @@ jobs:
               "negative_authorizations_unconsumed": True,
               "late_mutation_consumed_no_reservation": True,
               "locked_row_update_rejections": 4,
+              "db_principal_denials": [
+                  "association:issue", "association:rewrite_association",
+                  "issuer:rewrite_association", "issuer:rewrite_authorization_id",
+                  "issuer:reserve", "executor:rewrite_association",
+                  "executor:rewrite_issuance", "executor:direct_row_lock",
+                  "executor:delete_issuance", "reader:rewrite_issuance",
+                  "reader:reserve", "reader:lock_function",
+                  "association:set_owner_role", "issuer:set_owner_role",
+                  "executor:set_owner_role", "reader:set_owner_role",
+              ],
+              "db_principal_reads": ["association", "issuer", "executor", "reader"],
+              "restricted_executor_lock_verified": True,
               "negative_posts": 0, "negative_grant_events": 0,
               "governed_posts": 1, "grant_events": 1, "recovery_posts": 0,
           }

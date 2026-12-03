@@ -228,15 +228,7 @@ async def _lock_keycloak_issued_authorization(
         deployment_policy_digest=deployment.digest(),
     )
     cursor = await conn.execute(
-        """SELECT a.business_event_key, a.proposal_id::text, a.event_id,
-                  a.deployment_policy_digest, a.attempt_id::text,
-                  a.request_reference, a.association_digest,
-                  c.state, c.authorization_id, c.association_digest,
-                  c.signature_digest
-           FROM public.bind_keycloak_proposal_associations a
-           JOIN public.bind_keycloak_issuance_claims c USING (business_event_key)
-           WHERE a.business_event_key = %s
-           FOR UPDATE OF a, c""",
+        "SELECT * FROM public.lock_keycloak_issuance_lineage(%s)",
         (binding.business_event_key,),
     )
     row = await cursor.fetchone()
