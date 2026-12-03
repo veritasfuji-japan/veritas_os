@@ -2655,6 +2655,108 @@ async def test_keycloak_lab_executor_https_boundary(
 
                     effect = await PostgresAtomicEffectStateStore().get(result.operation_id)
                     assert effect is not None
+                    # Characterize the actual restricted reader's SQL boundary.
+                    # Every counterexample is rolled back, and the ordinary
+                    # provider-backed positive control runs against intact data.
+                    from psycopg.types.json import Jsonb
+
+                    intent = await get_keycloak_dispatch_intent(effect.operation_id)
+                    assert intent is not None
+                    pending = effect.model_dump(mode="json")
+                    reader_boundary = {}
+                    synthetic = {
+                        "format_version": "keycloak-reconciliation-observation/v1",
+                        "reservation_record_hash": effect.record_hash,
+                        "approved_reference": intent.approved_reference,
+                        "attempt_id": intent.attempt_id,
+                        "audit_event_id": str(uuid4()),
+                        "audit_event_digest": "0" * 64,
+                        "direct_mapping_digest": sha256_of_canonical_json({
+                            "id": intent.target.role_id, "name": intent.target.role_name,
+                        }),
+                        "mapping_observed_at": datetime.now(UTC).isoformat(),
+                    }
+
+                    async def archive_probe(conn, observation):
+                        cursor = await conn.execute(
+                            "SELECT * FROM public.archive_keycloak_observation(%s,%s,%s,%s,%s)",
+                            (effect.operation_id, effect.record_hash, Jsonb(observation),
+                             intent.approved_reference, intent.attempt_id),
+                        )
+                        return await cursor.fetchone() is not None
+
+                    async def confirm_probe(conn, observation, require_commitment):
+                        now = datetime.now(UTC).isoformat()
+                        candidate = {
+                            **pending, "state": "CONFIRMED_EFFECT",
+                            "revision": effect.revision + 1, "updated_at": now,
+                            "reason_code": "KEYCLOAK_AUDIT_AND_DIRECT_MAPPING_REVERIFIED",
+                            "reconciliation_evidence_hash": "0" * 64,
+                        }
+                        candidate.pop("record_hash")
+                        digest = sha256_of_canonical_json(candidate)
+                        candidate["record_hash"] = digest
+                        cursor = await conn.execute(
+                            "SELECT * FROM public.confirm_keycloak_effect(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                            (effect.operation_id, effect.revision, effect.record_hash,
+                             Jsonb(pending), Jsonb(observation), candidate["revision"],
+                             datetime.fromisoformat(now), digest, Jsonb(candidate), require_commitment),
+                        )
+                        return await cursor.fetchone() is not None
+
+                    async with await principal_connection("reader") as conn:
+                        async with conn.transaction(force_rollback=True):
+                            reader_boundary["confirmation_without_observation_accepted"] = await confirm_probe(
+                                conn, synthetic, True,
+                            )
+                    async with await principal_connection("reader") as conn:
+                        async with conn.transaction(force_rollback=True):
+                            reader_boundary["malformed_observation_accepted"] = await archive_probe(conn, {})
+                    async with await principal_connection("reader") as conn:
+                        async with conn.transaction(force_rollback=True):
+                            archived = await archive_probe(conn, synthetic)
+                            reader_boundary["unverified_observation_accepted"] = archived
+                            reader_boundary["unverified_confirmation_accepted"] = (
+                                await confirm_probe(conn, synthetic, True) if archived else False
+                            )
+
+                    # Owner-only fault injection: emulate a reserved but not
+                    # committed ordering row for this disposable operation.
+                    # The independently authenticated reader receives no owner
+                    # credentials; restore the original ordering in all cases.
+                    async with pool.connection() as conn:
+                        cursor = await conn.execute(
+                            "UPDATE public.bind_sandbox_dispatch_order SET resolution=%s "
+                            "WHERE authorization_id=%s AND resolution=%s RETURNING authorization_id",
+                            (KeycloakDispatchOrder.RESERVED.value, effect.authorization_id,
+                             KeycloakDispatchOrder.COMMITTED.value),
+                        )
+                        assert await cursor.fetchone() == (effect.authorization_id,)
+                    try:
+                        for flag, label in (
+                            (True, "uncommitted_confirmation_required_accepted"),
+                            (False, "uncommitted_confirmation_optional_accepted"),
+                        ):
+                            async with await principal_connection("reader") as conn:
+                                async with conn.transaction(force_rollback=True):
+                                    archived = await archive_probe(conn, synthetic)
+                                    reader_boundary[label] = (
+                                        await confirm_probe(conn, synthetic, flag) if archived else False
+                                    )
+                    finally:
+                        async with pool.connection() as conn:
+                            cursor = await conn.execute(
+                                "UPDATE public.bind_sandbox_dispatch_order SET resolution=%s "
+                                "WHERE authorization_id=%s AND resolution=%s RETURNING authorization_id",
+                                (KeycloakDispatchOrder.COMMITTED.value, effect.authorization_id,
+                                 KeycloakDispatchOrder.RESERVED.value),
+                            )
+                            assert await cursor.fetchone() == (effect.authorization_id,)
+                    assert await PostgresAtomicEffectStateStore().get(effect.operation_id) == effect
+                    assert await get_keycloak_reconciliation_observation(effect.operation_id) is None
+                    assert posts == [principal_binding.body] and len(received_requests) == 1
+                    reader_boundary["pending_state_restored"] = True
+
                     # Only read credentials are passed to the recovery routine.
                     reader_keycloak = {k: v for k, v in keycloak.items() if k != "writer"}
 
@@ -2681,9 +2783,53 @@ async def test_keycloak_lab_executor_https_boundary(
                         assert await read_verified_keycloak_receipts(effect.operation_id) == bundle
                         return bundle
 
+                    # Test first-write receipt admission against genuine
+                    # confirmed lineage before publishing the legitimate bundle.
+                    confirmation = await read_verified_keycloak_confirmation(effect.operation_id)
+                    assert confirmation is not None
+                    confirmed_record = confirmation.record.model_dump(mode="json")
+                    stored_intent = confirmation.intent.model_dump(mode="json")
+                    stored_observation = confirmation.observation.model_dump(mode="json")
+
+                    async def receipt_probe(conn, payload):
+                        await conn.execute(
+                            "SELECT public.archive_keycloak_receipt_bundle(%s,%s,%s,%s,%s,%s)",
+                            (effect.operation_id, confirmation.record.record_hash,
+                             Jsonb(confirmed_record), Jsonb(payload), Jsonb(stored_intent),
+                             Jsonb(stored_observation)),
+                        )
+                        cursor = await conn.execute(
+                            "SELECT receipt_bundle FROM public.bind_keycloak_dispatch_intents "
+                            "WHERE operation_id=%s", (effect.operation_id,),
+                        )
+                        return (await cursor.fetchone())[0]
+
+                    async with await principal_connection("reader") as conn:
+                        async with conn.transaction(force_rollback=True):
+                            reader_boundary["malformed_receipt_accepted"] = await receipt_probe(conn, {}) == {}
+                    assert await read_verified_keycloak_receipts(effect.operation_id) is None
                     bundle = await run_as("reader", publish_as_principal)
                     assert await run_as("reader", publish_as_principal) == bundle
                     assert bundle.bundle_hash
+                    async with await principal_connection("reader") as conn:
+                        async with conn.transaction(force_rollback=True):
+                            reader_boundary["receipt_replacement_accepted"] = (
+                                await receipt_probe(conn, {}) != bundle.model_dump(mode="json")
+                            )
+                            reader_boundary["observation_replacement_accepted"] = await archive_probe(conn, synthetic)
+                    assert await read_verified_keycloak_receipts(effect.operation_id) == bundle
+                    reader_boundary["positive_control_verified"] = True
+                    directory = os.getenv("VERITAS_KEYCLOAK_WORKER_EVIDENCE_DIR")
+                    if directory:
+                        path = Path(directory) / "reader_boundary_counterexamples.json"
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_text(json.dumps({
+                            "tested_sha": subprocess.check_output(
+                                ["git", "rev-parse", "HEAD"], text=True,
+                            ).strip(),
+                            "scope": "disposable_lab_rollback_only",
+                            "results": reader_boundary,
+                        }, indent=2) + "\n", encoding="utf-8")
                     assert len(reconciliation_denials) == 16
                 finally:
                     async with pool.connection() as conn:
