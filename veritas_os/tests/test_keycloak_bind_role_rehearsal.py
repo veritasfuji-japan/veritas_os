@@ -2207,16 +2207,95 @@ async def test_keycloak_lab_executor_https_boundary(
                                 return await operation()
 
                     principal_event = f"principal-{uuid4()}"
+                    principal_proposal = str(uuid4())
+                    from veritas_os.policy.keycloak_proposal_association import KeycloakProposalAssociation
+                    from dataclasses import asdict
 
-                    async def register():
-                        return await associate_keycloak_proposal(
-                            receipt=ProposalIPCReceipt("PROPOSAL_ONLY", str(uuid4())),
-                            event_id=principal_event, deployment=deployment,
+                    worker_image = os.environ["VERITAS_ASSOCIATION_WORKER_IMAGE"]
+                    worker_defaults = dict(
+                        entry.split("=", 1) for entry in json.loads(subprocess.check_output(
+                            ["docker", "image", "inspect", worker_image], text=True, timeout=10,
+                        ))[0]["Config"]["Env"]
+                    )
+                    assert set(worker_defaults) <= set(image_defaults) | {"PYTHONDONTWRITEBYTECODE"}
+                    worker_env = {
+                        "PGHOST": "host.docker.internal", "PGPORT": db_params.get("port", "5432"),
+                        "PGDATABASE": db_params["dbname"], "PGUSER": roles["association"],
+                        "PGCONNECT_TIMEOUT": "5",
+                    }
+                    worker_name = f"kc-association-{uuid4().hex}"
+                    try:
+                        subprocess.run([
+                            "docker", "create", "-i", "--name", worker_name,
+                            "--network", "bridge", "--add-host", "host.docker.internal:host-gateway",
+                            "--user", "65534:65534", "--read-only", "--cap-drop", "ALL",
+                            "--security-opt", "no-new-privileges:true", "--pids-limit", "64",
+                            "--memory", "512m",
+                            *[arg for key, value in worker_env.items() for arg in ("--env", f"{key}={value}")],
+                            "--entrypoint", "python3", worker_image, "-m",
+                            "veritas_os.tests.keycloak_association_process",
+                        ], check=True, capture_output=True, timeout=30)
+                        worker_info = json.loads(subprocess.check_output(
+                            ["docker", "inspect", worker_name], text=True, timeout=10,
+                        ))[0]
+                        worker_config = worker_info["HostConfig"]
+                        assert not worker_config["Privileged"] and worker_config["ReadonlyRootfs"]
+                        assert worker_config["CapDrop"] == ["ALL"]
+                        assert not worker_config["Binds"] and not worker_info["Mounts"]
+                        assert worker_config["PidMode"] != "host"
+                        assert worker_config["NetworkMode"] == "bridge"
+                        assert not worker_config["PortBindings"]
+                        worker_forbidden = {f"db:{name}": passwords[name] for name in roles}
+                        worker_forbidden.update({
+                            "db:owner": db_params["password"],
+                            "provider:writer": keycloak["writer"],
+                            "provider:reader": keycloak["reader"],
+                            "provider:audit_reader": keycloak["audit_reader"],
+                            "provider:bootstrap": os.environ["KC_BOOTSTRAP_ADMIN_PASSWORD"],
+                        })
+                        verify_probe_environment(
+                            dict(entry.split("=", 1) for entry in worker_info["Config"]["Env"]),
+                            worker_env, worker_defaults, worker_forbidden,
                         )
-
-                    principal_association = await run_as("association", register)
-                    assert principal_association is not None
-                    assert await run_as("association", register) is None
+                        worker_input = json.dumps({
+                            "password": passwords["association"], "event_id": principal_event,
+                            "proposal_id": principal_proposal, "deployment": asdict(deployment),
+                        })
+                        completed = await asyncio.to_thread(
+                            subprocess.run, ["docker", "start", "-a", "-i", worker_name],
+                            input=worker_input, check=True, capture_output=True, text=True, timeout=60,
+                        )
+                        worker_report = json.loads(completed.stdout)
+                        for field, namespace in (("pid_namespace", "pid"), ("mount_namespace", "mnt"),
+                                                 ("network_namespace", "net")):
+                            assert worker_report[field] != os.readlink(f"/proc/self/ns/{namespace}")
+                        assert worker_report["duplicate_rejected"] is True
+                        assert worker_report["denials"] == ["issue", "consume", "reserve", "confirm", "receipt"]
+                        principal_association = KeycloakProposalAssociation(**worker_report["association"])
+                        assert principal_association.event_id == principal_event
+                        assert principal_association.proposal_id == principal_proposal
+                        # Independently reload the committed record through the actual
+                        # production verification path before issuance.
+                        assert await get_keycloak_proposal_association(
+                            principal_association.business_event_key, deployment=deployment,
+                        ) == principal_association
+                        async with pool.connection() as conn:
+                            cursor = await conn.execute(
+                                "SELECT count(*) FROM public.bind_keycloak_proposal_associations "
+                                "WHERE business_event_key = %s", (principal_association.business_event_key,),
+                            )
+                            assert await cursor.fetchone() == (1,)
+                            cursor = await conn.execute(
+                                "SELECT count(*) FROM public.bind_keycloak_issuance_claims "
+                                "WHERE business_event_key = %s", (principal_association.business_event_key,),
+                            )
+                            assert await cursor.fetchone() == (0,)
+                        assert posts == [] and received_requests == []
+                    finally:
+                        subprocess.run(
+                            ["docker", "rm", "-f", worker_name],
+                            capture_output=True, timeout=15, check=True,
+                        )
                     principal_attempt, principal_binding, principal_prepared = issue(
                         tmp_path / "principal-issuance", event_id=principal_event,
                         attempt_id=principal_association.attempt_id, prepare_only=True,
@@ -2454,6 +2533,10 @@ async def test_keycloak_lab_executor_https_boundary(
                             "isolated_db_process_no_host_mounts": True,
                             "isolated_db_environment_injection_rejected": True,
                             "isolated_db_password_stdin_only": True,
+                            "isolated_association_worker_committed": True,
+                            "isolated_association_worker_duplicate_rejected": True,
+                            "isolated_association_worker_denials": worker_report["denials"],
+                            "isolated_association_worker_digest": principal_association.association_digest,
                             "restricted_receipt_bundle_hash": bundle.bundle_hash,
                             "restricted_receipt_replay_identical": True,
                             "negative_posts": 0, "negative_grant_events": 0,
