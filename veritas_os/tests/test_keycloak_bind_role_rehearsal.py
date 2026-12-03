@@ -1996,6 +1996,10 @@ async def test_keycloak_lab_executor_https_boundary(
                             ("executor", "SELECT", "bind_keycloak_issuance_claims"),
                             ("reader", "SELECT", "bind_keycloak_proposal_associations"),
                             ("reader", "SELECT", "bind_keycloak_issuance_claims"),
+                            ("executor", "SELECT, INSERT", "bind_authorization_consumptions"),
+                            ("executor", "SELECT, INSERT", "bind_effect_states"),
+                            ("executor", "SELECT, INSERT (operation_id, intent)", "bind_keycloak_dispatch_intents"),
+                            ("executor", "SELECT, INSERT", "bind_sandbox_dispatch_order"),
                         )
                         for name, privileges, table in grants:
                             await conn.execute(sql.SQL("GRANT {} ON public.{} TO {}").format(
@@ -2003,6 +2007,9 @@ async def test_keycloak_lab_executor_https_boundary(
                             ))
                         await conn.execute(sql.SQL(
                             "GRANT EXECUTE ON FUNCTION public.lock_keycloak_issuance_lineage(text) TO {}"
+                        ).format(sql.Identifier(roles["executor"])))
+                        await conn.execute(sql.SQL(
+                            "GRANT EXECUTE ON FUNCTION public.commit_keycloak_dispatch_order(text,text,text) TO {}"
                         ).format(sql.Identifier(roles["executor"])))
 
                     async def principal_connection(name):
@@ -2092,7 +2099,7 @@ async def test_keycloak_lab_executor_https_boundary(
                     principal_association = await run_as("association", register)
                     assert principal_association is not None
                     assert await run_as("association", register) is None
-                    principal_attempt, _, principal_prepared = issue(
+                    principal_attempt, principal_binding, principal_prepared = issue(
                         tmp_path / "principal-issuance", event_id=principal_event,
                         attempt_id=principal_association.attempt_id, prepare_only=True,
                     )
@@ -2158,6 +2165,71 @@ async def test_keycloak_lab_executor_https_boundary(
                         )
                     assert len(lock_checks) == 2
                     lock_checks.clear()
+
+                    principal_sender, principal_args = wiring(
+                        (principal_attempt, principal_binding, principal_artifact, principal_prepared[1]),
+                        event_id=principal_event,
+                    )
+                    executor_denials = []
+                    for label, statement in (
+                        ("rewrite_consumption", "UPDATE public.bind_authorization_consumptions SET record = record"),
+                        ("rewrite_effect", "UPDATE public.bind_effect_states SET state = state"),
+                        ("rewrite_order", "UPDATE public.bind_sandbox_dispatch_order SET resolution = resolution"),
+                        ("rewrite_intent", "UPDATE public.bind_keycloak_dispatch_intents SET intent = intent"),
+                        ("delete_consumption", "DELETE FROM public.bind_authorization_consumptions"),
+                        ("delete_effect", "DELETE FROM public.bind_effect_states"),
+                    ):
+                        with pytest.raises(InsufficientPrivilege):
+                            async with await principal_connection("executor") as conn:
+                                await conn.execute(statement)
+                        executor_denials.append(label)
+                    for name in ("association", "issuer", "reader"):
+                        with pytest.raises(InsufficientPrivilege):
+                            async with await principal_connection(name) as conn:
+                                await conn.execute(
+                                    "SELECT * FROM public.commit_keycloak_dispatch_order(%s,%s,%s)",
+                                    (principal_artifact.authorization_id, "probe", "0" * 64),
+                                )
+                        executor_denials.append(f"{name}:commit_function")
+
+                    async def execute_as_principal():
+                        return await principal_sender.execute(**principal_args)
+
+                    with pytest.MonkeyPatch.context() as patch:
+                        # Probe both locked transactions through the restricted pool.
+                        # The competing connection is the disposable owner pool.
+                        async def probe_principal_rows(conn, **kwargs):
+                            cursor = await conn.execute("SELECT session_user, current_user")
+                            assert await cursor.fetchone() == (roles["executor"], roles["executor"])
+                            await original_lock(conn, **kwargs)
+                            for table in ("bind_keycloak_proposal_associations", "bind_keycloak_issuance_claims"):
+                                with pytest.raises(LockNotAvailable):
+                                    async with pool.connection() as competing:
+                                        await competing.execute("SET LOCAL lock_timeout = '250ms'")
+                                        await competing.execute(
+                                            f"UPDATE public.{table} SET association_digest = association_digest "
+                                            "WHERE business_event_key = %s",
+                                            (principal_association.business_event_key,),
+                                        )
+                                lock_checks.append(table)
+                        patch.setattr(issuance, "_lock_keycloak_issued_authorization", probe_principal_rows)
+                        result = await run_as("executor", execute_as_principal)
+                    assert result is not None and result.observation == "HTTP_204_UNVERIFIED"
+                    assert len(lock_checks) == 4
+                    with pytest.raises(module.KeycloakLabExecutionError) as replay:
+                        await run_as("executor", execute_as_principal)
+                    assert replay.value.reason == "ALREADY_CONSUMED"
+                    async with pool.connection() as conn:
+                        cursor = await conn.execute(
+                            "SELECT count(*) FROM public.bind_authorization_consumptions WHERE authorization_id = %s",
+                            (principal_artifact.authorization_id,),
+                        )
+                        assert await cursor.fetchone() == (1,)
+                        cursor = await conn.execute(
+                            "SELECT resolution FROM public.bind_sandbox_dispatch_order WHERE authorization_id = %s",
+                            (principal_artifact.authorization_id,),
+                        )
+                        assert await cursor.fetchone() == (KeycloakDispatchOrder.COMMITTED.value,)
                 finally:
                     async with pool.connection() as conn:
                         for role in created_roles:
@@ -2166,12 +2238,9 @@ async def test_keycloak_lab_executor_https_boundary(
 
                 assert len(principal_denials) == 16
                 assert len(principal_reads) == 4
-                with pytest.MonkeyPatch.context() as patch:
-                    patch.setattr(issuance, "_lock_keycloak_issued_authorization", probe_locked_rows)
-                    result = await executor.execute(**args)
                 assert len(lock_checks) == 4
                 assert result is not None and result.observation == "HTTP_204_UNVERIFIED"
-                assert posts == [first[1].body] and len(received_requests) == 1
+                assert posts == [principal_binding.body] and len(received_requests) == 1
                 assert len(await bridge.audit_events(require_available=True)) == 1
                 effect = await PostgresAtomicEffectStateStore().get(result.operation_id)
                 assert effect is not None
@@ -2203,6 +2272,11 @@ async def test_keycloak_lab_executor_https_boundary(
                             "restricted_issuer_replay_rejected": True,
                             "issuance_transition_denials": transition_denials,
                             "restricted_reader_verified_issued": True,
+                            "restricted_executor_consumption_rows": 1,
+                            "restricted_executor_committed": True,
+                            "restricted_executor_replay_rejected": True,
+                            "restricted_executor_denials": executor_denials,
+                            "same_principal_issued_authorization_executed": True,
                             "negative_posts": 0, "negative_grant_events": 0,
                             "governed_posts": len(posts),
                             "grant_events": evidence["grant_events"],
