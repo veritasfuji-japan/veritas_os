@@ -266,25 +266,8 @@ async def reserve_and_commit_keycloak_dispatch(
                     deployment=deployment, verified=verified,
                 )
             cursor = await conn.execute(
-                """UPDATE bind_sandbox_dispatch_order
-                   SET resolution = %s
-                   WHERE authorization_id = %s AND resolution = %s
-                   AND EXISTS (
-                       SELECT 1 FROM bind_effect_states AS effect
-                       JOIN bind_keycloak_dispatch_intents USING (operation_id)
-                       WHERE effect.operation_id = %s
-                         AND effect.authorization_id = %s
-                         AND effect.record_hash = %s
-                         AND effect.state = 'EFFECT_UNKNOWN'
-                         AND effect.revision = 1
-                       FOR UPDATE OF effect
-                   )
-                   RETURNING authorization_id""",
-                (
-                    KeycloakDispatchOrder.COMMITTED.value, record.authorization_id,
-                    KeycloakDispatchOrder.RESERVED.value, record.operation_id,
-                    record.authorization_id, record.record_hash,
-                ),
+                "SELECT * FROM public.commit_keycloak_dispatch_order(%s, %s, %s)",
+                (record.authorization_id, record.operation_id, record.record_hash),
             )
             applied = await cursor.fetchone() is not None
         return record if applied else None
