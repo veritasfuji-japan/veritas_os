@@ -47,6 +47,12 @@ from veritas_os.storage import db
 
 KEY_ID = "bind-authorization-issuer-key"
 MAX_INPUT = 8 * 1024 * 1024
+_STAGE = "startup"
+
+
+def mark(stage):
+    global _STAGE
+    _STAGE = stage
 
 # Explicit closed type registry. No pickle, dynamic imports or arbitrary class
 # resolution. Public key bytes are transported only in approved verifier types.
@@ -173,13 +179,17 @@ DENIALS = {
 async def run(payload, signer):
     assert set(payload) == {"password", "event_id", "attempt_id", "deployment",
                             "anchors", "risk", "decision", "begin", "end"}
+    mark("decode_anchors")
     anchors = decode(payload["anchors"])
+    mark("pin_check")
     trust = anchors["trust_inputs"]
     assert trust.authorization_issuer_signature_verifier.trusted_public_keys == {
         KEY_ID: signer.private_key.public_key().public_bytes_raw(),
     }
+    mark("deployment")
     deployment = decode(payload["deployment"])
     assert deployment.require_proposal_association and deployment.require_issuance_claim
+    mark("database_pool")
     async with AsyncConnectionPool(
         conninfo="", kwargs={
             "host": os.environ["PGHOST"], "port": os.environ["PGPORT"],
@@ -187,6 +197,7 @@ async def run(payload, signer):
             "password": payload["password"], "connect_timeout": 5,
         }, min_size=1, max_size=2, open=False,
     ) as pool:
+        mark("database_identity")
         async with pool.connection() as conn:
             cursor = await conn.execute(
                 "SELECT session_user, current_user, rolsuper, rolcreaterole, "
@@ -206,13 +217,16 @@ async def run(payload, signer):
             async def issue():
                 return await issue_associated_keycloak_authorization(
                     decode(payload["risk"]), payload["decision"],
-                    payload["begin"], payload["end"], event_id=payload["event_id"],
+                    datetime.fromisoformat(payload["begin"]), datetime.fromisoformat(payload["end"]),
+                    event_id=payload["event_id"],
                     attempt_id=payload["attempt_id"], deployment=deployment,
                     **anchors, authorization_issuer_signer=signer,
                 )
 
+            mark("issue")
             artifact = await issue()
             assert signer.calls == 1
+            mark("duplicate")
             try:
                 await issue()
             except KeycloakIssuanceClaimError as exc:
@@ -222,6 +236,7 @@ async def run(payload, signer):
             assert signer.calls == 1
             denials = []
             for label, statement in DENIALS.items():
+                mark("denial_" + label)
                 try:
                     async with pool.connection() as conn:
                         await conn.execute(statement)
@@ -232,6 +247,7 @@ async def run(payload, signer):
                     raise RuntimeError("issuer privilege probe unexpectedly succeeded")
         finally:
             db.get_pool = original
+    mark("report")
     return {
         "artifact": artifact.model_dump(mode="json"),
         "sign_calls": signer.calls, "duplicate_rejected": True, "denials": denials,
@@ -258,11 +274,28 @@ def main():
         assert status["NoNewPrivs"].strip() == "1"
         signer = LocalSigner(Ed25519PrivateKey.generate())
         print(json.dumps({"public_key": signer.private_key.public_key().public_bytes_raw().hex()}), flush=True)
+        mark("stdin")
         raw = sys.stdin.read(MAX_INPUT + 1)
         assert 0 < len(raw) <= MAX_INPUT
         print(json.dumps(asyncio.run(run(json.loads(raw), signer))), flush=True)
-    except Exception:
-        raise SystemExit("isolated issuer worker failed") from None
+    except Exception as exc:
+        # Only fixed stage labels, exception class and source line numbers.
+        # Never emit exception messages, locals, payload or connection strings.
+        frames = []
+        tb = exc.__traceback__
+        while tb is not None:
+            frames.append({
+                "file": Path(tb.tb_frame.f_code.co_filename).name,
+                "line": tb.tb_lineno,
+            })
+            tb = tb.tb_next
+        print(json.dumps({
+            "error": "isolated_issuer_failed",
+            "stage": _STAGE,
+            "exception_type": type(exc).__name__,
+            "frames": frames[-8:],
+        }), flush=True)
+        raise SystemExit(1) from None
 
 
 if __name__ == "__main__":
