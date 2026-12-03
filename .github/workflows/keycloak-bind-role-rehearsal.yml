@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/keycloak-bind-role-rehearsal.yml'
       - 'veritas_os/tests/test_keycloak_bind_role_rehearsal.py'
+      - 'veritas_os/tests/keycloak_principal_process_probe.py'
       - 'veritas_os/tests/test_saas_role_grant_bind_rehearsal.py'
       - 'veritas_os/policy/sandbox_*.py'
       - 'veritas_os/policy/bind_effect_reconciliation.py'
@@ -103,6 +104,14 @@ jobs:
           docker pull python:3.12-slim
           image_id="$(docker image inspect --format '{{.Id}}' python:3.12-slim)"
           echo "VERITAS_AGENT_PROBE_IMAGE=$image_id" >> "$GITHUB_ENV"
+      - name: Prepare disposable principal probe image
+        run: |
+          set -euo pipefail
+          docker build -t veritas-principal-probe:ci - <<'DOCKERFILE'
+          FROM python:3.12-slim
+          RUN apt-get update && apt-get install -y --no-install-recommends postgresql-client && rm -rf /var/lib/apt/lists/*
+          DOCKERFILE
+          echo "VERITAS_PRINCIPAL_PROBE_IMAGE=$(docker image inspect --format '{{.Id}}' veritas-principal-probe:ci)" >> "$GITHUB_ENV"
       - name: Verify scoped grant and read-only reconciliation
         env:
           VERITAS_KEYCLOAK_EVIDENCE_DIR: ${{ runner.temp }}/keycloak-rehearsal-cases
@@ -644,6 +653,8 @@ jobs:
                   "executor:archive", "executor:confirm", "executor:receipt",
               ],
               "restricted_reconciliation_confirmed": True,
+              "isolated_db_process_probes": ["association", "issuer", "executor", "reader"],
+              "isolated_db_process_no_host_mounts": True,
               "restricted_receipt_replay_identical": True,
               "negative_posts": 0, "negative_grant_events": 0,
               "governed_posts": 1, "grant_events": 1, "recovery_posts": 0,
