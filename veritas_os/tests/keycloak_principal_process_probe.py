@@ -52,7 +52,11 @@ def main():
     ):
         assert key not in os.environ
 
-    # psql receives only this login's password through its environment.
+    # The trusted host supplies only this login's password via stdin.
+    # Do not persist it in a file or in Docker's container configuration.
+    assert "PGPASSWORD" not in os.environ
+    password = sys.stdin.read(513)
+    assert 0 < len(password) <= 512 and "\n" not in password and "\r" not in password
     expected = os.environ["PGUSER"]
     query = (
         "SELECT session_user, current_user, rolsuper, rolcreaterole, "
@@ -62,6 +66,8 @@ def main():
     result = subprocess.run(
         ["psql", "-X", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-c", query],
         check=True, capture_output=True, text=True, timeout=10,
+        env={**os.environ, "PGPASSWORD": password},
+        stdin=subprocess.DEVNULL,
     )
     assert result.stdout.strip() == expected + "|" + expected + "|f|f|f|f|f"
     # Distinct container namespaces are checked by the trusted host.
