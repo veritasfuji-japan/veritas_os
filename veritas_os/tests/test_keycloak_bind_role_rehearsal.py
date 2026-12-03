@@ -2489,10 +2489,6 @@ async def test_keycloak_lab_executor_https_boundary(
                     assert len(lock_checks) == 2
                     lock_checks.clear()
 
-                    principal_sender, principal_args = wiring(
-                        (principal_attempt, principal_binding, principal_artifact, principal_prepared[1]),
-                        event_id=principal_event,
-                    )
                     executor_denials = []
                     for label, statement in (
                         ("rewrite_consumption", "UPDATE public.bind_authorization_consumptions SET record = record"),
@@ -2515,16 +2511,70 @@ async def test_keycloak_lab_executor_https_boundary(
                                 )
                         executor_denials.append(f"{name}:commit_function")
 
-                    async def execute_as_principal():
-                        return await principal_sender.execute(**principal_args)
+                    # The real executor remains fixed to loopback TLS. Expose only
+                    # a disposable TLS peer on the Docker bridge gateway; the
+                    # worker's byte relay does not terminate or weaken TLS.
+                    gateway = subprocess.check_output(
+                        ["docker", "network", "inspect", "bridge", "--format",
+                         "{{(index .IPAM.Config 0).Gateway}}"],
+                        text=True, timeout=10,
+                    ).strip()
+                    from ipaddress import IPv4Address
+                    from veritas_os.policy.keycloak_lab_executor import KeycloakLabDispatchObservation
 
-                    with pytest.MonkeyPatch.context() as patch:
-                        # Probe both locked transactions through the restricted pool.
-                        # The competing connection is the disposable owner pool.
-                        async def probe_principal_rows(conn, **kwargs):
-                            cursor = await conn.execute("SELECT session_user, current_user")
-                            assert await cursor.fetchone() == (roles["executor"], roles["executor"])
-                            await original_lock(conn, **kwargs)
+                    assert IPv4Address(gateway).is_private
+                    executor_peer = await asyncio.start_server(forward, gateway, 0, ssl=tls)
+                    executor_name = f"kc-executor-{uuid4().hex}"
+                    executor_proc = None
+                    executor_env = {**worker_env, "PGUSER": roles["executor"]}
+                    try:
+                        subprocess.run([
+                            "docker", "create", "-i", "--name", executor_name,
+                            "--network", "bridge", "--add-host", "host.docker.internal:host-gateway",
+                            "--user", "65534:65534", "--read-only", "--cap-drop", "ALL",
+                            "--security-opt", "no-new-privileges:true", "--pids-limit", "64",
+                            "--memory", "512m",
+                            *[arg for key, value in executor_env.items() for arg in ("--env", f"{key}={value}")],
+                            "--entrypoint", "python3", worker_image, "-m",
+                            "veritas_os.tests.keycloak_executor_process",
+                        ], check=True, capture_output=True, timeout=30)
+                        executor_info = json.loads(subprocess.check_output(
+                            ["docker", "inspect", executor_name], text=True, timeout=10,
+                        ))[0]
+                        cfg = executor_info["HostConfig"]
+                        assert not cfg["Privileged"] and cfg["ReadonlyRootfs"]
+                        assert cfg["CapDrop"] == ["ALL"]
+                        assert not cfg["Binds"] and not executor_info["Mounts"]
+                        assert cfg["PidMode"] != "host" and cfg["NetworkMode"] == "bridge"
+                        assert not cfg["PortBindings"]
+                        verify_probe_environment(
+                            dict(entry.split("=", 1) for entry in executor_info["Config"]["Env"]),
+                            executor_env, worker_defaults, worker_forbidden,
+                        )
+                        executor_proc = await asyncio.create_subprocess_exec(
+                            "docker", "start", "-a", "-i", executor_name,
+                            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.DEVNULL,
+                        )
+                        executor_input = json.dumps({
+                            "password": passwords["executor"],
+                            "writer_token": keycloak["writer"],
+                            "event_id": principal_event, "attempt_id": principal_attempt,
+                            "deployment": encode(deployment),
+                            "anchors": encode(principal_prepared[1]),
+                            "artifact": principal_artifact.model_dump(mode="json"),
+                            "relay_port": executor_peer.sockets[0].getsockname()[1],
+                        }).encode() + b"\n"
+                        executor_proc.stdin.write(executor_input)
+                        await executor_proc.stdin.drain()
+                        # Keep the existing four actual competing UPDATE denials:
+                        # two rows for each product lock invocation in the worker.
+                        for index in (1, 2):
+                            message = json.loads(await asyncio.wait_for(
+                                executor_proc.stdout.readline(), timeout=90,
+                            ))
+                            assert message == {"lock_probe": index}, "isolated executor lock probe failed"
+                            assert posts == [] and received_requests == []
                             for table in ("bind_keycloak_proposal_associations", "bind_keycloak_issuance_claims"):
                                 with pytest.raises(LockNotAvailable):
                                     async with pool.connection() as competing:
@@ -2535,13 +2585,37 @@ async def test_keycloak_lab_executor_https_boundary(
                                             (principal_association.business_event_key,),
                                         )
                                 lock_checks.append(table)
-                        patch.setattr(issuance, "_lock_keycloak_issued_authorization", probe_principal_rows)
-                        result = await run_as("executor", execute_as_principal)
-                    assert result is not None and result.observation == "HTTP_204_UNVERIFIED"
+                            executor_proc.stdin.write(b"continue\n")
+                            await executor_proc.stdin.drain()
+                        executor_report = json.loads(await asyncio.wait_for(
+                            executor_proc.stdout.readline(), timeout=90,
+                        ))
+                        await asyncio.wait_for(executor_proc.wait(), timeout=15)
+                        assert executor_proc.returncode == 0, "isolated executor failed"
+                        assert set(executor_report) == {
+                            "result", "negative_rejected", "replay_rejected", "credential_resolutions",
+                            "lock_calls", "pid_namespace", "mount_namespace", "network_namespace",
+                        }
+                        for field, namespace in (("pid_namespace", "pid"), ("mount_namespace", "mnt"),
+                                                 ("network_namespace", "net")):
+                            assert executor_report[field] != os.readlink(f"/proc/self/ns/{namespace}")
+                        assert executor_report["negative_rejected"] is True
+                        assert executor_report["replay_rejected"] is True
+                        assert executor_report["credential_resolutions"] == 1
+                        assert executor_report["lock_calls"] == 2
+                        result = KeycloakLabDispatchObservation(**executor_report["result"])
+                    finally:
+                        executor_peer.close()
+                        await executor_peer.wait_closed()
+                        if executor_proc is not None and executor_proc.returncode is None:
+                            executor_proc.kill()
+                            await executor_proc.wait()
+                        subprocess.run(
+                            ["docker", "rm", "-f", executor_name],
+                            capture_output=True, timeout=15, check=True,
+                        )
+                    assert result.observation == "HTTP_204_UNVERIFIED"
                     assert len(lock_checks) == 4
-                    with pytest.raises(module.KeycloakLabExecutionError) as replay:
-                        await run_as("executor", execute_as_principal)
-                    assert replay.value.reason == "ALREADY_CONSUMED"
                     async with pool.connection() as conn:
                         cursor = await conn.execute(
                             "SELECT count(*) FROM public.bind_authorization_consumptions WHERE authorization_id = %s",
@@ -2667,6 +2741,11 @@ async def test_keycloak_lab_executor_https_boundary(
                             "isolated_issuer_worker_duplicate_rejected": True,
                             "isolated_issuer_worker_denials": issuer_report["denials"],
                             "isolated_issuer_public_key_sha256": sha256_hex(public_key),
+                            "isolated_executor_worker_committed": True,
+                            "isolated_executor_worker_negative_rejected": executor_report["negative_rejected"],
+                            "isolated_executor_worker_replay_rejected": executor_report["replay_rejected"],
+                            "isolated_executor_worker_credential_resolutions": executor_report["credential_resolutions"],
+                            "isolated_executor_worker_lock_calls": executor_report["lock_calls"],
                             "restricted_receipt_bundle_hash": bundle.bundle_hash,
                             "restricted_receipt_replay_identical": True,
                             "negative_posts": 0, "negative_grant_events": 0,
