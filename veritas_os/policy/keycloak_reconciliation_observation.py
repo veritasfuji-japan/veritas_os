@@ -7,7 +7,7 @@ from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
-from veritas_os.policy.bind_effect_reconciliation import BindEffectStateError, EffectExecutionState
+from veritas_os.policy.bind_effect_reconciliation import BindEffectStateError
 
 _SHA256 = r"^[0-9a-f]{64}$"
 
@@ -46,22 +46,10 @@ async def archive_keycloak_reconciliation_observation(
         pool = await get_pool()
         async with pool.connection() as conn:
             cursor = await conn.execute(
-                "WITH pending AS ("
-                "SELECT operation_id FROM bind_effect_states "
-                "WHERE operation_id=%s AND state=%s AND record_hash=%s FOR SHARE"
-                ") UPDATE bind_keycloak_dispatch_intents AS k "
-                "SET reconciliation_observation=%s "
-                "FROM pending WHERE pending.operation_id=k.operation_id "
-                "AND k.intent->>'approved_reference'=%s AND k.intent->>'attempt_id'=%s "
-                "AND k.reconciliation_observation IS NULL RETURNING k.operation_id",
-                (
-                    operation_id,
-                    EffectExecutionState.EFFECT_UNKNOWN.value,
-                    observation.reservation_record_hash,
-                    Jsonb(observation.model_dump(mode="json")),
-                    observation.approved_reference,
-                    str(observation.attempt_id),
-                ),
+                "SELECT * FROM public.archive_keycloak_observation(%s,%s,%s,%s,%s)",
+                (operation_id, observation.reservation_record_hash,
+                 Jsonb(observation.model_dump(mode="json")),
+                 observation.approved_reference, str(observation.attempt_id)),
             )
             inserted = await cursor.fetchone() is not None
         return inserted

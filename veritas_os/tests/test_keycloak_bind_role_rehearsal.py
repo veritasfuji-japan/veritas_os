@@ -759,9 +759,9 @@ async def _check_dispatch_claims_after_crash(attempts, operation_id, record_hash
 
 
 async def _read_durable_grant(
-    operation_id, record_hash, keycloak, *, lab_deployment=None
+    operation_id, record_hash, keycloak, *, lab_deployment=None, close_owned_pool=True
 ):
-    """Recover from PostgreSQL with only the two Keycloak read credentials."""
+    """Recover with read credentials; caller-owned pools stay open."""
     try:
         store = PostgresAtomicEffectStateStore()
         row = await store.get(operation_id)
@@ -864,7 +864,8 @@ async def _read_durable_grant(
             "confirmation_hash": confirmed.reconciliation_evidence_hash if confirmed else None,
         }
     finally:
-        await close_pool()
+        if close_owned_pool:
+            await close_pool()
 
 
 async def _read_observation_after_recovery(operation_id):
@@ -1996,6 +1997,10 @@ async def test_keycloak_lab_executor_https_boundary(
                             ("executor", "SELECT", "bind_keycloak_issuance_claims"),
                             ("reader", "SELECT", "bind_keycloak_proposal_associations"),
                             ("reader", "SELECT", "bind_keycloak_issuance_claims"),
+                            ("reader", "SELECT", "bind_authorization_consumptions"),
+                            ("reader", "SELECT", "bind_effect_states"),
+                            ("reader", "SELECT", "bind_keycloak_dispatch_intents"),
+                            ("reader", "SELECT", "bind_sandbox_dispatch_order"),
                             ("executor", "SELECT, INSERT", "bind_authorization_consumptions"),
                             ("executor", "SELECT, INSERT", "bind_effect_states"),
                             ("executor", "SELECT, INSERT (operation_id, intent)", "bind_keycloak_dispatch_intents"),
@@ -2011,6 +2016,16 @@ async def test_keycloak_lab_executor_https_boundary(
                         await conn.execute(sql.SQL(
                             "GRANT EXECUTE ON FUNCTION public.commit_keycloak_dispatch_order(text,text,text) TO {}"
                         ).format(sql.Identifier(roles["executor"])))
+
+                    async with pool.connection() as conn:
+                        for signature in (
+                            "archive_keycloak_observation(text,text,jsonb,text,text)",
+                            "confirm_keycloak_effect(text,integer,text,jsonb,jsonb,integer,timestamptz,text,jsonb,boolean)",
+                            "archive_keycloak_receipt_bundle(text,text,jsonb,jsonb,jsonb,jsonb)",
+                        ):
+                            await conn.execute(sql.SQL("GRANT EXECUTE ON FUNCTION public.{} TO {}").format(
+                                sql.SQL(signature), sql.Identifier(roles["reader"]),
+                            ))
 
                     async def principal_connection(name):
                         return await AsyncConnection.connect(
@@ -2230,6 +2245,64 @@ async def test_keycloak_lab_executor_https_boundary(
                             (principal_artifact.authorization_id,),
                         )
                         assert await cursor.fetchone() == (KeycloakDispatchOrder.COMMITTED.value,)
+
+                    reconciliation_denials = []
+                    for label, statement in (
+                        ("insert_consumption", "INSERT INTO public.bind_authorization_consumptions SELECT * FROM public.bind_authorization_consumptions"),
+                        ("insert_effect", "INSERT INTO public.bind_effect_states SELECT * FROM public.bind_effect_states"),
+                        ("insert_order", "INSERT INTO public.bind_sandbox_dispatch_order SELECT * FROM public.bind_sandbox_dispatch_order"),
+                        ("rewrite_effect", "UPDATE public.bind_effect_states SET state = state"),
+                        ("rewrite_observation", "UPDATE public.bind_keycloak_dispatch_intents SET reconciliation_observation = NULL"),
+                        ("rewrite_receipt", "UPDATE public.bind_keycloak_dispatch_intents SET receipt_bundle = NULL"),
+                        ("rewrite_issuance", "UPDATE public.bind_keycloak_issuance_claims SET state = state"),
+                    ):
+                        with pytest.raises(InsufficientPrivilege):
+                            async with await principal_connection("reader") as conn:
+                                await conn.execute(statement)
+                        reconciliation_denials.append(label)
+                    for name in ("association", "issuer", "executor"):
+                        for label, statement in (
+                            ("archive", "SELECT * FROM public.archive_keycloak_observation(NULL,NULL,NULL,NULL,NULL)"),
+                            ("confirm", "SELECT * FROM public.confirm_keycloak_effect(NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL)"),
+                            ("receipt", "SELECT public.archive_keycloak_receipt_bundle(NULL,NULL,NULL,NULL,NULL,NULL)"),
+                        ):
+                            with pytest.raises(InsufficientPrivilege):
+                                async with await principal_connection(name) as conn:
+                                    await conn.execute(statement)
+                            reconciliation_denials.append(f"{name}:{label}")
+
+                    effect = await PostgresAtomicEffectStateStore().get(result.operation_id)
+                    assert effect is not None
+                    # Only read credentials are passed to the recovery routine.
+                    reader_keycloak = {k: v for k, v in keycloak.items() if k != "writer"}
+
+                    async def reconcile_as_principal():
+                        return await _read_durable_grant(
+                            effect.operation_id, effect.record_hash, reader_keycloak,
+                            lab_deployment=deployment, close_owned_pool=False,
+                        )
+
+                    evidence = await run_as("reader", reconcile_as_principal)
+                    # The helper must not close the independently owned admin pool.
+                    assert await db.get_pool() is pool
+                    async with pool.connection() as owner_conn:
+                        cursor = await owner_conn.execute("SELECT 1")
+                        assert await cursor.fetchone() == (1,)
+                    assert evidence["confirmation_hash"] is not None
+                    assert evidence["recovery_post_requests"] == 0
+
+                    async def publish_as_principal():
+                        bundle = await publish_keycloak_receipts(
+                            effect.operation_id, principal_artifact,
+                            **principal_prepared[1],
+                        )
+                        assert await read_verified_keycloak_receipts(effect.operation_id) == bundle
+                        return bundle
+
+                    bundle = await run_as("reader", publish_as_principal)
+                    assert await run_as("reader", publish_as_principal) == bundle
+                    assert bundle.bundle_hash
+                    assert len(reconciliation_denials) == 16
                 finally:
                     async with pool.connection() as conn:
                         for role in created_roles:
@@ -2242,11 +2315,6 @@ async def test_keycloak_lab_executor_https_boundary(
                 assert result is not None and result.observation == "HTTP_204_UNVERIFIED"
                 assert posts == [principal_binding.body] and len(received_requests) == 1
                 assert len(await bridge.audit_events(require_available=True)) == 1
-                effect = await PostgresAtomicEffectStateStore().get(result.operation_id)
-                assert effect is not None
-                evidence = await _read_durable_grant(
-                    effect.operation_id, effect.record_hash, keycloak, lab_deployment=deployment,
-                )
                 assert evidence["grant_events"] == 1
                 assert evidence["recovery_post_requests"] == 0
                 assert evidence["confirmation_hash"] is not None
@@ -2277,6 +2345,10 @@ async def test_keycloak_lab_executor_https_boundary(
                             "restricted_executor_replay_rejected": True,
                             "restricted_executor_denials": executor_denials,
                             "same_principal_issued_authorization_executed": True,
+                            "restricted_reconciliation_denials": reconciliation_denials,
+                            "restricted_reconciliation_confirmed": True,
+                            "restricted_receipt_bundle_hash": bundle.bundle_hash,
+                            "restricted_receipt_replay_identical": True,
                             "negative_posts": 0, "negative_grant_events": 0,
                             "governed_posts": len(posts),
                             "grant_events": evidence["grant_events"],

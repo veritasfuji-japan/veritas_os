@@ -267,23 +267,12 @@ async def _commit_keycloak_confirmation(
         pool = await get_pool()
         async with pool.connection() as conn:
             cursor = await conn.execute(
-                "UPDATE bind_effect_states AS e "
-                "SET state=%s, revision=%s, updated_at=%s, record_hash=%s, record=%s "
-                "FROM bind_keycloak_dispatch_intents AS k "
-                "WHERE k.operation_id=e.operation_id AND e.operation_id=%s "
-                "AND e.state=%s AND e.revision=%s AND e.record_hash=%s "
-                "AND e.record::jsonb=%s::jsonb AND e.reconciliation_archive IS NULL "
-                "AND k.reconciliation_observation::jsonb=%s::jsonb "
-                "AND (NOT %s OR EXISTS (SELECT 1 FROM bind_sandbox_dispatch_order AS d "
-                "WHERE d.authorization_id=e.authorization_id "
-                "AND d.resolution='KEYCLOAK_DISPATCH_ALREADY_COMMITTED')) RETURNING e.operation_id",
-                (
-                    record.state.value, record.revision, record.updated_at, record.record_hash,
-                    Jsonb(record.model_dump(mode="json")), current.operation_id, current.state.value,
-                    current.revision, current.record_hash, Jsonb(current.model_dump(mode="json")),
-                    Jsonb(observation.model_dump(mode="json")),
-                    require_lab_commitment,
-                ),
+                "SELECT * FROM public.confirm_keycloak_effect(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                (current.operation_id, current.revision, current.record_hash,
+                 Jsonb(current.model_dump(mode="json")),
+                 Jsonb(observation.model_dump(mode="json")), record.revision,
+                 record.updated_at, record.record_hash,
+                 Jsonb(record.model_dump(mode="json")), require_lab_commitment),
             )
             committed = await cursor.fetchone() is not None
         return record if committed else None
