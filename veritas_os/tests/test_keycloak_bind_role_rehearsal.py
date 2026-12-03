@@ -2050,8 +2050,8 @@ async def test_keycloak_lab_executor_https_boundary(
                             principal_reads.append(name)
 
                     # Fresh containers, not forked copies of the credential-bearing
-                    # test harness. Supply one database login via a private env
-                    # file, no host workspace or other principal secrets.
+                    # test harness. Supply the login password via stdin only;
+                    # neither the host workspace nor secret environment is mounted.
                     probe_image = os.environ["VERITAS_PRINCIPAL_PROBE_IMAGE"]
                     process_probes = []
                     from psycopg.conninfo import conninfo_to_dict
@@ -2080,80 +2080,76 @@ async def test_keycloak_lab_executor_https_boundary(
                             "PGPORT": db_params.get("port", "5432"),
                             "PGDATABASE": db_params["dbname"],
                             "PGUSER": roles[name],
-                            "PGPASSWORD": passwords[name],
                             "PGCONNECT_TIMEOUT": "5",
                         }
-                        import tempfile
-
-                        with tempfile.TemporaryDirectory(prefix="kc-principal-") as scratch:
-                            env_file = Path(scratch) / "login.env"
-                            env_file.write_text("".join(f"{k}={v}\n" for k, v in env.items()))
-                            env_file.chmod(0o600)
-                            try:
-                                subprocess.run([
-                                    "docker", "create", "--name", container_name,
-                                    "--network", "bridge", "--add-host", "host.docker.internal:host-gateway",
-                                    "--user", "65534:65534", "--read-only",
-                                    "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
-                                    "--pids-limit", "32", "--memory", "128m",
-                                    "--env-file", str(env_file), "--entrypoint", "python3",
-                                    probe_image, "-c", probe_source, name,
-                                ], check=True, capture_output=True, timeout=30)
-                                inspection = json.loads(subprocess.check_output(
-                                    ["docker", "inspect", container_name], text=True, timeout=10,
-                                ))[0]
-                                config = inspection["HostConfig"]
-                                assert not config["Privileged"]
-                                assert config["ReadonlyRootfs"]
-                                assert config["CapDrop"] == ["ALL"]
-                                assert not config["Binds"] and not inspection["Mounts"]
-                                assert config["PidMode"] != "host"
-                                assert config["NetworkMode"] == "bridge"
-                                assert not config["PortBindings"]
-                                observed_env = dict(
-                                    entry.split("=", 1) for entry in inspection["Config"]["Env"]
-                                )
-                                forbidden = {
-                                    f"db:{other}": passwords[other]
-                                    for other in roles if other != name
-                                }
-                                forbidden.update({
-                                    "db:owner": db_params["password"],
-                                    "provider:writer": keycloak["writer"],
-                                    "provider:reader": keycloak["reader"],
-                                    "provider:audit_reader": keycloak["audit_reader"],
-                                    "provider:bootstrap": os.environ["KC_BOOTSTRAP_ADMIN_PASSWORD"],
-                                })
-                                verify_probe_environment(observed_env, env, image_defaults, forbidden)
-                                # Reject injected values without starting a container.
-                                for label, secret in forbidden.items():
-                                    injected = {**observed_env, "PGPASSWORD": secret}
-                                    with pytest.raises(ValueError):
-                                        verify_probe_environment(injected, env, image_defaults, forbidden)
+                        try:
+                            subprocess.run([
+                                "docker", "create", "-i", "--name", container_name,
+                                "--network", "bridge", "--add-host", "host.docker.internal:host-gateway",
+                                "--user", "65534:65534", "--read-only",
+                                "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
+                                "--pids-limit", "32", "--memory", "128m",
+                                *[arg for key, value in env.items() for arg in ("--env", f"{key}={value}")],
+                                "--entrypoint", "python3",
+                                probe_image, "-c", probe_source, name,
+                            ], check=True, capture_output=True, timeout=30)
+                            inspection = json.loads(subprocess.check_output(
+                                ["docker", "inspect", container_name], text=True, timeout=10,
+                            ))[0]
+                            config = inspection["HostConfig"]
+                            assert not config["Privileged"]
+                            assert config["ReadonlyRootfs"]
+                            assert config["CapDrop"] == ["ALL"]
+                            assert not config["Binds"] and not inspection["Mounts"]
+                            assert config["PidMode"] != "host"
+                            assert config["NetworkMode"] == "bridge"
+                            assert not config["PortBindings"]
+                            observed_env = dict(
+                                entry.split("=", 1) for entry in inspection["Config"]["Env"]
+                            )
+                            forbidden = {
+                                f"db:{other}": passwords[other]
+                                for other in roles if other != name
+                            }
+                            forbidden.update({
+                                "db:owner": db_params["password"],
+                                "db:own": passwords[name],
+                                "provider:writer": keycloak["writer"],
+                                "provider:reader": keycloak["reader"],
+                                "provider:audit_reader": keycloak["audit_reader"],
+                                "provider:bootstrap": os.environ["KC_BOOTSTRAP_ADMIN_PASSWORD"],
+                            })
+                            verify_probe_environment(observed_env, env, image_defaults, forbidden)
+                            # Reject injected values without starting a container.
+                            for label, secret in forbidden.items():
+                                injected = {**observed_env, "PGPASSWORD": secret}
                                 with pytest.raises(ValueError):
-                                    verify_probe_environment(
-                                        {**observed_env, "UNEXPECTED_SECRET": forbidden["db:owner"]},
-                                        env, image_defaults, forbidden,
-                                    )
-                                completed = await asyncio.to_thread(
-                                    subprocess.run, ["docker", "start", "-a", container_name],
-                                    check=True, capture_output=True, text=True, timeout=30,
+                                    verify_probe_environment(injected, env, image_defaults, forbidden)
+                            with pytest.raises(ValueError):
+                                verify_probe_environment(
+                                    {**observed_env, "UNEXPECTED_SECRET": forbidden["db:owner"]},
+                                    env, image_defaults, forbidden,
                                 )
-                                report = json.loads(completed.stdout)
-                                assert report["principal"] == name
-                                for field in ("authenticated", "unprivileged",
-                                              "selected_other_credentials_absent"):
-                                    assert report[field] is True
-                                for field in ("pid_namespace", "mount_namespace", "network_namespace"):
-                                    assert report[field] != os.readlink(
-                                        "/proc/self/ns/" + field.removesuffix("_namespace").replace("mount", "mnt").replace("network", "net")
-                                    )
-                                process_probes.append(name)
-                            finally:
-                                subprocess.run(
-                                    ["docker", "rm", "-f", container_name],
-                                    capture_output=True, timeout=15, check=False,
+                            completed = await asyncio.to_thread(
+                                subprocess.run, ["docker", "start", "-a", "-i", container_name],
+                                input=passwords[name],
+                                check=True, capture_output=True, text=True, timeout=30,
+                            )
+                            report = json.loads(completed.stdout)
+                            assert report["principal"] == name
+                            for field in ("authenticated", "unprivileged",
+                                          "selected_other_credentials_absent"):
+                                assert report[field] is True
+                            for field in ("pid_namespace", "mount_namespace", "network_namespace"):
+                                assert report[field] != os.readlink(
+                                    "/proc/self/ns/" + field.removesuffix("_namespace").replace("mount", "mnt").replace("network", "net")
                                 )
+                            process_probes.append(name)
+                        finally:
+                            subprocess.run(
+                                ["docker", "rm", "-f", container_name],
+                                capture_output=True, timeout=15, check=False,
+                            )
                     assert process_probes == ["association", "issuer", "executor", "reader"]
 
                     # Existing real rows, not empty-table privilege probes.
@@ -2457,6 +2453,7 @@ async def test_keycloak_lab_executor_https_boundary(
                             "isolated_db_process_probes": process_probes,
                             "isolated_db_process_no_host_mounts": True,
                             "isolated_db_environment_injection_rejected": True,
+                            "isolated_db_password_stdin_only": True,
                             "restricted_receipt_bundle_hash": bundle.bundle_hash,
                             "restricted_receipt_replay_identical": True,
                             "negative_posts": 0, "negative_grant_events": 0,
