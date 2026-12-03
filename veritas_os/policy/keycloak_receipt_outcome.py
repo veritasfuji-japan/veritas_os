@@ -300,12 +300,7 @@ async def _persist_keycloak_receipts(
     pool = await get_pool()
     async with pool.connection() as conn:
         await conn.execute(
-            "WITH confirmed AS (SELECT operation_id FROM bind_effect_states "
-            "WHERE operation_id=%s AND record_hash=%s AND record::jsonb=%s::jsonb FOR SHARE) "
-            "UPDATE bind_keycloak_dispatch_intents AS k SET receipt_bundle=%s "
-            "FROM confirmed WHERE k.operation_id=confirmed.operation_id "
-            "AND k.intent::jsonb=%s::jsonb AND k.reconciliation_observation::jsonb=%s::jsonb "
-            "AND k.receipt_bundle IS NULL",
+            "SELECT public.archive_keycloak_receipt_bundle(%s,%s,%s,%s,%s,%s)",
             (*effect, Jsonb(payload), *lineage),
         )
         row = await (await conn.execute(read_query, (*effect, *lineage))).fetchone()
