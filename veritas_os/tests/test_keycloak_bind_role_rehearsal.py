@@ -759,9 +759,9 @@ async def _check_dispatch_claims_after_crash(attempts, operation_id, record_hash
 
 
 async def _read_durable_grant(
-    operation_id, record_hash, keycloak, *, lab_deployment=None
+    operation_id, record_hash, keycloak, *, lab_deployment=None, close_owned_pool=True
 ):
-    """Recover from PostgreSQL with only the two Keycloak read credentials."""
+    """Recover with read credentials; caller-owned pools stay open."""
     try:
         store = PostgresAtomicEffectStateStore()
         row = await store.get(operation_id)
@@ -864,7 +864,8 @@ async def _read_durable_grant(
             "confirmation_hash": confirmed.reconciliation_evidence_hash if confirmed else None,
         }
     finally:
-        await close_pool()
+        if close_owned_pool:
+            await close_pool()
 
 
 async def _read_observation_after_recovery(operation_id):
@@ -2278,10 +2279,15 @@ async def test_keycloak_lab_executor_https_boundary(
                     async def reconcile_as_principal():
                         return await _read_durable_grant(
                             effect.operation_id, effect.record_hash, reader_keycloak,
-                            lab_deployment=deployment,
+                            lab_deployment=deployment, close_owned_pool=False,
                         )
 
                     evidence = await run_as("reader", reconcile_as_principal)
+                    # The helper must not close the independently owned admin pool.
+                    assert await db.get_pool() is pool
+                    async with pool.connection() as owner_conn:
+                        cursor = await owner_conn.execute("SELECT 1")
+                        assert await cursor.fetchone() == (1,)
                     assert evidence["confirmation_hash"] is not None
                     assert evidence["recovery_post_requests"] == 0
 
