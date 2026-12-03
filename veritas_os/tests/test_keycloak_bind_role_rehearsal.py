@@ -2374,7 +2374,7 @@ async def test_keycloak_lab_executor_https_boundary(
                             allowed_stages = {
                                 "startup", "stdin", "decode_anchors", "pin_check",
                                 "deployment", "database_pool", "database_identity",
-                                "issue", "duplicate", "report",
+                                "decode_risk", "preflight_source", "preflight_issuer", "issue", "duplicate", "report",
                                 "denial_associate", "denial_consume", "denial_reserve",
                                 "denial_confirm", "denial_receipt",
                             }
@@ -2382,7 +2382,7 @@ async def test_keycloak_lab_executor_https_boundary(
                             safe_stage = stage if stage in allowed_stages else "unknown"
                             frames = diagnostic.get("frames", []) if isinstance(diagnostic, dict) else []
                             locations = []
-                            for frame in frames[-8:]:
+                            for frame in frames:
                                 name = frame.get("file", "")
                                 line = frame.get("line")
                                 if (
@@ -2396,7 +2396,22 @@ async def test_keycloak_lab_executor_https_boundary(
                                     and type(line) is int and 0 < line < 100000
                                 ):
                                     locations.append(f"{name}:{line}")
-                            pytest.fail(f"isolated issuer failed: {safe_stage}; locations={locations}")
+                            code = diagnostic.get("code") if isinstance(diagnostic, dict) else None
+                            allowed_codes = {
+                                "KIC_PROFILE_REQUIRED", "KIC_SIGNED_REQUEST_MISMATCH",
+                                "KIC_CLAIM_REJECTED", "KIC_ISSUANCE_FAILED_OR_UNKNOWN",
+                                "KIC_FINALIZATION_UNKNOWN", "KIC_RESTORE_PENDING",
+                                "KPA_ASSOCIATION_REQUIRED", "KPA_ASSOCIATION_REQUEST_MISMATCH",
+                                "KPA_ASSOCIATION_MISMATCH", "KPA_READ_FAILED",
+                                "NABA_INDEPENDENT_INPUTS_REQUIRED", "NABA_RECONSTRUCTION_MISMATCH",
+                                "NABA_VALIDITY_OUTSIDE_CURRENT_RISK", "LABA_SIGNATURE_INVALID",
+                                "LABA_AUTHORITY_VERIFICATION_FAILED", "LABA_HUMAN_APPROVAL_REQUIRED",
+                                "PRRR_RECONSTRUCTION_MISMATCH", "PRRR_RISK_NOT_ACCEPTABLE",
+                            }
+                            safe_code = code if isinstance(code, str) and code in allowed_codes else "UNCLASSIFIED"
+                            pytest.fail(
+                                f"isolated issuer failed: {safe_stage}; code={safe_code}; locations={locations}"
+                            )
                         issuer_report = json.loads(stdout)
                         assert set(issuer_report) == {
                             "artifact", "sign_calls", "duplicate_rejected", "denials",
