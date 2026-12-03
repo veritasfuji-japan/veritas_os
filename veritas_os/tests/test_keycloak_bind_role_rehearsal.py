@@ -2058,6 +2058,19 @@ async def test_keycloak_lab_executor_https_boundary(
 
                     db_params = conninfo_to_dict(build_conninfo())
                     assert db_params["host"] in ("localhost", "127.0.0.1")
+                    from veritas_os.tests.keycloak_principal_process_probe import verify_probe_environment
+
+                    image_info = json.loads(subprocess.check_output(
+                        ["docker", "image", "inspect", probe_image], text=True, timeout=10,
+                    ))[0]
+                    image_defaults = dict(
+                        entry.split("=", 1) for entry in image_info["Config"]["Env"]
+                    )
+                    assert set(image_defaults) <= {
+                        "PATH", "LANG", "LC_ALL", "GPG_KEY", "PYTHON_VERSION",
+                        "PYTHON_SHA256", "PYTHON_PIP_VERSION", "PYTHON_SETUPTOOLS_VERSION",
+                        "PYTHON_GET_PIP_URL", "PYTHON_GET_PIP_SHA256",
+                    }
                     probe_source = Path(__file__).with_name("keycloak_principal_process_probe.py").read_text()
                     for name in roles:
                         container_name = f"kc-principal-{uuid4().hex}"
@@ -2100,16 +2113,28 @@ async def test_keycloak_lab_executor_https_boundary(
                                 observed_env = dict(
                                     entry.split("=", 1) for entry in inspection["Config"]["Env"]
                                 )
-                                for key, value in env.items():
-                                    assert observed_env[key] == value
-                                # Check actual secret values, not only variable names.
-                                forbidden = [passwords[other] for other in roles if other != name]
-                                forbidden.extend([db_params["password"], keycloak["writer"],
-                                                  keycloak["reader"], keycloak["audit_reader"]])
-                                assert all(
-                                    not any(secret in value for value in observed_env.values())
-                                    for secret in forbidden if secret
-                                )
+                                forbidden = {
+                                    f"db:{other}": passwords[other]
+                                    for other in roles if other != name
+                                }
+                                forbidden.update({
+                                    "db:owner": db_params["password"],
+                                    "provider:writer": keycloak["writer"],
+                                    "provider:reader": keycloak["reader"],
+                                    "provider:audit_reader": keycloak["audit_reader"],
+                                    "provider:bootstrap": os.environ["KC_BOOTSTRAP_ADMIN_PASSWORD"],
+                                })
+                                verify_probe_environment(observed_env, env, image_defaults, forbidden)
+                                # Reject injected values without starting a container.
+                                for label, secret in forbidden.items():
+                                    injected = {**observed_env, "PGPASSWORD": secret}
+                                    with pytest.raises(ValueError):
+                                        verify_probe_environment(injected, env, image_defaults, forbidden)
+                                with pytest.raises(ValueError):
+                                    verify_probe_environment(
+                                        {**observed_env, "UNEXPECTED_SECRET": forbidden["db:owner"]},
+                                        env, image_defaults, forbidden,
+                                    )
                                 completed = await asyncio.to_thread(
                                     subprocess.run, ["docker", "start", "-a", container_name],
                                     check=True, capture_output=True, text=True, timeout=30,
@@ -2431,6 +2456,7 @@ async def test_keycloak_lab_executor_https_boundary(
                             "restricted_reconciliation_confirmed": True,
                             "isolated_db_process_probes": process_probes,
                             "isolated_db_process_no_host_mounts": True,
+                            "isolated_db_environment_injection_rejected": True,
                             "restricted_receipt_bundle_hash": bundle.bundle_hash,
                             "restricted_receipt_replay_identical": True,
                             "negative_posts": 0, "negative_grant_events": 0,
