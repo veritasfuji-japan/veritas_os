@@ -2050,12 +2050,10 @@ async def test_keycloak_lab_executor_https_boundary(
                             principal_reads.append(name)
 
                     # Fresh containers, not forked copies of the credential-bearing
-                    # test harness. Supply one database login via stdin-driven env
+                    # test harness. Supply one database login via a private env
                     # file, no host workspace or other principal secrets.
                     probe_image = os.environ["VERITAS_PRINCIPAL_PROBE_IMAGE"]
                     process_probes = []
-                    namespaces = {"pid_namespace": set(), "mount_namespace": set(),
-                                  "network_namespace": set()}
                     from psycopg.conninfo import conninfo_to_dict
 
                     db_params = conninfo_to_dict(build_conninfo())
@@ -2076,7 +2074,7 @@ async def test_keycloak_lab_executor_https_boundary(
 
                         with tempfile.TemporaryDirectory(prefix="kc-principal-") as scratch:
                             env_file = Path(scratch) / "login.env"
-                            env_file.write_text("".join(f"{k}={v}\\n" for k, v in env.items()))
+                            env_file.write_text("".join(f"{k}={v}\n" for k, v in env.items()))
                             env_file.chmod(0o600)
                             try:
                                 subprocess.run([
@@ -2121,11 +2119,10 @@ async def test_keycloak_lab_executor_https_boundary(
                                 for field in ("authenticated", "unprivileged",
                                               "selected_other_credentials_absent"):
                                     assert report[field] is True
-                                for field, values in namespaces.items():
-                                    # Sequential containers may reuse namespace inode
-                                    # numbers; record distinct IDs only, not a claim
-                                    # of simultaneous mutual isolation.
-                                    values.add(report[field])
+                                for field in ("pid_namespace", "mount_namespace", "network_namespace"):
+                                    assert report[field] != os.readlink(
+                                        "/proc/self/ns/" + field.removesuffix("_namespace").replace("mount", "mnt").replace("network", "net")
+                                    )
                                 process_probes.append(name)
                             finally:
                                 subprocess.run(
