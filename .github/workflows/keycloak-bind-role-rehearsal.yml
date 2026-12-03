@@ -30,7 +30,7 @@ jobs:
         image: postgres:16
         env:
           POSTGRES_USER: veritas
-          POSTGRES_PASSWORD: veritas_test
+          POSTGRES_PASSWORD: pci-fixture-owner-7f93c2d84a6e519b
           POSTGRES_DB: veritas_test
         options: >-
           --health-cmd "pg_isready -U veritas"
@@ -41,7 +41,7 @@ jobs:
           - 5432:5432
     env:
       VERITAS_KEYCLOAK_REHEARSAL: "1"
-      VERITAS_DATABASE_URL: postgresql+psycopg://veritas:veritas_test@localhost:5432/veritas_test
+      VERITAS_DATABASE_URL: postgresql+psycopg://veritas:pci-fixture-owner-7f93c2d84a6e519b@localhost:5432/veritas_test
       KC_BOOTSTRAP_ADMIN_USERNAME: fixture-admin
     steps:
       - uses: actions/checkout@v4
