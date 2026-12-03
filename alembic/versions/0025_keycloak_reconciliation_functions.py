@@ -15,7 +15,7 @@ def upgrade() -> None:
     op.execute("""
         CREATE FUNCTION public.archive_keycloak_observation(
             target_operation text, reservation_hash text, observation jsonb,
-            approved_reference text, attempt_id text
+            expected_reference text, expected_attempt text
         )
         RETURNS TABLE (operation_id text)
         LANGUAGE sql
@@ -31,8 +31,8 @@ def upgrade() -> None:
             UPDATE public.bind_keycloak_dispatch_intents AS k
             SET reconciliation_observation = observation
             FROM pending WHERE pending.operation_id = k.operation_id
-              AND k.intent->>'approved_reference' = approved_reference
-              AND k.intent->>'attempt_id' = attempt_id
+              AND k.intent->>'approved_reference' = expected_reference
+              AND k.intent->>'attempt_id' = expected_attempt
               AND k.reconciliation_observation IS NULL
             RETURNING k.operation_id
         $function$
