@@ -2049,6 +2049,91 @@ async def test_keycloak_lab_executor_https_boundary(
                             assert await cursor.fetchone() == (1,)
                             principal_reads.append(name)
 
+                    # Fresh containers, not forked copies of the credential-bearing
+                    # test harness. Supply one database login via stdin-driven env
+                    # file, no host workspace or other principal secrets.
+                    probe_image = os.environ["VERITAS_PRINCIPAL_PROBE_IMAGE"]
+                    process_probes = []
+                    namespaces = {"pid_namespace": set(), "mount_namespace": set(),
+                                  "network_namespace": set()}
+                    from psycopg.conninfo import conninfo_to_dict
+
+                    db_params = conninfo_to_dict(build_conninfo())
+                    assert db_params["host"] in ("localhost", "127.0.0.1")
+                    probe_source = Path(__file__).with_name("keycloak_principal_process_probe.py").read_text()
+                    for name in roles:
+                        container_name = f"kc-principal-{uuid4().hex}"
+                        # Password is not placed in the docker command line.
+                        env = {
+                            "PGHOST": "host.docker.internal",
+                            "PGPORT": db_params.get("port", "5432"),
+                            "PGDATABASE": db_params["dbname"],
+                            "PGUSER": roles[name],
+                            "PGPASSWORD": passwords[name],
+                            "PGCONNECT_TIMEOUT": "5",
+                        }
+                        import tempfile
+
+                        with tempfile.TemporaryDirectory(prefix="kc-principal-") as scratch:
+                            env_file = Path(scratch) / "login.env"
+                            env_file.write_text("".join(f"{k}={v}\\n" for k, v in env.items()))
+                            env_file.chmod(0o600)
+                            try:
+                                subprocess.run([
+                                    "docker", "create", "--name", container_name,
+                                    "--network", "bridge", "--add-host", "host.docker.internal:host-gateway",
+                                    "--user", "65534:65534", "--read-only",
+                                    "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
+                                    "--pids-limit", "32", "--memory", "128m",
+                                    "--env-file", str(env_file), "--entrypoint", "python3",
+                                    probe_image, "-c", probe_source, name,
+                                ], check=True, capture_output=True, timeout=30)
+                                inspection = json.loads(subprocess.check_output(
+                                    ["docker", "inspect", container_name], text=True, timeout=10,
+                                ))[0]
+                                config = inspection["HostConfig"]
+                                assert not config["Privileged"]
+                                assert config["ReadonlyRootfs"]
+                                assert config["CapDrop"] == ["ALL"]
+                                assert not config["Binds"] and not inspection["Mounts"]
+                                assert config["PidMode"] != "host"
+                                assert config["NetworkMode"] == "bridge"
+                                assert not config["PortBindings"]
+                                observed_env = dict(
+                                    entry.split("=", 1) for entry in inspection["Config"]["Env"]
+                                )
+                                for key, value in env.items():
+                                    assert observed_env[key] == value
+                                # Check actual secret values, not only variable names.
+                                forbidden = [passwords[other] for other in roles if other != name]
+                                forbidden.extend([db_params["password"], keycloak["writer"],
+                                                  keycloak["reader"], keycloak["audit_reader"]])
+                                assert all(
+                                    not any(secret in value for value in observed_env.values())
+                                    for secret in forbidden if secret
+                                )
+                                completed = await asyncio.to_thread(
+                                    subprocess.run, ["docker", "start", "-a", container_name],
+                                    check=True, capture_output=True, text=True, timeout=30,
+                                )
+                                report = json.loads(completed.stdout)
+                                assert report["principal"] == name
+                                for field in ("authenticated", "unprivileged",
+                                              "selected_other_credentials_absent"):
+                                    assert report[field] is True
+                                for field, values in namespaces.items():
+                                    # Sequential containers may reuse namespace inode
+                                    # numbers; record distinct IDs only, not a claim
+                                    # of simultaneous mutual isolation.
+                                    values.add(report[field])
+                                process_probes.append(name)
+                            finally:
+                                subprocess.run(
+                                    ["docker", "rm", "-f", container_name],
+                                    capture_output=True, timeout=15, check=False,
+                                )
+                    assert process_probes == ["association", "issuer", "executor", "reader"]
+
                     # Existing real rows, not empty-table privilege probes.
                     # Every statement is a real SQL operation with a distinct
                     # authenticated login, and must fail with SQLSTATE 42501.
@@ -2347,6 +2432,8 @@ async def test_keycloak_lab_executor_https_boundary(
                             "same_principal_issued_authorization_executed": True,
                             "restricted_reconciliation_denials": reconciliation_denials,
                             "restricted_reconciliation_confirmed": True,
+                            "isolated_db_process_probes": process_probes,
+                            "isolated_db_process_no_host_mounts": True,
                             "restricted_receipt_bundle_hash": bundle.bundle_hash,
                             "restricted_receipt_replay_identical": True,
                             "negative_posts": 0, "negative_grant_events": 0,
