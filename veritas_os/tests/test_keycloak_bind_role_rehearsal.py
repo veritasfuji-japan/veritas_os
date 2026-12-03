@@ -1821,17 +1821,31 @@ async def test_keycloak_lab_executor_https_boundary(
                 # Exact valid signature and association remain unchanged while
                 # a privileged test fixture perturbs only the issuance record.
                 pool = await get_pool()
+                async def privileged_corruption(statement, params):
+                    # Explicit owner-only fault injection. Ordinary writers
+                    # cannot bypass the transition guard; DDL and mutation
+                    # commit together and leave the guard enabled.
+                    async with pool.connection() as conn:
+                        await conn.execute(
+                            "ALTER TABLE public.bind_keycloak_issuance_claims "
+                            "DISABLE TRIGGER keycloak_issuance_transition_guard"
+                        )
+                        await conn.execute(statement, params)
+                        await conn.execute(
+                            "ALTER TABLE public.bind_keycloak_issuance_claims "
+                            "ENABLE TRIGGER keycloak_issuance_transition_guard"
+                        )
+
                 for field, replacement, original in (
                     ("authorization_id", "laba:v2:sha256:" + "0" * 64, first[2].authorization_id),
                     ("signature_digest", "0" * 64, issued_row[2]),
                     ("association_digest", "0" * 64, association.association_digest),
                 ):
-                    async with pool.connection() as conn:
-                        await conn.execute(
-                            f"UPDATE public.bind_keycloak_issuance_claims SET {field} = %s "
-                            "WHERE business_event_key = %s",
-                            (replacement, association.business_event_key),
-                        )
+                    await privileged_corruption(
+                        f"UPDATE public.bind_keycloak_issuance_claims SET {field} = %s "
+                        "WHERE business_event_key = %s",
+                        (replacement, association.business_event_key),
+                    )
                     try:
                         with pytest.raises(KeycloakIssuanceClaimError, match="KIC_ISSUED_RECORD_REQUIRED"):
                             await require_keycloak_issued_authorization(
@@ -1843,12 +1857,11 @@ async def test_keycloak_lab_executor_https_boundary(
                         assert await store.get(first[2].authorization_id) is None
                         rejected.append(field)
                     finally:
-                        async with pool.connection() as conn:
-                            await conn.execute(
-                                f"UPDATE public.bind_keycloak_issuance_claims SET {field} = %s "
-                                "WHERE business_event_key = %s",
-                                (original, association.business_event_key),
-                            )
+                        await privileged_corruption(
+                            f"UPDATE public.bind_keycloak_issuance_claims SET {field} = %s "
+                            "WHERE business_event_key = %s",
+                            (original, association.business_event_key),
+                        )
                 # Check fail-closed behaviour on an actual PostgreSQL read
                 # error using a reversible table rename in the disposable DB.
                 async with pool.connection() as conn:
@@ -1901,12 +1914,11 @@ async def test_keycloak_lab_executor_https_boundary(
                 original_commit = module.reserve_and_commit_keycloak_dispatch
 
                 async def mutate_before_reserve(**kwargs):
-                    async with pool.connection() as conn:
-                        await conn.execute(
-                            "UPDATE public.bind_keycloak_issuance_claims "
-                            "SET signature_digest = %s WHERE business_event_key = %s",
-                            ("0" * 64, late_association.business_event_key),
-                        )
+                    await privileged_corruption(
+                        "UPDATE public.bind_keycloak_issuance_claims "
+                        "SET signature_digest = %s WHERE business_event_key = %s",
+                        ("0" * 64, late_association.business_event_key),
+                    )
                     return await original_commit(**kwargs)
 
                 with pytest.MonkeyPatch.context() as patch:
