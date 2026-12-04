@@ -950,7 +950,7 @@ jobs:
               "scope": "trusted_lab_barrier_held_one_shot_workers",
               "principals": ["association", "issuer", "executor", "verifier"],
               "checkpoints": [
-                  "all_ready", "issuer_key_ready", "association_report", "issuer_report",
+                  "all_ready", "issuer_key_ready", "issuer_trust_pinned", "association_report", "issuer_report",
                   "executor_lock_1", "executor_lock_2", "executor_report",
                   "verifier_confirmation", "verifier_receipt", "reader_verified",
               ],
@@ -961,7 +961,8 @@ jobs:
               "governed_posts": 1,
               "recovery_posts": 0,
           }
-          hashes = {"association_digest", "confirmation_hash", "receipt_bundle_hash", "issuer_public_key_digest"}
+          hashes = {"association_digest", "confirmation_hash", "receipt_bundle_hash", "issuer_public_key_digest",
+                    "issuer_trust_pin", "deployment_policy_digest"}
           if set(evidence) != set(expected) | hashes | {"authorization_id", "issuer_public_key_hex"}:
               raise SystemExit("Unexpected E2E evidence schema")
           for key, value in expected.items():
@@ -993,7 +994,7 @@ jobs:
               raise SystemExit("E2E association lineage mismatch")
           if evidence["receipt_bundle_hash"] != mandatory["restricted_receipt_bundle_hash"]:
               raise SystemExit("E2E receipt lineage mismatch")
-          print(json.dumps({"workers": 4, "live_checkpoints": 10, "sign_calls": 1,
+          print(json.dumps({"workers": 4, "live_checkpoints": 11, "sign_calls": 1,
                             "governed_posts": 1, "recovery_posts": 0, "all_finished": True}))
           PYTHON
       - name: Remove disposable Keycloak
