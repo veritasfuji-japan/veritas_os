@@ -16,6 +16,7 @@ from veritas_os.policy.keycloak_role_grant_binding import (
     ACTION, REFERENCE_PREFIX, KeycloakLabDeployment,
     build_keycloak_role_grant_binding,
 )
+from veritas_os.policy.native_issuer_trust_anchor import require_pinned_issuer_trust
 from veritas_os.policy.native_bind_authorization import (
     NativeAuthorizationSourceInputs, NativeBindAuthorizationArtifact,
     SignatureSignerDescriptor, _approved_issuer_binding, _unsigned,
@@ -55,6 +56,10 @@ async def issue_associated_keycloak_authorization(
 
     if type(deployment) is not KeycloakLabDeployment or not deployment.require_proposal_association:
         raise KeycloakIssuanceClaimError("KIC_PROFILE_REQUIRED")
+    if deployment.issuer_trust_pin is not None:
+        trust_inputs = require_pinned_issuer_trust(
+            trust_inputs, expected_digest=deployment.issuer_trust_pin,
+        )
     binding = build_keycloak_role_grant_binding(
         target=deployment.target, event_id=event_id, attempt_id=attempt_id,
         deployment_policy_digest=deployment.digest(),
@@ -114,6 +119,10 @@ async def issue_associated_keycloak_authorization(
         if not claimed:
             raise KeycloakIssuanceClaimError("KIC_CLAIM_REJECTED")
         # The committed claim precedes every invocation of the signer.
+        if deployment.issuer_trust_pin is not None:
+            trust_inputs = require_pinned_issuer_trust(
+                trust_inputs, expected_digest=deployment.issuer_trust_pin,
+            )
         raw["authorization_signature"] = base64.urlsafe_b64encode(
             signer.sign(native_bind_authorization_signature_payload(raw).encode("utf-8"))
         ).decode("ascii")
