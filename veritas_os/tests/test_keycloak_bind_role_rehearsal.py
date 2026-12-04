@@ -2376,6 +2376,20 @@ async def test_keycloak_lab_executor_https_boundary(
                     for name in ("association", "issuer", "executor", "verifier"):
                         await start_worker(name)
                     checkpoint_workers("all_ready")
+                    # Provision the issuer public key before the association is
+                    # requested. This is an ordering prerequisite for a pinned
+                    # deployment, not yet a pinned deployment itself.
+                    issuer_proc = worker_processes["issuer"]
+                    await send_worker(issuer_proc, b"begin\n")
+                    hello = await receive_worker(issuer_proc, 30)
+                    assert set(hello) == {"public_key"}
+                    public_key = bytes.fromhex(hello["public_key"])
+                    assert len(public_key) == 32
+                    issuer_public_key_digest = sha256_of_canonical_json({
+                        "domain": "keycloak-lab-issuer-public-key/v1",
+                        "public_key_hex": public_key.hex(),
+                    })
+                    checkpoint_workers("issuer_key_ready")
                     worker_proc = worker_processes["association"]
                     await send_worker(worker_proc, b"begin\n")
                     worker_input = json.dumps({
@@ -2419,12 +2433,6 @@ async def test_keycloak_lab_executor_https_boundary(
                     )
                     from veritas_os.policy.native_bind_authorization import verify_native_bind_authorization
 
-                    issuer_proc = worker_processes["issuer"]
-                    await send_worker(issuer_proc, b"begin\n")
-                    hello = json.loads(await asyncio.wait_for(issuer_proc.stdout.readline(), timeout=30))
-                    assert set(hello) == {"public_key"}
-                    public_key = bytes.fromhex(hello["public_key"])
-                    assert len(public_key) == 32
                     _, anchors, unused_signer, packet, signed_decision, begin, end_at = principal_prepared
                     assert public_key != unused_signer.private_key.public_key().public_bytes_raw()
                     # The fixture's unrelated issuer key is never trusted for this
@@ -2509,6 +2517,13 @@ async def test_keycloak_lab_executor_https_boundary(
                     principal_artifact = verify_native_bind_authorization(
                         issuer_report["artifact"], **anchors,
                     )
+                    assert anchors["trust_inputs"].authorization_issuer_signature_verifier.trusted_public_keys == {
+                        principal_artifact.authorization_issuer_signer.key_id: public_key,
+                    }
+                    assert issuer_public_key_digest == sha256_of_canonical_json({
+                        "domain": "keycloak-lab-issuer-public-key/v1",
+                        "public_key_hex": public_key.hex(),
+                    })
                     # Downstream verification uses public anchors only, not the
                     # unrelated private signer from the legacy fixture.
                     principal_prepared = (None, anchors, None, packet, signed_decision, begin, end_at)
@@ -2993,7 +3008,7 @@ async def test_keycloak_lab_executor_https_boundary(
                     for field in ("pid_namespace", "mount_namespace", "network_namespace"):
                         assert len({report[field] for report in reports.values()}) == 4
                     assert lifecycle == [
-                        "all_ready", "association_report", "issuer_report",
+                        "all_ready", "issuer_key_ready", "association_report", "issuer_report",
                         "executor_lock_1", "executor_lock_2", "executor_report",
                         "verifier_confirmation", "verifier_receipt", "reader_verified",
                     ]
@@ -3013,6 +3028,8 @@ async def test_keycloak_lab_executor_https_boundary(
                             "stable_running_pids": True,
                             "all_finished": True,
                             "association_digest": principal_association.association_digest,
+                            "issuer_public_key_hex": public_key.hex(),
+                            "issuer_public_key_digest": issuer_public_key_digest,
                             "authorization_id": principal_artifact.authorization_id,
                             "confirmation_hash": evidence["confirmation_hash"],
                             "receipt_bundle_hash": bundle.bundle_hash,
