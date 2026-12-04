@@ -111,10 +111,10 @@ async def run(payload):
 
 def main():
     try:
-        raw = sys.stdin.read(65537)
-        assert 0 < len(raw) <= 65536
+        raw = sys.stdin.readline(65537)
+        assert 0 < len(raw) <= 65536 and raw.endswith("\n")
         report = asyncio.run(run(json.loads(raw)))
-        print(json.dumps(report))
+        print(json.dumps(report), flush=True)
     except Exception:
         # Never include input, passwords or connection details in logs.
         raise SystemExit("isolated association worker failed") from None
