@@ -9,6 +9,7 @@ on:
       - 'veritas_os/tests/keycloak_association_process.py'
       - 'veritas_os/tests/keycloak_issuer_process.py'
       - 'veritas_os/tests/keycloak_executor_process.py'
+      - 'veritas_os/tests/keycloak_verifier_process.py'
       - 'policies/action_contracts/schema.json'
       - 'veritas_os/governance/action_contracts.py'
       - 'veritas_os/tests/test_saas_role_grant_bind_rehearsal.py'
@@ -129,11 +130,13 @@ jobs:
           cp "$context/veritas_os/tests/keycloak_association_process.py" "$context/worker.py"
           cp "$context/veritas_os/tests/keycloak_issuer_process.py" "$context/issuer.py"
           cp "$context/veritas_os/tests/keycloak_executor_process.py" "$context/executor.py"
+          cp "$context/veritas_os/tests/keycloak_verifier_process.py" "$context/verifier.py"
           rm -rf "$context/veritas_os/tests" "$context/veritas_os/sample_data"
           mkdir "$context/veritas_os/tests"
           mv "$context/worker.py" "$context/veritas_os/tests/keycloak_association_process.py"
           mv "$context/issuer.py" "$context/veritas_os/tests/keycloak_issuer_process.py"
           mv "$context/executor.py" "$context/veritas_os/tests/keycloak_executor_process.py"
+          mv "$context/verifier.py" "$context/veritas_os/tests/keycloak_verifier_process.py"
           touch "$context/veritas_os/tests/__init__.py"
           cat > "$context/Dockerfile" <<'DOCKERFILE'
           FROM python:3.12-slim
@@ -143,7 +146,7 @@ jobs:
           COPY veritas_os ./veritas_os
           COPY policies/action_contracts/schema.json ./policies/action_contracts/schema.json
           RUN python -m pip install --no-cache-dir ".[postgresql,signing]" psutil==6.0.0 prometheus-client==0.20.0
-          RUN python -c 'import veritas_os.tests.keycloak_association_process; import veritas_os.tests.keycloak_issuer_process; import veritas_os.tests.keycloak_executor_process; from veritas_os.governance.action_contracts import SCHEMA_PATH, load_action_contract_schema; load_action_contract_schema(SCHEMA_PATH)'
+          RUN python -c 'import veritas_os.tests.keycloak_association_process; import veritas_os.tests.keycloak_issuer_process; import veritas_os.tests.keycloak_executor_process; import veritas_os.tests.keycloak_verifier_process; from veritas_os.governance.action_contracts import SCHEMA_PATH, load_action_contract_schema; load_action_contract_schema(SCHEMA_PATH)'
           DOCKERFILE
           docker build -t veritas-association-worker:ci "$context"
           echo "VERITAS_ASSOCIATION_WORKER_IMAGE=$(docker image inspect --format '{{.Id}}' veritas-association-worker:ci)" >> "$GITHUB_ENV"
@@ -836,6 +839,50 @@ jobs:
           if findings:
               raise SystemExit("NO-GO: restricted reader boundary counterexample detected")
           PYTHON
+      - name: Verify isolated reconciliation worker evidence
+        env:
+          WORKER_EVIDENCE_DIR: ${{ runner.temp }}/keycloak-worker-evidence
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python - "$WORKER_EVIDENCE_DIR/isolated_verifier.json" "$GITHUB_SHA" <<'PYTHON'
+          import json
+          import re
+          import sys
+          from pathlib import Path
+
+          evidence = json.loads(Path(sys.argv[1]).read_text())
+          expected = {
+              "tested_sha": sys.argv[2],
+              "scope": "trusted_disposable_get_proxy",
+              "get_requests": 5,
+              "recovery_posts": 0,
+              "governed_posts": 1,
+              "negative_mapping_rejected": True,
+              "repeat_confirmation_rejected": True,
+              "receipt_idempotent": True,
+              "reader_verified_receipt": True,
+              "restricted_db_identity": True,
+              "isolated_namespaces": True,
+          }
+          hashes = {"confirmation_hash", "receipt_bundle_hash"}
+          if set(evidence) != set(expected) | hashes:
+              raise SystemExit("Unexpected isolated verifier evidence schema")
+          for key, value in expected.items():
+              if type(evidence[key]) is not type(value) or evidence[key] != value:
+                  raise SystemExit("Isolated verifier evidence mismatch: " + key)
+          for key in hashes:
+              if not re.fullmatch(r"[0-9a-f]{64}", evidence[key]):
+                  raise SystemExit("Invalid isolated verifier digest: " + key)
+          print("Isolated verifier evidence PASS")
+          PYTHON
+      - name: Upload isolated reconciliation worker evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: keycloak-isolated-verifier-${{ github.sha }}
+          path: ${{ runner.temp }}/keycloak-worker-evidence/isolated_verifier.json
+          if-no-files-found: error
       - name: Remove disposable Keycloak
         if: always()
         run: docker rm -f keycloak-bind-proof || true
