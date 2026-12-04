@@ -32,6 +32,10 @@ Use this as the top-level entrypoint before reading detailed maps and checklists
 
 ---
 
+## Evidence supplement (2026-12-04): Keycloak process isolation
+
+The dated April snapshot above is retained. The newer [Keycloak process-isolation evidence](keycloak-process-isolation-evidence.md) records the exact PR checkout, merged main, dedicated CI job, original archive identifiers and GitHub-reported SHA-256 digests, four-worker/nine-checkpoint E2E acceptance and separate DB principal and Reader counterexamples. It is bounded CI evidence under a trusted harness, not external certification or a production deployment claim.
+
 ## 3) Implemented control families (repository-verifiable)
 
 - Decision semantics canonicalization and forbidden-combination enforcement are runtime-defined and documented as public contract behavior.

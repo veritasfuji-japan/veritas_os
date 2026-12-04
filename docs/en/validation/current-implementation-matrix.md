@@ -34,6 +34,13 @@ and non-certification boundaries for external reviewers.
 | Documentation and positioning | README, README_JP, positioning docs, and proof packs are extensive and linked for public/external consumption. | `README.md`; `README_JP.md`; `docs/en/positioning/public-positioning.md` | Documentation hub/index and validation packs | Documentation breadth can increase onboarding time without guided reviewer path. | Implemented / Partial |
 | Roadmap / not yet integrated areas | External authority source integration, real bank/sanctions/compliance system integration, broader regulated action class coverage, third-party completed review, production customer workflow validation, deeper enterprise IdP/JWT scope models are positioned as ongoing/future work. | `README.md` roadmap/limits sections; review/readiness docs | Roadmap and limitation statements across README and validation docs | These are intentionally outside current fully proven repository scope. | Roadmap |
 
+## Process isolation evidence (2026-12-04)
+
+| Claim / Capability | Current implementation | Main endpoint / file / artifact | Test or validation evidence | Current limitation | Status |
+| --- | --- | --- | --- | --- | --- |
+| Keycloak worker process separation | Four isolated one-shot CI workers call the product paths under distinct DB roles; restricted Reader checks the receipt | [Process isolation evidence](keycloak-process-isolation-evidence.md) | Four workers, nine live checkpoints, one signature, one governed POST, zero recovery POSTs; 41/41 PR workflows | Trusted harness; not a permanent production deployment or generic multi-provider isolation | CI rehearsal demonstrated |
+| DB principal boundary | Scoped lab grants, separate Reader/Verifier and migration 0026 ordering guard | [Process isolation evidence](keycloak-process-isolation-evidence.md) | Five self-authentication rows, 25 role and 25 wrong-principal password denials; nine Reader counterexamples rejected | Production role provisioning, actual credential theft and malicious verifier resistance not demonstrated | Bounded CI rehearsal; migration implemented |
+
 ## Current strongest evidence
 
 - Bind-boundary lineage (`decision -> execution_intent -> bind_receipt`) is documented and reflected in operator workflows.

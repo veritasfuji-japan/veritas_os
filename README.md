@@ -320,6 +320,12 @@ While the effect is unresolved, VERITAS does not treat the missing response as p
 
 ---
 
+## Keycloak process-isolation rehearsal (2026-12-04)
+
+A controlled Keycloak CI rehearsal now runs four separate, non-root, credential-scoped workers (Association, Issuer, Executor and Verifier) with stable process identities at nine simultaneous-liveness checkpoints. The same authorization lineage crosses issuance, a single governed external POST, reconciliation and receipt publication; a restricted Reader verifies the receipt. Recovery POSTs: zero. Separate DB principal probes rejected 25 foreign role switches and 25 foreign logins using the caller's own password; five self-authentication rows passed. Final PR #2595: 41/41 workflows passed; merged main push: 39/39 workflows passed.
+
+These are bounded lab results, not a production service deployment, continuous monitoring, network egress enforcement, or independent provider attestation. See [Process Isolation evidence, pinned CI and limits](docs/en/validation/keycloak-process-isolation-evidence.md).
+
 # What the controlled proof does not establish
 
 VERITAS deliberately separates **implemented proof** from **production claims**.
