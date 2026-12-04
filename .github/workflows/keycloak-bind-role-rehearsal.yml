@@ -883,6 +883,47 @@ jobs:
           name: keycloak-isolated-verifier-${{ github.sha }}
           path: ${{ runner.temp }}/keycloak-worker-evidence/isolated_verifier.json
           if-no-files-found: error
+      - name: Upload cross-principal boundary evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: keycloak-cross-principal-boundary-${{ github.sha }}
+          path: ${{ runner.temp }}/keycloak-worker-evidence/cross_principal_boundary.json
+          if-no-files-found: error
+      - name: Gate cross-principal boundary
+        env:
+          WORKER_EVIDENCE_DIR: ${{ runner.temp }}/keycloak-worker-evidence
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python - "$WORKER_EVIDENCE_DIR/cross_principal_boundary.json" "$GITHUB_SHA" <<'PYTHON'
+          import json
+          import sys
+          from pathlib import Path
+
+          evidence = json.loads(Path(sys.argv[1]).read_text())
+          names = {"association", "issuer", "executor", "reader", "verifier"}
+          if set(evidence) != {"tested_sha", "scope", "principals"}:
+              raise SystemExit("Unexpected cross-principal evidence schema")
+          if evidence["tested_sha"] != sys.argv[2]:
+              raise SystemExit("Cross-principal checkout mismatch")
+          if evidence["scope"] != "sequential_disposable_db_probe_containers":
+              raise SystemExit("Unexpected cross-principal scope")
+          principals = evidence["principals"]
+          if set(principals) != names:
+              raise SystemExit("Missing or unexpected principal")
+          for name, row in principals.items():
+              if set(row) != {"authenticated", "role_denials", "authentication_denials"}:
+                  raise SystemExit("Unexpected principal evidence schema")
+              if row["authenticated"] is not True:
+                  raise SystemExit("Self authentication failed")
+              targets = (names - {name}) | {"owner"}
+              for field in ("role_denials", "authentication_denials"):
+                  actual = row[field]
+                  if not isinstance(actual, list) or len(actual) != 5 or set(actual) != targets:
+                      raise SystemExit("Cross-principal denial mismatch: " + name + ":" + field)
+          print(json.dumps({"self_authenticated": 5, "role_denials": 25, "authentication_denials": 25}))
+          PYTHON
       - name: Remove disposable Keycloak
         if: always()
         run: docker rm -f keycloak-bind-proof || true
