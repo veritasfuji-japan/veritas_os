@@ -950,7 +950,7 @@ jobs:
               "scope": "trusted_lab_barrier_held_one_shot_workers",
               "principals": ["association", "issuer", "executor", "verifier"],
               "checkpoints": [
-                  "all_ready", "association_report", "issuer_report",
+                  "all_ready", "issuer_key_ready", "association_report", "issuer_report",
                   "executor_lock_1", "executor_lock_2", "executor_report",
                   "verifier_confirmation", "verifier_receipt", "reader_verified",
               ],
@@ -961,8 +961,8 @@ jobs:
               "governed_posts": 1,
               "recovery_posts": 0,
           }
-          hashes = {"association_digest", "confirmation_hash", "receipt_bundle_hash"}
-          if set(evidence) != set(expected) | hashes | {"authorization_id"}:
+          hashes = {"association_digest", "confirmation_hash", "receipt_bundle_hash", "issuer_public_key_digest"}
+          if set(evidence) != set(expected) | hashes | {"authorization_id", "issuer_public_key_hex"}:
               raise SystemExit("Unexpected E2E evidence schema")
           for key, value in expected.items():
               if type(evidence[key]) is not type(value) or evidence[key] != value:
@@ -972,6 +972,16 @@ jobs:
                   raise SystemExit("Invalid E2E digest: " + key)
           if not isinstance(evidence["authorization_id"], str) or not evidence["authorization_id"]:
               raise SystemExit("Missing E2E authorization identity")
+          import hashlib
+          public_key = evidence["issuer_public_key_hex"]
+          if type(public_key) is not str or not re.fullmatch(r"[0-9a-f]{64}", public_key):
+              raise SystemExit("Invalid E2E issuer public key")
+          key_payload = json.dumps({
+              "domain": "keycloak-lab-issuer-public-key/v1",
+              "public_key_hex": public_key,
+          }, sort_keys=True, separators=(",", ":")).encode("utf-8")
+          if hashlib.sha256(key_payload).hexdigest() != evidence["issuer_public_key_digest"]:
+              raise SystemExit("E2E issuer key digest mismatch")
           verifier = json.loads((root / "isolated_verifier.json").read_text())
           mandatory = json.loads((root / "mandatory_issuance.json").read_text())
           if verifier["tested_sha"] != sys.argv[2] or mandatory["tested_sha"] != sys.argv[2]:
@@ -983,7 +993,7 @@ jobs:
               raise SystemExit("E2E association lineage mismatch")
           if evidence["receipt_bundle_hash"] != mandatory["restricted_receipt_bundle_hash"]:
               raise SystemExit("E2E receipt lineage mismatch")
-          print(json.dumps({"workers": 4, "live_checkpoints": 9, "sign_calls": 1,
+          print(json.dumps({"workers": 4, "live_checkpoints": 10, "sign_calls": 1,
                             "governed_posts": 1, "recovery_posts": 0, "all_finished": True}))
           PYTHON
       - name: Remove disposable Keycloak
