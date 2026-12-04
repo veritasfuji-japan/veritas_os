@@ -11,6 +11,10 @@ from jsonschema import Draft202012Validator
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from veritas_os.policy import native_bind_authorization as module
+from veritas_os.policy.native_issuer_trust_anchor import (
+    issuer_trust_digest, require_pinned_issuer_trust,
+    recheck_pinned_issuer_trust,
+)
 from veritas_os.tests.test_native_bind_authorization import (
     issued as issued_fixture,
     api_risk_source as source_fixture,
@@ -274,3 +278,99 @@ def test_issuer_trust_coordinated_replacement_characterization(issued):
         module.verify_native_bind_authorization(original, **replaced_inputs)
     # This acceptance under coordinated replacement is the current trust model,
     # not a security pass. ETR-02 must introduce independently anchored inputs.
+
+
+def test_independent_issuer_pin_accepts_original_and_rejects_coordinated_change(issued):
+    original, inputs, signer, risk, decision, start, end = issued
+    trust = inputs["trust_inputs"]
+    # Synthetic operator provisioning occurs before the attempted replacement.
+    pin = issuer_trust_digest(trust)
+    pinned = require_pinned_issuer_trust(trust, expected_digest=pin)
+    assert module.verify_native_bind_authorization(
+        original, **{**inputs, "trust_inputs": pinned},
+    ) == original
+    verifier = trust.authorization_issuer_signature_verifier
+    replacement = replace(signer, private_key=Ed25519PrivateKey.generate())
+    substituted = replace(verifier, trusted_public_keys={
+        signer.key_id: replacement.private_key.public_key().public_bytes_raw(),
+    })
+    policy = trust.authorization_issuer_verifier_policy
+    coordinated = replace(
+        trust,
+        authorization_issuer_signature_verifier=substituted,
+        authorization_issuer_verifier_policy=replace(
+            policy, approved_verifiers=[
+                replace(policy.approved_verifiers[0],
+                        verifier_policy_hash=substituted.policy_hash()),
+            ],
+        ),
+    )
+    assert issuer_trust_digest(coordinated) != pin
+    alternative = module.issue_native_bind_authorization(
+        risk, decision, start, end, **{**inputs, "trust_inputs": coordinated},
+        authorization_issuer_signer=replacement,
+    )
+    with pytest.raises(ValueError, match="ETR_ISSUER_PIN_MISMATCH"):
+        require_pinned_issuer_trust(coordinated, expected_digest=pin)
+    with pytest.raises(ValueError, match="LABA_SIGNATURE_INVALID"):
+        module.verify_native_bind_authorization(
+            alternative, **{**inputs, "trust_inputs": pinned},
+        )
+    assert alternative.authorization_consumption_state == "NOT_CONSUMED"
+
+
+@pytest.mark.parametrize("pin", [None, "", "x" * 64, "A" * 64])
+def test_independent_issuer_pin_missing_or_invalid(issued, pin):
+    _, inputs, *_ = issued
+    with pytest.raises(ValueError, match="ETR_ISSUER_PIN_REQUIRED"):
+        require_pinned_issuer_trust(inputs["trust_inputs"], expected_digest=pin)
+
+
+def test_pinned_issuer_snapshot_is_detached(issued):
+    original, inputs, signer, *_ = issued
+    trust = inputs["trust_inputs"]
+    source = deepcopy(trust.authorization_issuer_signature_verifier)
+    mutable = replace(trust, authorization_issuer_signature_verifier=source)
+    pin = issuer_trust_digest(trust)
+    pinned = require_pinned_issuer_trust(mutable, expected_digest=pin)
+    source.trusted_public_keys.clear()
+    assert issuer_trust_digest(pinned) == pin
+    assert pinned.authorization_issuer_signature_verifier.trusted_public_keys
+    assert module.verify_native_bind_authorization(
+        original, **{**inputs, "trust_inputs": pinned},
+    ) == original
+    assert signer.key_id in pinned.authorization_issuer_signature_verifier.trusted_public_keys
+
+
+@pytest.mark.parametrize("field", [
+    "authorization_issuer_signer_policy",
+    "authorization_issuer_verifier_policy",
+])
+def test_issuer_pin_refuses_nonconcrete_policy(issued, field):
+    _, inputs, *_ = issued
+    trust = inputs["trust_inputs"]
+    pin = issuer_trust_digest(trust)
+    original_policy = getattr(trust, field)
+
+    class UnexpectedPolicy(type(original_policy)):
+        def __deepcopy__(self, memo):
+            pytest.fail("unapproved policy must not reach deepcopy")
+
+    unexpected = UnexpectedPolicy(**vars(original_policy))
+    changed = replace(trust, **{field: unexpected})
+    with pytest.raises(ValueError, match="ETR_ISSUER_TRUST_INVALID"):
+        require_pinned_issuer_trust(changed, expected_digest=pin)
+
+
+def test_issuer_pin_recheck_rejects_snapshot_mutation(issued):
+    _, inputs, signer, *_ = issued
+    trust = inputs["trust_inputs"]
+    pin = issuer_trust_digest(trust)
+    snapshot = require_pinned_issuer_trust(trust, expected_digest=pin)
+    fresh = recheck_pinned_issuer_trust(snapshot, expected_digest=pin)
+    snapshot.authorization_issuer_signature_verifier.trusted_public_keys[
+        signer.key_id
+    ] = Ed25519PrivateKey.generate().public_key().public_bytes_raw()
+    with pytest.raises(ValueError, match="ETR_ISSUER_PIN_MISMATCH"):
+        recheck_pinned_issuer_trust(snapshot, expected_digest=pin)
+    assert issuer_trust_digest(fresh) == pin

@@ -703,6 +703,7 @@ DECLARED_REVIEWED_DEPENDENCIES = {
     "concurrent.futures": "stdlib_non_effect",
     "contextlib": "stdlib_non_effect",
     "contextvars": "stdlib_non_effect",
+    "copy": "stdlib_non_effect",
     "cryptography.exceptions": "non_effect_support",
     "cryptography.hazmat.primitives": "non_effect_support",
     "cryptography.hazmat.primitives.asymmetric.ed25519": "non_effect_support",
