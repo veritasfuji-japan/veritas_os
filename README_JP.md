@@ -345,6 +345,12 @@ Caller loses the response
 
 ---
 
+## Keycloak プロセス分離の実証（2026-12-04）
+
+使い捨ての Keycloak CI 環境において、Association、Issuer、Executor、Verifier の4主体を個別の非 root コンテナ・DB資格情報で起動し、9段階で同時生存と PID の継続性を確認しました。同一の実行許可系統で署名1回、正規外部 POST 1回、結果照合・Receipt 発行を実行し、制限された Reader が Receipt を再検証しました。復旧 POST は0回です。別のDB主体試験では自己認証5件、他主体へのロール切替拒否25件、自身のパスワードによる他主体への認証拒否25件を確認しました。最終PR #2595は41/41、統合後 main の push CI は39/39成功しました。
+
+これは限定されたCI実証であり、本番サービスの常時稼働、通信先の強制制限、独立した外部証拠の真正性を証明するものではありません。[技術証拠・検証手順・制約（英語）](docs/en/validation/keycloak-process-isolation-evidence.md)を参照してください。
+
 # この証明でまだ確認していないこと
 
 VERITAS は、**リポジトリ上で実証したこと**と**本番環境について主張できること**を意図的に分けています。
