@@ -509,3 +509,79 @@ def test_remote_native_signer_fails_closed(failure):
     )
     with pytest.raises(ValueError, match="ETR_REMOTE_SIGNATURE_REJECTED"):
         signer.sign(b"synthetic payload")
+
+
+def _pinned_keycloak_profile(pin):
+    from veritas_os.policy.keycloak_role_grant_binding import (
+        KeycloakLabDeployment, KeycloakRoleGrantTarget,
+    )
+    return KeycloakLabDeployment(
+        target=KeycloakRoleGrantTarget(
+            origin="https://keycloak.invalid",
+            realm_name="veritas-rehearsal-pin",
+            realm_id="00000000-0000-4000-8000-000000000001",
+            user_id="00000000-0000-4000-8000-000000000002",
+            client_id="00000000-0000-4000-8000-000000000003",
+            role_id="00000000-0000-4000-8000-000000000004",
+            role_name="fixture-role",
+        ),
+        tls_port=18443, ca_pem="fixture-not-used-for-TLS",
+        writer_user="00000000-0000-4000-8000-000000000005",
+        writer_client="writer", audit_reader_client="audit",
+        mapping_reader_client="mapping", writer_reference_id="fixture-ref",
+        writer_scope="keycloak:role-grant", require_proposal_association=True,
+        require_issuance_claim=True, issuer_trust_pin=pin,
+    )
+
+
+def test_keycloak_pin_is_part_of_signed_deployment_identity(issued):
+    _, inputs, *_ = issued
+    pin = issuer_trust_digest(inputs["trust_inputs"])
+    deployment = _pinned_keycloak_profile(pin)
+    legacy = replace(deployment, issuer_trust_pin=None)
+    assert legacy.digest() != deployment.digest()
+    assert replace(deployment, issuer_trust_pin="0" * 64).digest() != deployment.digest()
+    with pytest.raises(ValueError, match="KGR_LAB_DEPLOYMENT_INVALID"):
+        replace(deployment, require_issuance_claim=False)
+    with pytest.raises(ValueError, match="KGR_LAB_DEPLOYMENT_INVALID"):
+        replace(deployment, issuer_trust_pin="")
+
+
+@pytest.mark.asyncio
+async def test_keycloak_pinned_issuance_rejects_mismatch_before_association(issued, monkeypatch):
+    from veritas_os.policy import keycloak_issuance_claim as claims
+
+    _, inputs, signer, risk, decision, start, end = issued
+    deployment = _pinned_keycloak_profile("0" * 64)
+
+    async def forbidden(**kwargs):
+        pytest.fail("pin mismatch must stop before association or claim")
+
+    monkeypatch.setattr(claims, "require_keycloak_proposal_association", forbidden)
+    with pytest.raises(ValueError, match="ETR_ISSUER_PIN_MISMATCH"):
+        await claims.issue_associated_keycloak_authorization(
+            risk, decision, start, end, event_id="fixture-event",
+            attempt_id="00000000-0000-4000-8000-000000000006",
+            deployment=deployment, **inputs,
+            authorization_issuer_signer=signer,
+        )
+
+
+@pytest.mark.asyncio
+async def test_keycloak_pinned_reservation_rejects_mismatch_before_verification(issued, monkeypatch):
+    from veritas_os.policy import keycloak_dispatch_reservation as reservation
+
+    artifact, inputs, *_ = issued
+    deployment = _pinned_keycloak_profile("0" * 64)
+
+    def forbidden(**kwargs):
+        pytest.fail("pin mismatch must stop before authorization verification")
+
+    monkeypatch.setattr(reservation, "_verify_keycloak_dispatch", forbidden)
+    with pytest.raises(ValueError, match="ETR_ISSUER_PIN_MISMATCH"):
+        await reservation.reserve_keycloak_dispatch(
+            target=deployment.target, event_id="fixture-event",
+            attempt_id="00000000-0000-4000-8000-000000000006",
+            deployment_policy_digest=deployment.digest(), authorization=artifact,
+            consumption=None, deployment=deployment, **inputs,
+        )
