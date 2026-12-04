@@ -281,12 +281,16 @@ def main():
         )
         assert int(status["CapEff"].strip(), 16) == 0
         assert status["NoNewPrivs"].strip() == "1"
+        print(json.dumps({"ready": "issuer"}), flush=True)
+        assert sys.stdin.readline(16) == "begin\n"
         signer = LocalSigner(Ed25519PrivateKey.generate())
         print(json.dumps({"public_key": signer.private_key.public_key().public_bytes_raw().hex()}), flush=True)
         mark("stdin")
         raw = sys.stdin.readline(MAX_INPUT + 1)
         assert 0 < len(raw) <= MAX_INPUT and raw.endswith("\n")
         print(json.dumps(asyncio.run(run(json.loads(raw), signer))), flush=True)
+        assert sys.stdin.readline(16) == "finish\n"
+        print(json.dumps({"finished": "issuer"}), flush=True)
     except Exception as exc:
         # Only fixed stage labels, exception class and source line numbers.
         # Never emit exception messages, locals, payload or connection strings.
