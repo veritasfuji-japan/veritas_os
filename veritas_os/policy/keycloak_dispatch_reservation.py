@@ -32,6 +32,7 @@ from veritas_os.policy.live_adapter_bind_authorization_consumption_store import 
     PostgresAtomicAuthorizationConsumptionStore,
     build_authorization_consumption_record,
 )
+from veritas_os.policy.native_issuer_trust_anchor import require_pinned_issuer_trust
 from veritas_os.policy.native_bind_authorization import (
     NativeAuthorizationSourceInputs,
     NativeBindAuthorizationArtifact,
@@ -126,12 +127,6 @@ async def reserve_keycloak_dispatch(
     The executor remains responsible for fresh governance and dispatch checks.
     A durable intent is a recovery input, never permission to send on restart.
     """
-    verified, binding = _verify_keycloak_dispatch(
-        target=target, event_id=event_id, attempt_id=attempt_id,
-        deployment_policy_digest=deployment_policy_digest, authorization=authorization,
-        source_inputs=source_inputs, governance_inputs=governance_inputs, trust_inputs=trust_inputs,
-    )
-    issuance_lock_inputs = None
     if deployment is not None:
         if (
             type(deployment) is not KeycloakLabDeployment
@@ -139,6 +134,17 @@ async def reserve_keycloak_dispatch(
             or deployment.digest() != deployment_policy_digest
         ):
             raise BindEffectStateError("KGR_DEPLOYMENT_MISMATCH")
+        if deployment.issuer_trust_pin is not None:
+            trust_inputs = require_pinned_issuer_trust(
+                trust_inputs, expected_digest=deployment.issuer_trust_pin,
+            )
+    verified, binding = _verify_keycloak_dispatch(
+        target=target, event_id=event_id, attempt_id=attempt_id,
+        deployment_policy_digest=deployment_policy_digest, authorization=authorization,
+        source_inputs=source_inputs, governance_inputs=governance_inputs, trust_inputs=trust_inputs,
+    )
+    issuance_lock_inputs = None
+    if deployment is not None:
         if deployment.require_issuance_claim:
             issuance_lock_inputs = dict(
                 event_id=event_id, attempt_id=attempt_id,
@@ -258,9 +264,14 @@ async def reserve_and_commit_keycloak_dispatch(
                     _lock_keycloak_issued_authorization,
                 )
 
-                verified, _ = _verify_keycloak_dispatch(**{
+                verification_inputs = {
                     k: v for k, v in inputs.items() if k not in ("consumption", "deployment")
-                })
+                }
+                if deployment.issuer_trust_pin is not None:
+                    verification_inputs["trust_inputs"] = require_pinned_issuer_trust(
+                        inputs["trust_inputs"], expected_digest=deployment.issuer_trust_pin,
+                    )
+                verified, _ = _verify_keycloak_dispatch(**verification_inputs)
                 await _lock_keycloak_issued_authorization(
                     conn, event_id=inputs["event_id"], attempt_id=inputs["attempt_id"],
                     deployment=deployment, verified=verified,
