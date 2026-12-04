@@ -2390,11 +2390,31 @@ async def test_keycloak_lab_executor_https_boundary(
                         "public_key_hex": public_key.hex(),
                     })
                     checkpoint_workers("issuer_key_ready")
+                    from veritas_os.tests.test_live_adapter_bind_authorization import _bind_signature_setup
+                    from veritas_os.tests.keycloak_issuer_process import pin_issuer_public_key
+                    from veritas_os.policy.native_issuer_trust_anchor import issuer_trust_digest
+
+                    # Provision the issuer policy independently of the proposal
+                    # and before deriving its signed deployment reference.
+                    template_authorizer, template, template_signer = _bind_signature_setup()
+                    template = replace(
+                        template,
+                        authorization_issuer_signature_verifier=replace(
+                            template.authorization_issuer_signature_verifier,
+                            authorization_artifact_version="v2",
+                        ),
+                    )
+                    template = pin_issuer_public_key(template, public_key)
+                    issuer_pin = issuer_trust_digest(template)
+                    del template, template_authorizer, template_signer
+                    principal_deployment = replace(deployment, issuer_trust_pin=issuer_pin)
+                    assert principal_deployment.digest() != deployment.digest()
+                    checkpoint_workers("issuer_trust_pinned")
                     worker_proc = worker_processes["association"]
                     await send_worker(worker_proc, b"begin\n")
                     worker_input = json.dumps({
                         "password": passwords["association"], "event_id": principal_event,
-                        "proposal_id": principal_proposal, "deployment": asdict(deployment),
+                        "proposal_id": principal_proposal, "deployment": asdict(principal_deployment),
                     })
                     await deliver("association", worker_input, {"db:association"})
                     worker_report = await receive_worker(worker_proc)
@@ -2410,7 +2430,7 @@ async def test_keycloak_lab_executor_https_boundary(
                     # Independently reload the committed record through the actual
                     # production verification path before issuance.
                     assert await get_keycloak_proposal_association(
-                        principal_association.business_event_key, deployment=deployment,
+                        principal_association.business_event_key, deployment=principal_deployment,
                     ) == principal_association
                     async with pool.connection() as conn:
                         cursor = await conn.execute(
@@ -2426,10 +2446,10 @@ async def test_keycloak_lab_executor_https_boundary(
                     assert posts == [] and received_requests == []
                     principal_attempt, principal_binding, principal_prepared = issue(
                         tmp_path / "principal-issuance", event_id=principal_event,
-                        attempt_id=principal_association.attempt_id, prepare_only=True,
+                        attempt_id=principal_association.attempt_id, deployment=principal_deployment, prepare_only=True,
                     )
                     from veritas_os.tests.keycloak_issuer_process import (
-                        FixtureRevocationChecker, encode, decode, pin_issuer_public_key,
+                        FixtureRevocationChecker, encode, decode,
                     )
                     from veritas_os.policy.native_bind_authorization import verify_native_bind_authorization
 
@@ -2445,11 +2465,13 @@ async def test_keycloak_lab_executor_https_boundary(
                             authority_revocation_checker=FixtureRevocationChecker(),
                         ),
                     }
+                    assert issuer_trust_digest(anchors["trust_inputs"]) == issuer_pin
+                    assert principal_association.deployment_policy_digest == principal_deployment.digest()
                     public_anchors = encode(anchors)
                     assert encode(decode(public_anchors)) == public_anchors
                     issuer_input = json.dumps({
                         "password": passwords["issuer"], "event_id": principal_event,
-                        "attempt_id": principal_attempt, "deployment": encode(deployment),
+                        "attempt_id": principal_attempt, "deployment": encode(principal_deployment),
                         "anchors": public_anchors, "risk": encode(packet),
                         "decision": signed_decision, "begin": begin.isoformat(), "end": end_at.isoformat(),
                     })
@@ -2621,7 +2643,7 @@ async def test_keycloak_lab_executor_https_boundary(
                             "password": passwords["executor"],
                             "writer_token": keycloak["writer"],
                             "event_id": principal_event, "attempt_id": principal_attempt,
-                            "deployment": encode(deployment),
+                            "deployment": encode(principal_deployment),
                             "anchors": encode(principal_prepared[1]),
                             "artifact": principal_artifact.model_dump(mode="json"),
                             "relay_port": executor_peer.sockets[0].getsockname()[1],
@@ -2716,6 +2738,8 @@ async def test_keycloak_lab_executor_https_boundary(
 
                     intent = await get_keycloak_dispatch_intent(effect.operation_id)
                     assert intent is not None
+                    assert intent.deployment_policy_digest == principal_deployment.digest()
+                    assert intent.approved_reference == principal_binding.reference
                     pending = effect.model_dump(mode="json")
                     reader_boundary = {}
                     synthetic = {
@@ -2890,7 +2914,7 @@ async def test_keycloak_lab_executor_https_boundary(
                         verifier_input = json.dumps({
                             "password": passwords["verifier"], "reader_token": keycloak["reader"],
                             "audit_token": keycloak["audit_reader"], "operation_id": effect.operation_id,
-                            "reservation_hash": effect.record_hash, "deployment": encode(deployment),
+                            "reservation_hash": effect.record_hash, "deployment": encode(principal_deployment),
                             "anchors": encode(principal_prepared[1]),
                             "artifact": principal_artifact.model_dump(mode="json"),
                             "read_port": verifier_peer.sockets[0].getsockname()[1],
@@ -3008,7 +3032,7 @@ async def test_keycloak_lab_executor_https_boundary(
                     for field in ("pid_namespace", "mount_namespace", "network_namespace"):
                         assert len({report[field] for report in reports.values()}) == 4
                     assert lifecycle == [
-                        "all_ready", "issuer_key_ready", "association_report", "issuer_report",
+                        "all_ready", "issuer_key_ready", "issuer_trust_pinned", "association_report", "issuer_report",
                         "executor_lock_1", "executor_lock_2", "executor_report",
                         "verifier_confirmation", "verifier_receipt", "reader_verified",
                     ]
@@ -3030,6 +3054,8 @@ async def test_keycloak_lab_executor_https_boundary(
                             "association_digest": principal_association.association_digest,
                             "issuer_public_key_hex": public_key.hex(),
                             "issuer_public_key_digest": issuer_public_key_digest,
+                            "issuer_trust_pin": issuer_pin,
+                            "deployment_policy_digest": principal_deployment.digest(),
                             "authorization_id": principal_artifact.authorization_id,
                             "confirmation_hash": evidence["confirmation_hash"],
                             "receipt_bundle_hash": bundle.bundle_hash,
