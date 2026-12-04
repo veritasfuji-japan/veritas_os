@@ -12,6 +12,10 @@ This entry point is organized around the current enterprise review path: busines
 
 For engineers who want to reproduce a bounded local/offline validation before reading the longer diligence materials, start with the [Engineering Evaluation Quickstart](en/guides/engineering-evaluation-quickstart.md). It points to existing synthetic reviewer fixtures, the external Bind reference PoC, and the separate customer-scoped pilot discussion. **It is not live enterprise deployment evidence.**
 
+## Keycloak process-isolation evidence (2026-12-04)
+
+For reviewers evaluating the execution-authority boundary beyond the offline demo, use the [Keycloak Process Isolation evidence](en/validation/keycloak-process-isolation-evidence.md). The dedicated CI rehearsal uses four concurrent-resident, credential-scoped workers and nine lifecycle checkpoints; the external action is governed once, and recovery issues no additional POST. The evidence page separates the final PR rehearsal from main push checks and provides exact checkout, artifact digests, reproduction guidance and non-claims. This is a controlled lab result, not production service isolation or third-party certification.
+
 ## 10-minute review path
 
 1. [Enterprise Value Brief](en/positioning/enterprise-value-brief.md) — one-page business/investor overview.
