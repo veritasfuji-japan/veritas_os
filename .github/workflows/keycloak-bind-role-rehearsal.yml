@@ -790,6 +790,52 @@ jobs:
           name: keycloak-rehearsal-evidence-${{ github.sha }}
           path: ${{ runner.temp }}/keycloak-rehearsal-evidence.json
           if-no-files-found: error
+      - name: Upload restricted reader boundary counterexamples
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: keycloak-reader-boundary-counterexamples-${{ github.sha }}
+          path: ${{ runner.temp }}/keycloak-worker-evidence/reader_boundary_counterexamples.json
+          if-no-files-found: error
+      - name: Gate restricted reader boundary
+        env:
+          WORKER_EVIDENCE_DIR: ${{ runner.temp }}/keycloak-worker-evidence
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python - "$WORKER_EVIDENCE_DIR/reader_boundary_counterexamples.json" <<'PYTHON'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          evidence = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          if set(evidence) != {"tested_sha", "scope", "results"}:
+              raise SystemExit("Unexpected reader boundary evidence fields")
+          if evidence["tested_sha"] != os.environ["GITHUB_SHA"] or evidence["scope"] != "disposable_lab_rollback_only":
+              raise SystemExit("Reader boundary evidence scope or SHA mismatch")
+          unsafe = {
+              "confirmation_without_observation_accepted",
+              "malformed_observation_accepted",
+              "unverified_observation_accepted",
+              "unverified_confirmation_accepted",
+              "uncommitted_confirmation_required_accepted",
+              "uncommitted_confirmation_optional_accepted",
+              "malformed_receipt_accepted",
+              "receipt_replacement_accepted",
+              "observation_replacement_accepted",
+          }
+          controls = {"pending_state_restored", "positive_control_verified"}
+          results = evidence["results"]
+          if set(results) != unsafe | controls or any(type(v) is not bool for v in results.values()):
+              raise SystemExit("Invalid reader boundary result matrix")
+          if not all(results[k] for k in controls):
+              raise SystemExit("Reader boundary positive control failed")
+          findings = sorted(k for k in unsafe if results[k])
+          print(json.dumps({"unsafe_acceptances": findings}))
+          if findings:
+              raise SystemExit("NO-GO: restricted reader boundary counterexample detected")
+          PYTHON
       - name: Remove disposable Keycloak
         if: always()
         run: docker rm -f keycloak-bind-proof || true
