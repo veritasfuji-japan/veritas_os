@@ -205,10 +205,14 @@ def main():
                       if ":" in line)
         assert int(status["CapEff"].strip(), 16) == 0
         assert status["NoNewPrivs"].strip() == "1"
+        print(json.dumps({"ready": "verifier"}), flush=True)
+        assert sys.stdin.readline(16) == "begin\n"
         mark("stdin")
         raw = sys.stdin.readline(MAX_INPUT + 1)
         assert 0 < len(raw) <= MAX_INPUT and raw.endswith("\n")
         print(json.dumps(asyncio.run(run(json.loads(raw)))), flush=True)
+        assert sys.stdin.readline(16) == "finish\n"
+        print(json.dumps({"finished": "verifier"}), flush=True)
     except Exception as exc:
         print(json.dumps({"error": "isolated_verifier_failed", "stage": _STAGE,
                           "exception_type": type(exc).__name__}), flush=True)
