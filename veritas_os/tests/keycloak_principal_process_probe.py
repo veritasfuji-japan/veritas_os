@@ -70,9 +70,50 @@ def main():
         stdin=subprocess.DEVNULL,
     )
     assert result.stdout.strip() == expected + "|" + expected + "|f|f|f|f|f"
+    # The optional matrix carries only public role names, never other passwords.
+    # libpq/psql must return an actual server rejection, not a network failure.
+    role_denials = []
+    authentication_denials = []
+    if len(sys.argv) == 3:
+        targets = json.loads(sys.argv[2])
+        assert type(targets) is dict and len(targets) == 5
+        assert sys.argv[1] not in targets and expected not in targets.values()
+        assert len(set(targets.values())) == 5
+        import re
+
+        for label, target in targets.items():
+            assert re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", target)
+            command = ["psql", "-X", "-w", "-At", "-v", "ON_ERROR_STOP=1",
+                       "-v", "VERBOSITY=verbose"]
+            settings = {**os.environ, "PGPASSWORD": password, "LC_ALL": "C"}
+            denied = subprocess.run(
+                command + ["-c", f'SET ROLE "{target}"'],
+                capture_output=True, text=True, timeout=10, env=settings,
+                stdin=subprocess.DEVNULL,
+            )
+            assert denied.returncode != 0 and "42501" in denied.stderr
+            role_denials.append(label)
+            rejected = subprocess.run(
+                command + ["-U", target, "-c", "SELECT session_user"],
+                capture_output=True, text=True, timeout=10, env=settings,
+                stdin=subprocess.DEVNULL,
+            )
+            # psql's startup errors do not expose SQLSTATE consistently.
+            # Require the specific server authentication rejection in C locale.
+            assert rejected.returncode != 0
+            assert f'password authentication failed for user "{target}"' in rejected.stderr
+            authentication_denials.append(label)
+        # Positive control after negative probes rules out a broken connection.
+        again = subprocess.run(
+            command + ["-c", query], capture_output=True, text=True, timeout=10,
+            env=settings, stdin=subprocess.DEVNULL, check=True,
+        )
+        assert again.stdout.strip() == expected + "|" + expected + "|f|f|f|f|f"
     # Distinct container namespaces are checked by the trusted host.
     print(json.dumps({
         "principal": sys.argv[1],
+        "role_denials": role_denials,
+        "authentication_denials": authentication_denials,
         "authenticated": True,
         "unprivileged": True,
         "selected_other_credentials_absent": True,
