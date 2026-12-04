@@ -2113,7 +2113,12 @@ async def test_keycloak_lab_executor_https_boundary(
                         "PYTHON_GET_PIP_URL", "PYTHON_GET_PIP_SHA256",
                     }
                     probe_source = Path(__file__).with_name("keycloak_principal_process_probe.py").read_text()
-                    for name in ("association", "issuer", "executor", "reader"):
+                    cross_principal = {}
+                    assert len(set(passwords.values()) | {db_params["password"]}) == 6
+                    assert db_params["user"] not in roles.values()
+                    for name in ("association", "issuer", "executor", "reader", "verifier"):
+                        targets = {other: role for other, role in roles.items() if other != name}
+                        targets["owner"] = db_params["user"]
                         container_name = f"kc-principal-{uuid4().hex}"
                         # Password is not placed in the docker command line.
                         env = {
@@ -2132,7 +2137,7 @@ async def test_keycloak_lab_executor_https_boundary(
                                 "--pids-limit", "32", "--memory", "128m",
                                 *[arg for key, value in env.items() for arg in ("--env", f"{key}={value}")],
                                 "--entrypoint", "python3",
-                                probe_image, "-c", probe_source, name,
+                                probe_image, "-c", probe_source, name, json.dumps(targets),
                             ], check=True, capture_output=True, timeout=30)
                             inspection = json.loads(subprocess.check_output(
                                 ["docker", "inspect", container_name], text=True, timeout=10,
@@ -2185,13 +2190,34 @@ async def test_keycloak_lab_executor_https_boundary(
                                 assert report[field] != os.readlink(
                                     "/proc/self/ns/" + field.removesuffix("_namespace").replace("mount", "mnt").replace("network", "net")
                                 )
-                            process_probes.append(name)
+                            assert report["role_denials"] == list(targets)
+                            assert report["authentication_denials"] == list(targets)
+                            cross_principal[name] = {
+                                "authenticated": report["authenticated"],
+                                "role_denials": report["role_denials"],
+                                "authentication_denials": report["authentication_denials"],
+                            }
+                            # Preserve the legacy four-role evidence schema.
+                            if name != "verifier":
+                                process_probes.append(name)
                         finally:
                             subprocess.run(
                                 ["docker", "rm", "-f", container_name],
                                 capture_output=True, timeout=15, check=False,
                             )
                     assert process_probes == ["association", "issuer", "executor", "reader"]
+                    assert set(cross_principal) == set(roles)
+                    directory = os.getenv("VERITAS_KEYCLOAK_WORKER_EVIDENCE_DIR")
+                    if directory:
+                        matrix_path = Path(directory) / "cross_principal_boundary.json"
+                        matrix_path.parent.mkdir(parents=True, exist_ok=True)
+                        matrix_path.write_text(json.dumps({
+                            "tested_sha": subprocess.check_output(
+                                ["git", "rev-parse", "HEAD"], text=True,
+                            ).strip(),
+                            "scope": "sequential_disposable_db_probe_containers",
+                            "principals": cross_principal,
+                        }, indent=2) + "\n", encoding="utf-8")
 
                     # Existing real rows, not empty-table privilege probes.
                     # Every statement is a real SQL operation with a distinct
