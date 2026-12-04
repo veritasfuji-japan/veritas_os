@@ -2290,79 +2290,126 @@ async def test_keycloak_lab_executor_https_boundary(
                         "PGDATABASE": db_params["dbname"], "PGUSER": roles["association"],
                         "PGCONNECT_TIMEOUT": "5",
                     }
-                    worker_name = f"kc-association-{uuid4().hex}"
-                    try:
+                    worker_forbidden = {f"db:{name}": passwords[name] for name in roles}
+                    worker_forbidden.update({
+                        "db:owner": db_params["password"],
+                        "provider:writer": keycloak["writer"],
+                        "provider:reader": keycloak["reader"],
+                        "provider:audit_reader": keycloak["audit_reader"],
+                        "provider:bootstrap": os.environ["KC_BOOTSTRAP_ADMIN_PASSWORD"],
+                    })
+                    worker_names = {}
+                    worker_processes = {}
+                    lifecycle = []
+                    original_pids = None
+
+                    async def send_worker(proc, message):
+                        proc.stdin.write(message)
+                        await proc.stdin.drain()
+
+                    async def receive_worker(proc, timeout=90):
+                        raw = await asyncio.wait_for(proc.stdout.readline(), timeout=timeout)
+                        assert raw, "worker closed output before report"
+                        return json.loads(raw)
+
+                    async def start_worker(name):
+                        container = f"kc-{name}-{uuid4().hex}"
+                        env = {**worker_env, "PGUSER": roles[name]}
                         subprocess.run([
-                            "docker", "create", "-i", "--name", worker_name,
+                            "docker", "create", "-i", "--name", container,
                             "--network", "bridge", "--add-host", "host.docker.internal:host-gateway",
                             "--user", "65534:65534", "--read-only", "--cap-drop", "ALL",
                             "--security-opt", "no-new-privileges:true", "--pids-limit", "64",
                             "--memory", "512m",
-                            *[arg for key, value in worker_env.items() for arg in ("--env", f"{key}={value}")],
+                            *[arg for key, value in env.items() for arg in ("--env", f"{key}={value}")],
                             "--entrypoint", "python3", worker_image, "-m",
-                            "veritas_os.tests.keycloak_association_process",
+                            f"veritas_os.tests.keycloak_{name}_process",
                         ], check=True, capture_output=True, timeout=30)
-                        worker_info = json.loads(subprocess.check_output(
-                            ["docker", "inspect", worker_name], text=True, timeout=10,
+                        worker_names[name] = container
+                        info = json.loads(subprocess.check_output(
+                            ["docker", "inspect", container], text=True, timeout=10,
                         ))[0]
-                        worker_config = worker_info["HostConfig"]
-                        assert not worker_config["Privileged"] and worker_config["ReadonlyRootfs"]
-                        assert worker_config["CapDrop"] == ["ALL"]
-                        assert not worker_config["Binds"] and not worker_info["Mounts"]
-                        assert worker_config["PidMode"] != "host"
-                        assert worker_config["NetworkMode"] == "bridge"
-                        assert not worker_config["PortBindings"]
-                        worker_forbidden = {f"db:{name}": passwords[name] for name in roles}
-                        worker_forbidden.update({
-                            "db:owner": db_params["password"],
-                            "provider:writer": keycloak["writer"],
-                            "provider:reader": keycloak["reader"],
-                            "provider:audit_reader": keycloak["audit_reader"],
-                            "provider:bootstrap": os.environ["KC_BOOTSTRAP_ADMIN_PASSWORD"],
-                        })
+                        cfg = info["HostConfig"]
+                        assert not cfg["Privileged"] and cfg["ReadonlyRootfs"]
+                        assert cfg["CapDrop"] == ["ALL"] and not cfg["Binds"] and not info["Mounts"]
+                        assert cfg["PidMode"] != "host" and cfg["NetworkMode"] == "bridge"
+                        assert not cfg["PortBindings"]
                         verify_probe_environment(
-                            dict(entry.split("=", 1) for entry in worker_info["Config"]["Env"]),
-                            worker_env, worker_defaults, worker_forbidden,
+                            dict(entry.split("=", 1) for entry in info["Config"]["Env"]),
+                            env, worker_defaults, worker_forbidden,
                         )
-                        worker_input = json.dumps({
-                            "password": passwords["association"], "event_id": principal_event,
-                            "proposal_id": principal_proposal, "deployment": asdict(deployment),
-                        })
-                        completed = await asyncio.to_thread(
-                            subprocess.run, ["docker", "start", "-a", "-i", worker_name],
-                            input=worker_input, check=True, capture_output=True, text=True, timeout=60,
+                        proc = await asyncio.create_subprocess_exec(
+                            "docker", "start", "-a", "-i", container,
+                            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.DEVNULL, limit=8 * 1024 * 1024,
                         )
-                        worker_report = json.loads(completed.stdout)
-                        for field, namespace in (("pid_namespace", "pid"), ("mount_namespace", "mnt"),
-                                                 ("network_namespace", "net")):
-                            assert worker_report[field] != os.readlink(f"/proc/self/ns/{namespace}")
-                        assert worker_report["duplicate_rejected"] is True
-                        assert worker_report["denials"] == ["issue", "consume", "reserve", "confirm", "receipt"]
-                        principal_association = KeycloakProposalAssociation(**worker_report["association"])
-                        assert principal_association.event_id == principal_event
-                        assert principal_association.proposal_id == principal_proposal
-                        # Independently reload the committed record through the actual
-                        # production verification path before issuance.
-                        assert await get_keycloak_proposal_association(
-                            principal_association.business_event_key, deployment=deployment,
-                        ) == principal_association
-                        async with pool.connection() as conn:
-                            cursor = await conn.execute(
-                                "SELECT count(*) FROM public.bind_keycloak_proposal_associations "
-                                "WHERE business_event_key = %s", (principal_association.business_event_key,),
-                            )
-                            assert await cursor.fetchone() == (1,)
-                            cursor = await conn.execute(
-                                "SELECT count(*) FROM public.bind_keycloak_issuance_claims "
-                                "WHERE business_event_key = %s", (principal_association.business_event_key,),
-                            )
-                            assert await cursor.fetchone() == (0,)
-                        assert posts == [] and received_requests == []
-                    finally:
-                        subprocess.run(
-                            ["docker", "rm", "-f", worker_name],
-                            capture_output=True, timeout=15, check=True,
+                        worker_processes[name] = proc
+                        assert await receive_worker(proc, 60) == {"ready": name}
+
+                    def checkpoint_workers(stage):
+                        nonlocal original_pids
+                        assert len(worker_names) == len(worker_processes) == 4
+                        assert all(proc.returncode is None for proc in worker_processes.values())
+                        inspected = json.loads(subprocess.check_output(
+                            ["docker", "inspect", *worker_names.values()], text=True, timeout=10,
+                        ))
+                        assert len(inspected) == 4
+                        states = {info["Name"].lstrip("/"): info["State"] for info in inspected}
+                        pids = {}
+                        for name, container in worker_names.items():
+                            state = states[container]
+                            assert state["Running"] and not state["Restarting"] and state["Pid"] > 0
+                            pids[name] = state["Pid"]
+                        assert len(set(pids.values())) == 4
+                        if original_pids is None:
+                            original_pids = pids
+                        assert pids == original_pids
+                        lifecycle.append(stage)
+
+                    async def deliver(name, payload, allowed):
+                        raw = json.dumps(payload) if isinstance(payload, dict) else payload
+                        for label, secret in worker_forbidden.items():
+                            if label not in allowed:
+                                assert secret not in raw
+                        await send_worker(worker_processes[name], raw.encode() + b"\n")
+
+                    for name in ("association", "issuer", "executor", "verifier"):
+                        await start_worker(name)
+                    checkpoint_workers("all_ready")
+                    worker_proc = worker_processes["association"]
+                    await send_worker(worker_proc, b"begin\n")
+                    worker_input = json.dumps({
+                        "password": passwords["association"], "event_id": principal_event,
+                        "proposal_id": principal_proposal, "deployment": asdict(deployment),
+                    })
+                    await deliver("association", worker_input, {"db:association"})
+                    worker_report = await receive_worker(worker_proc)
+                    checkpoint_workers("association_report")
+                    for field, namespace in (("pid_namespace", "pid"), ("mount_namespace", "mnt"),
+                                             ("network_namespace", "net")):
+                        assert worker_report[field] != os.readlink(f"/proc/self/ns/{namespace}")
+                    assert worker_report["duplicate_rejected"] is True
+                    assert worker_report["denials"] == ["issue", "consume", "reserve", "confirm", "receipt"]
+                    principal_association = KeycloakProposalAssociation(**worker_report["association"])
+                    assert principal_association.event_id == principal_event
+                    assert principal_association.proposal_id == principal_proposal
+                    # Independently reload the committed record through the actual
+                    # production verification path before issuance.
+                    assert await get_keycloak_proposal_association(
+                        principal_association.business_event_key, deployment=deployment,
+                    ) == principal_association
+                    async with pool.connection() as conn:
+                        cursor = await conn.execute(
+                            "SELECT count(*) FROM public.bind_keycloak_proposal_associations "
+                            "WHERE business_event_key = %s", (principal_association.business_event_key,),
                         )
+                        assert await cursor.fetchone() == (1,)
+                        cursor = await conn.execute(
+                            "SELECT count(*) FROM public.bind_keycloak_issuance_claims "
+                            "WHERE business_event_key = %s", (principal_association.business_event_key,),
+                        )
+                        assert await cursor.fetchone() == (0,)
+                    assert posts == [] and received_requests == []
                     principal_attempt, principal_binding, principal_prepared = issue(
                         tmp_path / "principal-issuance", event_id=principal_event,
                         attempt_id=principal_association.attempt_id, prepare_only=True,
@@ -2372,140 +2419,101 @@ async def test_keycloak_lab_executor_https_boundary(
                     )
                     from veritas_os.policy.native_bind_authorization import verify_native_bind_authorization
 
-                    issuer_env = {**worker_env, "PGUSER": roles["issuer"]}
-                    issuer_name = f"kc-issuer-{uuid4().hex}"
-                    issuer_proc = None
-                    try:
-                        subprocess.run([
-                            "docker", "create", "-i", "--name", issuer_name,
-                            "--network", "bridge", "--add-host", "host.docker.internal:host-gateway",
-                            "--user", "65534:65534", "--read-only", "--cap-drop", "ALL",
-                            "--security-opt", "no-new-privileges:true", "--pids-limit", "64",
-                            "--memory", "512m",
-                            *[arg for key, value in issuer_env.items() for arg in ("--env", f"{key}={value}")],
-                            "--entrypoint", "python3", worker_image, "-m",
-                            "veritas_os.tests.keycloak_issuer_process",
-                        ], check=True, capture_output=True, timeout=30)
-                        issuer_info = json.loads(subprocess.check_output(
-                            ["docker", "inspect", issuer_name], text=True, timeout=10,
-                        ))[0]
-                        cfg = issuer_info["HostConfig"]
-                        assert not cfg["Privileged"] and cfg["ReadonlyRootfs"]
-                        assert cfg["CapDrop"] == ["ALL"]
-                        assert not cfg["Binds"] and not issuer_info["Mounts"]
-                        assert cfg["PidMode"] != "host" and cfg["NetworkMode"] == "bridge"
-                        assert not cfg["PortBindings"]
-                        verify_probe_environment(
-                            dict(entry.split("=", 1) for entry in issuer_info["Config"]["Env"]),
-                            issuer_env, worker_defaults, worker_forbidden,
-                        )
-                        issuer_proc = await asyncio.create_subprocess_exec(
-                            "docker", "start", "-a", "-i", issuer_name,
-                            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                            stderr=asyncio.subprocess.DEVNULL,
-                        )
-                        hello = json.loads(await asyncio.wait_for(issuer_proc.stdout.readline(), timeout=30))
-                        assert set(hello) == {"public_key"}
-                        public_key = bytes.fromhex(hello["public_key"])
-                        assert len(public_key) == 32
-                        _, anchors, unused_signer, packet, signed_decision, begin, end_at = principal_prepared
-                        assert public_key != unused_signer.private_key.public_key().public_bytes_raw()
-                        # The fixture's unrelated issuer key is never trusted for this
-                        # operation. Pin only the public key of the launched worker.
-                        anchors = {
-                            **anchors,
-                            "trust_inputs": pin_issuer_public_key(anchors["trust_inputs"], public_key),
-                            "governance_inputs": replace(
-                                anchors["governance_inputs"],
-                                authority_revocation_checker=FixtureRevocationChecker(),
-                            ),
+                    issuer_proc = worker_processes["issuer"]
+                    await send_worker(issuer_proc, b"begin\n")
+                    hello = json.loads(await asyncio.wait_for(issuer_proc.stdout.readline(), timeout=30))
+                    assert set(hello) == {"public_key"}
+                    public_key = bytes.fromhex(hello["public_key"])
+                    assert len(public_key) == 32
+                    _, anchors, unused_signer, packet, signed_decision, begin, end_at = principal_prepared
+                    assert public_key != unused_signer.private_key.public_key().public_bytes_raw()
+                    # The fixture's unrelated issuer key is never trusted for this
+                    # operation. Pin only the public key of the launched worker.
+                    anchors = {
+                        **anchors,
+                        "trust_inputs": pin_issuer_public_key(anchors["trust_inputs"], public_key),
+                        "governance_inputs": replace(
+                            anchors["governance_inputs"],
+                            authority_revocation_checker=FixtureRevocationChecker(),
+                        ),
+                    }
+                    public_anchors = encode(anchors)
+                    assert encode(decode(public_anchors)) == public_anchors
+                    issuer_input = json.dumps({
+                        "password": passwords["issuer"], "event_id": principal_event,
+                        "attempt_id": principal_attempt, "deployment": encode(deployment),
+                        "anchors": public_anchors, "risk": encode(packet),
+                        "decision": signed_decision, "begin": begin.isoformat(), "end": end_at.isoformat(),
+                    })
+                    await deliver("issuer", issuer_input, {"db:issuer"})
+                    issuer_report = await receive_worker(issuer_proc)
+                    if "error" in issuer_report:
+                        # The worker emits only fixed metadata on failure.
+                        # Validate its shape before showing any diagnostic.
+                        try:
+                            diagnostic = issuer_report
+                        except (ValueError, UnicodeError):
+                            diagnostic = {}
+                        allowed_stages = {
+                            "startup", "stdin", "decode_anchors", "pin_check",
+                            "deployment", "database_pool", "database_identity",
+                            "decode_risk", "preflight_source", "preflight_issuer", "issue", "duplicate", "report",
+                            "denial_associate", "denial_consume", "denial_reserve",
+                            "denial_confirm", "denial_receipt",
                         }
-                        public_anchors = encode(anchors)
-                        assert encode(decode(public_anchors)) == public_anchors
-                        issuer_input = json.dumps({
-                            "password": passwords["issuer"], "event_id": principal_event,
-                            "attempt_id": principal_attempt, "deployment": encode(deployment),
-                            "anchors": public_anchors, "risk": encode(packet),
-                            "decision": signed_decision, "begin": begin.isoformat(), "end": end_at.isoformat(),
-                        }).encode()
-                        stdout, _ = await asyncio.wait_for(
-                            issuer_proc.communicate(input=issuer_input), timeout=90,
-                        )
-                        if issuer_proc.returncode != 0:
-                            # The worker emits only fixed metadata on failure.
-                            # Validate its shape before showing any diagnostic.
-                            try:
-                                diagnostic = json.loads(stdout)
-                            except (ValueError, UnicodeError):
-                                diagnostic = {}
-                            allowed_stages = {
-                                "startup", "stdin", "decode_anchors", "pin_check",
-                                "deployment", "database_pool", "database_identity",
-                                "decode_risk", "preflight_source", "preflight_issuer", "issue", "duplicate", "report",
-                                "denial_associate", "denial_consume", "denial_reserve",
-                                "denial_confirm", "denial_receipt",
-                            }
-                            stage = diagnostic.get("stage") if isinstance(diagnostic, dict) else None
-                            safe_stage = stage if stage in allowed_stages else "unknown"
-                            frames = diagnostic.get("frames", []) if isinstance(diagnostic, dict) else []
-                            locations = []
-                            for frame in frames:
-                                name = frame.get("file", "")
-                                line = frame.get("line")
-                                if (
-                                    name in {
-                                        "keycloak_issuer_process.py", "keycloak_issuance_claim.py",
-                                        "native_bind_authorization.py", "keycloak_proposal_association.py",
-                                        "live_adapter_bind_authorization.py",
-                                        "live_adapter_bind_authorization_validation.py",
-                                        "promotion_requirement_runtime_risk.py",
-                                    }
-                                    and type(line) is int and 0 < line < 100000
-                                ):
-                                    locations.append(f"{name}:{line}")
-                            code = diagnostic.get("code") if isinstance(diagnostic, dict) else None
-                            allowed_codes = {
-                                "KIC_PROFILE_REQUIRED", "KIC_SIGNED_REQUEST_MISMATCH",
-                                "KIC_CLAIM_REJECTED", "KIC_ISSUANCE_FAILED_OR_UNKNOWN",
-                                "KIC_FINALIZATION_UNKNOWN", "KIC_RESTORE_PENDING",
-                                "KPA_ASSOCIATION_REQUIRED", "KPA_ASSOCIATION_REQUEST_MISMATCH",
-                                "KPA_ASSOCIATION_MISMATCH", "KPA_READ_FAILED",
-                                "NABA_INDEPENDENT_INPUTS_REQUIRED", "NABA_RECONSTRUCTION_MISMATCH",
-                                "NABA_VALIDITY_OUTSIDE_CURRENT_RISK", "LABA_SIGNATURE_INVALID",
-                                "LABA_AUTHORITY_VERIFICATION_FAILED", "LABA_HUMAN_APPROVAL_REQUIRED",
-                                "PRRR_RECONSTRUCTION_MISMATCH", "PRRR_RISK_NOT_ACCEPTABLE",
-                            }
-                            safe_code = code if isinstance(code, str) and code in allowed_codes else "UNCLASSIFIED"
-                            pytest.fail(
-                                f"isolated issuer failed: {safe_stage}; code={safe_code}; locations={locations}"
-                            )
-                        issuer_report = json.loads(stdout)
-                        assert set(issuer_report) == {
-                            "artifact", "sign_calls", "duplicate_rejected", "denials",
-                            "pid_namespace", "mount_namespace", "network_namespace",
+                        stage = diagnostic.get("stage") if isinstance(diagnostic, dict) else None
+                        safe_stage = stage if stage in allowed_stages else "unknown"
+                        frames = diagnostic.get("frames", []) if isinstance(diagnostic, dict) else []
+                        locations = []
+                        for frame in frames:
+                            name = frame.get("file", "")
+                            line = frame.get("line")
+                            if (
+                                name in {
+                                    "keycloak_issuer_process.py", "keycloak_issuance_claim.py",
+                                    "native_bind_authorization.py", "keycloak_proposal_association.py",
+                                    "live_adapter_bind_authorization.py",
+                                    "live_adapter_bind_authorization_validation.py",
+                                    "promotion_requirement_runtime_risk.py",
+                                }
+                                and type(line) is int and 0 < line < 100000
+                            ):
+                                locations.append(f"{name}:{line}")
+                        code = diagnostic.get("code") if isinstance(diagnostic, dict) else None
+                        allowed_codes = {
+                            "KIC_PROFILE_REQUIRED", "KIC_SIGNED_REQUEST_MISMATCH",
+                            "KIC_CLAIM_REJECTED", "KIC_ISSUANCE_FAILED_OR_UNKNOWN",
+                            "KIC_FINALIZATION_UNKNOWN", "KIC_RESTORE_PENDING",
+                            "KPA_ASSOCIATION_REQUIRED", "KPA_ASSOCIATION_REQUEST_MISMATCH",
+                            "KPA_ASSOCIATION_MISMATCH", "KPA_READ_FAILED",
+                            "NABA_INDEPENDENT_INPUTS_REQUIRED", "NABA_RECONSTRUCTION_MISMATCH",
+                            "NABA_VALIDITY_OUTSIDE_CURRENT_RISK", "LABA_SIGNATURE_INVALID",
+                            "LABA_AUTHORITY_VERIFICATION_FAILED", "LABA_HUMAN_APPROVAL_REQUIRED",
+                            "PRRR_RECONSTRUCTION_MISMATCH", "PRRR_RISK_NOT_ACCEPTABLE",
                         }
-                        for field, namespace in (("pid_namespace", "pid"), ("mount_namespace", "mnt"),
-                                                 ("network_namespace", "net")):
-                            assert issuer_report[field] != os.readlink(f"/proc/self/ns/{namespace}")
-                        assert issuer_report["sign_calls"] == 1
-                        assert issuer_report["duplicate_rejected"] is True
-                        assert issuer_report["denials"] == ["associate", "consume", "reserve", "confirm", "receipt"]
-                        principal_artifact = verify_native_bind_authorization(
-                            issuer_report["artifact"], **anchors,
+                        safe_code = code if isinstance(code, str) and code in allowed_codes else "UNCLASSIFIED"
+                        pytest.fail(
+                            f"isolated issuer failed: {safe_stage}; code={safe_code}; locations={locations}"
                         )
-                        # Downstream verification uses public anchors only, not the
-                        # unrelated private signer from the legacy fixture.
-                        principal_prepared = (None, anchors, None, packet, signed_decision, begin, end_at)
-                        del unused_signer
-                        assert posts == [] and received_requests == []
-                    finally:
-                        if issuer_proc is not None and issuer_proc.returncode is None:
-                            issuer_proc.kill()
-                            await issuer_proc.wait()
-                        subprocess.run(
-                            ["docker", "rm", "-f", issuer_name],
-                            capture_output=True, timeout=15, check=True,
-                        )
+                    checkpoint_workers("issuer_report")
+                    assert set(issuer_report) == {
+                        "artifact", "sign_calls", "duplicate_rejected", "denials",
+                        "pid_namespace", "mount_namespace", "network_namespace",
+                    }
+                    for field, namespace in (("pid_namespace", "pid"), ("mount_namespace", "mnt"),
+                                             ("network_namespace", "net")):
+                        assert issuer_report[field] != os.readlink(f"/proc/self/ns/{namespace}")
+                    assert issuer_report["sign_calls"] == 1
+                    assert issuer_report["duplicate_rejected"] is True
+                    assert issuer_report["denials"] == ["associate", "consume", "reserve", "confirm", "receipt"]
+                    principal_artifact = verify_native_bind_authorization(
+                        issuer_report["artifact"], **anchors,
+                    )
+                    # Downstream verification uses public anchors only, not the
+                    # unrelated private signer from the legacy fixture.
+                    principal_prepared = (None, anchors, None, packet, signed_decision, begin, end_at)
+                    del unused_signer
+                    assert posts == [] and received_requests == []
 
                     # The issuer has column UPDATE grants, but the transition
                     # trigger rejects valid-shaped backward and replacement writes.
@@ -2591,38 +2599,9 @@ async def test_keycloak_lab_executor_https_boundary(
 
                     assert IPv4Address(gateway).is_private
                     executor_peer = await asyncio.start_server(forward, gateway, 0, ssl=tls)
-                    executor_name = f"kc-executor-{uuid4().hex}"
-                    executor_proc = None
-                    executor_env = {**worker_env, "PGUSER": roles["executor"]}
+                    executor_proc = worker_processes["executor"]
                     try:
-                        subprocess.run([
-                            "docker", "create", "-i", "--name", executor_name,
-                            "--network", "bridge", "--add-host", "host.docker.internal:host-gateway",
-                            "--user", "65534:65534", "--read-only", "--cap-drop", "ALL",
-                            "--security-opt", "no-new-privileges:true", "--pids-limit", "64",
-                            "--memory", "512m",
-                            *[arg for key, value in executor_env.items() for arg in ("--env", f"{key}={value}")],
-                            "--entrypoint", "python3", worker_image, "-m",
-                            "veritas_os.tests.keycloak_executor_process",
-                        ], check=True, capture_output=True, timeout=30)
-                        executor_info = json.loads(subprocess.check_output(
-                            ["docker", "inspect", executor_name], text=True, timeout=10,
-                        ))[0]
-                        cfg = executor_info["HostConfig"]
-                        assert not cfg["Privileged"] and cfg["ReadonlyRootfs"]
-                        assert cfg["CapDrop"] == ["ALL"]
-                        assert not cfg["Binds"] and not executor_info["Mounts"]
-                        assert cfg["PidMode"] != "host" and cfg["NetworkMode"] == "bridge"
-                        assert not cfg["PortBindings"]
-                        verify_probe_environment(
-                            dict(entry.split("=", 1) for entry in executor_info["Config"]["Env"]),
-                            executor_env, worker_defaults, worker_forbidden,
-                        )
-                        executor_proc = await asyncio.create_subprocess_exec(
-                            "docker", "start", "-a", "-i", executor_name,
-                            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                            stderr=asyncio.subprocess.DEVNULL,
-                        )
+                        await send_worker(executor_proc, b"begin\n")
                         executor_input = json.dumps({
                             "password": passwords["executor"],
                             "writer_token": keycloak["writer"],
@@ -2631,9 +2610,8 @@ async def test_keycloak_lab_executor_https_boundary(
                             "anchors": encode(principal_prepared[1]),
                             "artifact": principal_artifact.model_dump(mode="json"),
                             "relay_port": executor_peer.sockets[0].getsockname()[1],
-                        }).encode() + b"\n"
-                        executor_proc.stdin.write(executor_input)
-                        await executor_proc.stdin.drain()
+                        })
+                        await deliver("executor", executor_input, {"db:executor", "provider:writer"})
                         # Keep the existing four actual competing UPDATE denials:
                         # two rows for each product lock invocation in the worker.
                         for index in (1, 2):
@@ -2641,6 +2619,7 @@ async def test_keycloak_lab_executor_https_boundary(
                                 executor_proc.stdout.readline(), timeout=90,
                             ))
                             assert message == {"lock_probe": index}, "isolated executor lock probe failed"
+                            checkpoint_workers(f"executor_lock_{index}")
                             assert posts == [] and received_requests == []
                             for table in ("bind_keycloak_proposal_associations", "bind_keycloak_issuance_claims"):
                                 with pytest.raises(LockNotAvailable):
@@ -2657,8 +2636,7 @@ async def test_keycloak_lab_executor_https_boundary(
                         executor_report = json.loads(await asyncio.wait_for(
                             executor_proc.stdout.readline(), timeout=90,
                         ))
-                        await asyncio.wait_for(executor_proc.wait(), timeout=15)
-                        assert executor_proc.returncode == 0, "isolated executor failed"
+                        checkpoint_workers("executor_report")
                         assert set(executor_report) == {
                             "result", "negative_rejected", "replay_rejected", "credential_resolutions",
                             "lock_calls", "pid_namespace", "mount_namespace", "network_namespace",
@@ -2674,13 +2652,7 @@ async def test_keycloak_lab_executor_https_boundary(
                     finally:
                         executor_peer.close()
                         await executor_peer.wait_closed()
-                        if executor_proc is not None and executor_proc.returncode is None:
-                            executor_proc.kill()
-                            await executor_proc.wait()
-                        subprocess.run(
-                            ["docker", "rm", "-f", executor_name],
-                            capture_output=True, timeout=15, check=True,
-                        )
+
                     assert result.observation == "HTTP_204_UNVERIFIED"
                     assert len(lock_checks) == 4
                     async with pool.connection() as conn:
@@ -2897,32 +2869,9 @@ async def test_keycloak_lab_executor_https_boundary(
                             await writer.wait_closed()
 
                     verifier_peer = await asyncio.start_server(read_forward, gateway, 0)
-                    verifier_name = f"kc-verifier-{uuid4().hex}"
-                    verifier_proc = None
-                    verifier_env = {**worker_env, "PGUSER": roles["verifier"]}
+                    verifier_proc = worker_processes["verifier"]
                     try:
-                        subprocess.run([
-                            "docker", "create", "-i", "--name", verifier_name,
-                            "--network", "bridge", "--add-host", "host.docker.internal:host-gateway",
-                            "--user", "65534:65534", "--read-only", "--cap-drop", "ALL",
-                            "--security-opt", "no-new-privileges:true", "--pids-limit", "64",
-                            "--memory", "512m",
-                            *[arg for key, value in verifier_env.items() for arg in ("--env", f"{key}={value}")],
-                            "--entrypoint", "python3", worker_image, "-m",
-                            "veritas_os.tests.keycloak_verifier_process",
-                        ], check=True, capture_output=True, timeout=30)
-                        verifier_info = json.loads(subprocess.check_output(
-                            ["docker", "inspect", verifier_name], text=True, timeout=10,
-                        ))[0]
-                        cfg = verifier_info["HostConfig"]
-                        assert not cfg["Privileged"] and cfg["ReadonlyRootfs"]
-                        assert cfg["CapDrop"] == ["ALL"] and not cfg["Binds"] and not verifier_info["Mounts"]
-                        assert cfg["PidMode"] != "host" and cfg["NetworkMode"] == "bridge"
-                        assert not cfg["PortBindings"]
-                        verify_probe_environment(
-                            dict(entry.split("=", 1) for entry in verifier_info["Config"]["Env"]),
-                            verifier_env, worker_defaults, worker_forbidden,
-                        )
+                        await send_worker(verifier_proc, b"begin\n")
                         verifier_input = json.dumps({
                             "password": passwords["verifier"], "reader_token": keycloak["reader"],
                             "audit_token": keycloak["audit_reader"], "operation_id": effect.operation_id,
@@ -2931,21 +2880,15 @@ async def test_keycloak_lab_executor_https_boundary(
                             "artifact": principal_artifact.model_dump(mode="json"),
                             "read_port": verifier_peer.sockets[0].getsockname()[1],
                         })
-                        for label, secret in worker_forbidden.items():
-                            if label not in ("db:verifier", "provider:reader", "provider:audit_reader"):
-                                assert secret not in verifier_input
-                        verifier_proc = await asyncio.create_subprocess_exec(
-                            "docker", "start", "-a", "-i", verifier_name,
-                            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                            stderr=asyncio.subprocess.DEVNULL,
-                        )
-                        verifier_proc.stdin.write(verifier_input.encode() + b"\n")
-                        await verifier_proc.stdin.drain()
+                        await deliver("verifier", verifier_input, {
+                            "db:verifier", "provider:reader", "provider:audit_reader",
+                        })
                         checkpoint = json.loads(await asyncio.wait_for(verifier_proc.stdout.readline(), timeout=90))
                         assert set(checkpoint) == {"confirmation_hash"}, (
                             "isolated verifier checkpoint failed: " + str(checkpoint.get("stage"))
                         )
                         assert checkpoint["confirmation_hash"] is not None
+                        checkpoint_workers("verifier_confirmation")
                         assert await db.get_pool() is pool
                         # Test first-write receipt admission against genuine
                         # confirmed lineage before publishing the legitimate bundle.
@@ -2982,10 +2925,10 @@ async def test_keycloak_lab_executor_https_boundary(
                         verifier_proc.stdin.write(b"continue\n")
                         await verifier_proc.stdin.drain()
                         evidence = json.loads(await asyncio.wait_for(verifier_proc.stdout.readline(), timeout=90))
-                        await asyncio.wait_for(verifier_proc.wait(), timeout=15)
-                        assert verifier_proc.returncode == 0, (
+                        assert "error" not in evidence, (
                             "isolated verifier failed: " + str(evidence.get("stage"))
                         )
+                        checkpoint_workers("verifier_receipt")
                         assert evidence["confirmation_hash"] == checkpoint["confirmation_hash"]
                         assert evidence["negative_mapping_rejected"] is True
                         assert evidence["repeat_confirmation_rejected"] is True
@@ -3000,13 +2943,7 @@ async def test_keycloak_lab_executor_https_boundary(
                     finally:
                         verifier_peer.close()
                         await verifier_peer.wait_closed()
-                        if verifier_proc is not None and verifier_proc.returncode is None:
-                            verifier_proc.kill()
-                            await verifier_proc.wait()
-                        subprocess.run(
-                            ["docker", "rm", "-f", verifier_name],
-                            capture_output=True, timeout=15, check=True,
-                        )
+
                     assert bundle.bundle_hash
                     assert confirmation.record.reconciliation_evidence_hash == evidence["confirmation_hash"]
                     async with await principal_connection("reader") as conn:
@@ -3048,7 +2985,51 @@ async def test_keycloak_lab_executor_https_boundary(
                             "results": reader_boundary,
                         }, indent=2) + "\n", encoding="utf-8")
                     assert len(reconciliation_denials) == 16
+                    checkpoint_workers("reader_verified")
+                    reports = {
+                        "association": worker_report, "issuer": issuer_report,
+                        "executor": executor_report, "verifier": evidence,
+                    }
+                    for field in ("pid_namespace", "mount_namespace", "network_namespace"):
+                        assert len({report[field] for report in reports.values()}) == 4
+                    assert lifecycle == [
+                        "all_ready", "association_report", "issuer_report",
+                        "executor_lock_1", "executor_lock_2", "executor_report",
+                        "verifier_confirmation", "verifier_receipt", "reader_verified",
+                    ]
+                    for name, proc in worker_processes.items():
+                        await send_worker(proc, b"finish\n")
+                        assert await receive_worker(proc, 15) == {"finished": name}
+                        assert await asyncio.wait_for(proc.wait(), timeout=15) == 0
+                    if directory:
+                        (Path(directory) / "simultaneous_worker_e2e.json").write_text(json.dumps({
+                            "tested_sha": subprocess.check_output(
+                                ["git", "rev-parse", "HEAD"], text=True,
+                            ).strip(),
+                            "scope": "trusted_lab_barrier_held_one_shot_workers",
+                            "principals": list(reports),
+                            "checkpoints": lifecycle,
+                            "distinct_namespaces": True,
+                            "stable_running_pids": True,
+                            "all_finished": True,
+                            "association_digest": principal_association.association_digest,
+                            "authorization_id": principal_artifact.authorization_id,
+                            "confirmation_hash": evidence["confirmation_hash"],
+                            "receipt_bundle_hash": bundle.bundle_hash,
+                            "sign_calls": issuer_report["sign_calls"],
+                            "governed_posts": len(posts),
+                            "recovery_posts": evidence["recovery_post_requests"],
+                        }, indent=2) + "\n", encoding="utf-8")
                 finally:
+                    # Remove every created worker, even if a barrier or assertion failed.
+                    for container in locals().get("worker_names", {}).values():
+                        subprocess.run(
+                            ["docker", "rm", "-f", container],
+                            capture_output=True, timeout=15, check=True,
+                        )
+                    for proc in locals().get("worker_processes", {}).values():
+                        if proc.returncode is None:
+                            await asyncio.wait_for(proc.wait(), timeout=15)
                     async with pool.connection() as conn:
                         for role in created_roles:
                             await conn.execute(sql.SQL("DROP OWNED BY {}").format(sql.Identifier(role)))
