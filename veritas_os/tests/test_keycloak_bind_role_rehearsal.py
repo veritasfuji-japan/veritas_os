@@ -2396,7 +2396,7 @@ async def test_keycloak_lab_executor_https_boundary(
 
                     # Provision the issuer policy independently of the proposal
                     # and before deriving its signed deployment reference.
-                    _, template, _ = _bind_signature_setup()
+                    template_authorizer, template, template_signer = _bind_signature_setup()
                     template = replace(
                         template,
                         authorization_issuer_signature_verifier=replace(
@@ -2406,7 +2406,7 @@ async def test_keycloak_lab_executor_https_boundary(
                     )
                     template = pin_issuer_public_key(template, public_key)
                     issuer_pin = issuer_trust_digest(template)
-                    del template
+                    del template, template_authorizer, template_signer
                     principal_deployment = replace(deployment, issuer_trust_pin=issuer_pin)
                     assert principal_deployment.digest() != deployment.digest()
                     checkpoint_workers("issuer_trust_pinned")
@@ -2449,7 +2449,7 @@ async def test_keycloak_lab_executor_https_boundary(
                         attempt_id=principal_association.attempt_id, deployment=principal_deployment, prepare_only=True,
                     )
                     from veritas_os.tests.keycloak_issuer_process import (
-                        FixtureRevocationChecker, encode, decode, pin_issuer_public_key,
+                        FixtureRevocationChecker, encode, decode,
                     )
                     from veritas_os.policy.native_bind_authorization import verify_native_bind_authorization
 
@@ -2738,6 +2738,8 @@ async def test_keycloak_lab_executor_https_boundary(
 
                     intent = await get_keycloak_dispatch_intent(effect.operation_id)
                     assert intent is not None
+                    assert intent.deployment_policy_digest == principal_deployment.digest()
+                    assert intent.approved_reference == principal_binding.reference
                     pending = effect.model_dump(mode="json")
                     reader_boundary = {}
                     synthetic = {
