@@ -284,8 +284,8 @@ def main():
         signer = LocalSigner(Ed25519PrivateKey.generate())
         print(json.dumps({"public_key": signer.private_key.public_key().public_bytes_raw().hex()}), flush=True)
         mark("stdin")
-        raw = sys.stdin.read(MAX_INPUT + 1)
-        assert 0 < len(raw) <= MAX_INPUT
+        raw = sys.stdin.readline(MAX_INPUT + 1)
+        assert 0 < len(raw) <= MAX_INPUT and raw.endswith("\n")
         print(json.dumps(asyncio.run(run(json.loads(raw), signer))), flush=True)
     except Exception as exc:
         # Only fixed stage labels, exception class and source line numbers.
