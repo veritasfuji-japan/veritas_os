@@ -225,10 +225,14 @@ def main():
         )
         assert int(status["CapEff"].strip(), 16) == 0
         assert status["NoNewPrivs"].strip() == "1"
+        print(json.dumps({"ready": "executor"}), flush=True)
+        assert sys.stdin.readline(16) == "begin\n"
         mark("stdin")
         raw = sys.stdin.readline(MAX_INPUT + 1)
         assert 0 < len(raw) <= MAX_INPUT and raw.endswith("\n")
         print(json.dumps(asyncio.run(run(json.loads(raw)))), flush=True)
+        assert sys.stdin.readline(16) == "finish\n"
+        print(json.dumps({"finished": "executor"}), flush=True)
     except Exception:
         # Fixed stage only: never emit exception messages, input or secrets.
         print(json.dumps({"error": "isolated_executor_failed", "stage": _STAGE}), flush=True)
