@@ -924,6 +924,68 @@ jobs:
                       raise SystemExit("Cross-principal denial mismatch: " + name + ":" + field)
           print(json.dumps({"self_authenticated": 5, "role_denials": 25, "authentication_denials": 25}))
           PYTHON
+      - name: Upload simultaneous worker E2E evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: keycloak-simultaneous-worker-e2e-${{ github.sha }}
+          path: ${{ runner.temp }}/keycloak-worker-evidence/simultaneous_worker_e2e.json
+          if-no-files-found: error
+      - name: Gate simultaneous worker E2E
+        env:
+          WORKER_EVIDENCE_DIR: ${{ runner.temp }}/keycloak-worker-evidence
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python - "$WORKER_EVIDENCE_DIR" "$GITHUB_SHA" <<'PYTHON'
+          import json
+          import re
+          import sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          evidence = json.loads((root / "simultaneous_worker_e2e.json").read_text())
+          expected = {
+              "tested_sha": sys.argv[2],
+              "scope": "trusted_lab_barrier_held_one_shot_workers",
+              "principals": ["association", "issuer", "executor", "verifier"],
+              "checkpoints": [
+                  "all_ready", "association_report", "issuer_report",
+                  "executor_lock_1", "executor_lock_2", "executor_report",
+                  "verifier_confirmation", "verifier_receipt", "reader_verified",
+              ],
+              "distinct_namespaces": True,
+              "stable_running_pids": True,
+              "all_finished": True,
+              "sign_calls": 1,
+              "governed_posts": 1,
+              "recovery_posts": 0,
+          }
+          hashes = {"association_digest", "confirmation_hash", "receipt_bundle_hash"}
+          if set(evidence) != set(expected) | hashes | {"authorization_id"}:
+              raise SystemExit("Unexpected E2E evidence schema")
+          for key, value in expected.items():
+              if type(evidence[key]) is not type(value) or evidence[key] != value:
+                  raise SystemExit("E2E evidence mismatch: " + key)
+          for key in hashes:
+              if not isinstance(evidence[key], str) or not re.fullmatch(r"[0-9a-f]{64}", evidence[key]):
+                  raise SystemExit("Invalid E2E digest: " + key)
+          if not isinstance(evidence["authorization_id"], str) or not evidence["authorization_id"]:
+              raise SystemExit("Missing E2E authorization identity")
+          verifier = json.loads((root / "isolated_verifier.json").read_text())
+          mandatory = json.loads((root / "mandatory_issuance.json").read_text())
+          if verifier["tested_sha"] != sys.argv[2] or mandatory["tested_sha"] != sys.argv[2]:
+              raise SystemExit("E2E companion SHA mismatch")
+          for key in ("confirmation_hash", "receipt_bundle_hash"):
+              if evidence[key] != verifier[key]:
+                  raise SystemExit("E2E verifier lineage mismatch: " + key)
+          if evidence["association_digest"] != mandatory["isolated_association_worker_digest"]:
+              raise SystemExit("E2E association lineage mismatch")
+          if evidence["receipt_bundle_hash"] != mandatory["restricted_receipt_bundle_hash"]:
+              raise SystemExit("E2E receipt lineage mismatch")
+          print(json.dumps({"workers": 4, "live_checkpoints": 9, "sign_calls": 1,
+                            "governed_posts": 1, "recovery_posts": 0, "all_finished": True}))
+          PYTHON
       - name: Remove disposable Keycloak
         if: always()
         run: docker rm -f keycloak-bind-proof || true
