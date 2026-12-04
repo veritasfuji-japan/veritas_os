@@ -3,6 +3,8 @@
 from copy import deepcopy
 from dataclasses import replace
 from datetime import timedelta
+from hashlib import sha256
+import multiprocessing
 import json
 from pathlib import Path
 
@@ -11,6 +13,9 @@ from jsonschema import Draft202012Validator
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from veritas_os.policy import native_bind_authorization as module
+from veritas_os.policy.native_remote_issuer_signing import (
+    MAX_SIGNING_PAYLOAD, OneShotNativeSigningService, RemoteNativeIssuerSigner,
+)
 from veritas_os.policy.native_issuer_trust_anchor import (
     issuer_trust_digest, require_pinned_issuer_trust,
     recheck_pinned_issuer_trust,
@@ -374,3 +379,133 @@ def test_issuer_pin_recheck_rejects_snapshot_mutation(issued):
     with pytest.raises(ValueError, match="ETR_ISSUER_PIN_MISMATCH"):
         recheck_pinned_issuer_trust(snapshot, expected_digest=pin)
     assert issuer_trust_digest(fresh) == pin
+
+
+def _isolated_signing_worker(provision, requests):
+    """Disposable process; only the worker generates and holds its private key."""
+    try:
+        key = Ed25519PrivateKey.generate()
+        provision.send_bytes(key.public_key().public_bytes_raw())
+        approved = provision.recv_bytes(32)
+        service = OneShotNativeSigningService(key, approved)
+        provision.close()
+        payload = requests.recv_bytes(MAX_SIGNING_PAYLOAD)
+        requests.send_bytes(service.sign(payload))
+    finally:
+        provision.close()
+        requests.close()
+
+
+def test_native_issuance_with_isolated_signing_process(issued):
+    _, inputs, original_signer, risk, decision, start, end = issued
+    ctx = multiprocessing.get_context("spawn")
+    provision, worker_provision = ctx.Pipe()
+    requests, worker_requests = ctx.Pipe()
+    process = ctx.Process(
+        target=_isolated_signing_worker, args=(worker_provision, worker_requests),
+    )
+    process.start()
+    worker_provision.close()
+    worker_requests.close()
+    try:
+        assert provision.poll(30), "signing worker did not start"
+        public_key = provision.recv_bytes(32)
+        trust = inputs["trust_inputs"]
+        verifier = replace(
+            trust.authorization_issuer_signature_verifier,
+            trusted_public_keys={original_signer.key_id: public_key},
+        )
+        policy = trust.authorization_issuer_verifier_policy
+        trust = replace(
+            trust,
+            authorization_issuer_signature_verifier=verifier,
+            authorization_issuer_verifier_policy=replace(
+                policy, approved_verifiers=[
+                    replace(policy.approved_verifiers[0],
+                            verifier_policy_hash=verifier.policy_hash()),
+                ],
+            ),
+        )
+        # Trusted fixture provisions the key and the exact approved payload
+        # before the signing client makes a request. Not a real external root.
+        pin = issuer_trust_digest(trust)
+        pinned = require_pinned_issuer_trust(trust, expected_digest=pin)
+
+        def request(payload):
+            requests.send_bytes(payload)
+            if not requests.poll(30):
+                raise TimeoutError("isolated signer unavailable")
+            return requests.recv_bytes(64)
+
+        signer = RemoteNativeIssuerSigner(
+            original_signer.key_id, original_signer.identity,
+            original_signer.role, public_key, request,
+        )
+        gov = inputs["governance_inputs"]
+        binding = module._approved_issuer_binding(signer, pinned, gov.verification_now)
+        descriptor = module.SignatureSignerDescriptor(
+            key_id=signer.key_id, algorithm=signer.algorithm,
+            identity=signer.identity, role=signer.role,
+        )
+        raw = module._unsigned(
+            risk, decision, start, end,
+            source_inputs=inputs["source_inputs"], governance_inputs=gov,
+            trust_inputs=pinned, issuer_signer=descriptor, issuer_binding=binding,
+        )
+        payload = module.native_bind_authorization_signature_payload(raw).encode()
+        provision.send_bytes(sha256(payload).digest())
+        provision.close()
+        artifact = module.issue_native_bind_authorization(
+            risk, decision, start, end, **{**inputs, "trust_inputs": pinned},
+            authorization_issuer_signer=signer,
+        )
+        assert module.verify_native_bind_authorization(
+            artifact, **{**inputs, "trust_inputs": pinned},
+        ) == artifact
+        assert artifact.authorization_consumption_state == "NOT_CONSUMED"
+        assert artifact.external_effect_occurred is False
+        process.join(10)
+        assert process.exitcode == 0
+        with pytest.raises(ValueError, match="ETR_REMOTE_SIGNATURE_REJECTED"):
+            signer.sign(payload)
+    finally:
+        provision.close()
+        requests.close()
+        if process.is_alive():
+            process.terminate()
+        process.join(10)
+        if process.is_alive():
+            process.kill()
+            process.join(10)
+        process.close()
+
+
+def test_one_shot_signing_service_rejects_unapproved_payload_and_replay():
+    key = Ed25519PrivateKey.generate()
+    payload = b"synthetic approved exact bytes"
+    service = OneShotNativeSigningService(key, sha256(payload).digest())
+    with pytest.raises(ValueError, match="ETR_SIGNING_PAYLOAD_UNAPPROVED"):
+        service.sign(payload + b"changed")
+    with pytest.raises(ValueError, match="ETR_SIGNING_PAYLOAD_INVALID"):
+        service.sign(b"x" * (MAX_SIGNING_PAYLOAD + 1))
+    key.public_key().verify(service.sign(payload), payload)
+    with pytest.raises(ValueError, match="ETR_SIGNING_ALREADY_USED"):
+        service.sign(payload)
+
+
+@pytest.mark.parametrize("failure", ["wrong_key", "malformed", "unavailable"])
+def test_remote_native_signer_fails_closed(failure):
+    key = Ed25519PrivateKey.generate()
+
+    def request(payload):
+        if failure == "unavailable":
+            raise TimeoutError("fixture unavailable")
+        if failure == "malformed":
+            return b"invalid"
+        return Ed25519PrivateKey.generate().sign(payload)
+
+    signer = RemoteNativeIssuerSigner(
+        "fixture", "fixture", "fixture", key.public_key().public_bytes_raw(), request,
+    )
+    with pytest.raises(ValueError, match="ETR_REMOTE_SIGNATURE_REJECTED"):
+        signer.sign(b"synthetic payload")
