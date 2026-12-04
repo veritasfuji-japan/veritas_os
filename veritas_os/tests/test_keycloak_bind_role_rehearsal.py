@@ -2649,6 +2649,25 @@ async def test_keycloak_lab_executor_https_boundary(
                             "relay_port": executor_peer.sockets[0].getsockname()[1],
                         })
                         await deliver("executor", executor_input, {"db:executor", "provider:writer"})
+                        trust_probe = await receive_worker(executor_proc, 90)
+                        assert trust_probe == {
+                            "trust_denials": [
+                                "public_key_replaced", "key_and_policy_replaced",
+                                "pin_changed", "pin_removed", "pin_and_trust_replaced",
+                            ],
+                            "credential_resolutions": 0, "lock_calls": 0,
+                            "consumption_absent": True,
+                        }
+                        assert posts == [] and received_requests == []
+                        async with pool.connection() as conn:
+                            for table in ("bind_authorization_consumptions", "bind_sandbox_dispatch_order"):
+                                cursor = await conn.execute(
+                                    f"SELECT count(*) FROM public.{table} WHERE authorization_id = %s",
+                                    (principal_artifact.authorization_id,),
+                                )
+                                assert await cursor.fetchone() == (0,)
+                        checkpoint_workers("executor_trust_denials")
+                        await send_worker(executor_proc, b"continue\n")
                         # Keep the existing four actual competing UPDATE denials:
                         # two rows for each product lock invocation in the worker.
                         for index in (1, 2):
@@ -2676,11 +2695,12 @@ async def test_keycloak_lab_executor_https_boundary(
                         checkpoint_workers("executor_report")
                         assert set(executor_report) == {
                             "result", "negative_rejected", "replay_rejected", "credential_resolutions",
-                            "lock_calls", "pid_namespace", "mount_namespace", "network_namespace",
+                            "lock_calls", "trust_denials", "pid_namespace", "mount_namespace", "network_namespace",
                         }
                         for field, namespace in (("pid_namespace", "pid"), ("mount_namespace", "mnt"),
                                                  ("network_namespace", "net")):
                             assert executor_report[field] != os.readlink(f"/proc/self/ns/{namespace}")
+                        assert executor_report["trust_denials"] == trust_probe["trust_denials"]
                         assert executor_report["negative_rejected"] is True
                         assert executor_report["replay_rejected"] is True
                         assert executor_report["credential_resolutions"] == 1
@@ -3033,7 +3053,7 @@ async def test_keycloak_lab_executor_https_boundary(
                         assert len({report[field] for report in reports.values()}) == 4
                     assert lifecycle == [
                         "all_ready", "issuer_key_ready", "issuer_trust_pinned", "association_report", "issuer_report",
-                        "executor_lock_1", "executor_lock_2", "executor_report",
+                        "executor_trust_denials", "executor_lock_1", "executor_lock_2", "executor_report",
                         "verifier_confirmation", "verifier_receipt", "reader_verified",
                     ]
                     for name, proc in worker_processes.items():
@@ -3055,6 +3075,11 @@ async def test_keycloak_lab_executor_https_boundary(
                             "issuer_public_key_hex": public_key.hex(),
                             "issuer_public_key_digest": issuer_public_key_digest,
                             "issuer_trust_pin": issuer_pin,
+                            "trust_denials": trust_probe["trust_denials"],
+                            "negative_credential_resolutions": trust_probe["credential_resolutions"],
+                            "negative_lock_calls": trust_probe["lock_calls"],
+                            "negative_consumption_absent": trust_probe["consumption_absent"],
+                            "negative_posts": 0,
                             "deployment_policy_digest": principal_deployment.digest(),
                             "authorization_id": principal_artifact.authorization_id,
                             "confirmation_hash": evidence["confirmation_hash"],

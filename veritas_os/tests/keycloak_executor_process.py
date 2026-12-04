@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import sys
 
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from psycopg_pool import AsyncConnectionPool
 from pydantic import SecretBytes
 
@@ -28,7 +29,8 @@ from veritas_os.policy.promotion_requirement_runtime_risk import (
 )
 from veritas_os.policy.sandbox_pre_effect import SandboxClockReading, SandboxCurrentInputs
 from veritas_os.storage import db
-from veritas_os.tests.keycloak_issuer_process import MAX_INPUT, decode
+from veritas_os.tests.keycloak_issuer_process import MAX_INPUT, KEY_ID, decode, pin_issuer_public_key
+from veritas_os.policy.native_issuer_trust_anchor import issuer_trust_digest
 
 _STAGE = "startup"
 
@@ -160,10 +162,10 @@ async def run(payload):
                     resolve_writer=credential,
                 )
 
-                async def execute(candidate):
-                    return await executor.execute(
+                async def execute(candidate, *, selected_executor=executor, selected_trust=trust):
+                    return await selected_executor.execute(
                         candidate, event_id=payload["event_id"], attempt_id=payload["attempt_id"],
-                        issuance_source_inputs=source, governance_inputs=gov, trust_inputs=trust,
+                        issuance_source_inputs=source, governance_inputs=gov, trust_inputs=selected_trust,
                     )
 
                 mark("negative")
@@ -182,6 +184,56 @@ async def run(payload):
                 assert await PostgresAtomicAuthorizationConsumptionStore().get(
                     artifact["authorization_id"]
                 ) is None
+
+                # Exercise the actual product boundary before the positive
+                # control. The original signed artifact remains unchanged.
+                assert deployment.issuer_trust_pin == issuer_trust_digest(trust)
+                other_key = Ed25519PrivateKey.generate().public_key().public_bytes_raw()
+                assert other_key != trust.authorization_issuer_signature_verifier.trusted_public_keys[KEY_ID]
+                replaced_key = replace(
+                    trust, authorization_issuer_signature_verifier=replace(
+                        trust.authorization_issuer_signature_verifier,
+                        trusted_public_keys={KEY_ID: other_key},
+                    ),
+                )
+                coordinated = pin_issuer_public_key(trust, other_key)
+                assert issuer_trust_digest(coordinated) != deployment.issuer_trust_pin
+                wrong_pin = "0" * 64 if deployment.issuer_trust_pin != "0" * 64 else "1" * 64
+                variants = (
+                    ("public_key_replaced", deployment, replaced_key),
+                    ("key_and_policy_replaced", deployment, coordinated),
+                    ("pin_changed", replace(deployment, issuer_trust_pin=wrong_pin), trust),
+                    ("pin_removed", replace(deployment, issuer_trust_pin=None), trust),
+                    ("pin_and_trust_replaced", replace(
+                        deployment, issuer_trust_pin=issuer_trust_digest(coordinated),
+                    ), coordinated),
+                )
+                trust_denials = []
+                for label, config, candidate_trust in variants:
+                    candidate_executor = KeycloakLabExecutor(
+                        config, trusted_clock=clock, load_current_inputs=load_current,
+                        resolve_writer=credential,
+                    )
+                    try:
+                        await execute(
+                            artifact, selected_executor=candidate_executor,
+                            selected_trust=candidate_trust,
+                        )
+                    except KeycloakLabExecutionError:
+                        pass
+                    else:
+                        raise RuntimeError("trust substitution accepted")
+                    assert resolutions == 0 and lock_calls == 0
+                    assert await PostgresAtomicAuthorizationConsumptionStore().get(
+                        artifact["authorization_id"]
+                    ) is None
+                    trust_denials.append(label)
+                print(json.dumps({
+                    "trust_denials": trust_denials, "credential_resolutions": resolutions,
+                    "lock_calls": lock_calls, "consumption_absent": True,
+                }), flush=True)
+                reply = await asyncio.wait_for(asyncio.to_thread(sys.stdin.readline, 16), 15)
+                assert reply == "continue\n"
 
                 mark("execute")
                 result = await execute(artifact)
@@ -203,6 +255,7 @@ async def run(payload):
     return {
         "result": asdict(result), "negative_rejected": True, "replay_rejected": True,
         "credential_resolutions": resolutions, "lock_calls": lock_calls,
+        "trust_denials": trust_denials,
         "pid_namespace": os.readlink("/proc/self/ns/pid"),
         "mount_namespace": os.readlink("/proc/self/ns/mnt"),
         "network_namespace": os.readlink("/proc/self/ns/net"),

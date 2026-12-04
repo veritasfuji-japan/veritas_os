@@ -951,13 +951,19 @@ jobs:
               "principals": ["association", "issuer", "executor", "verifier"],
               "checkpoints": [
                   "all_ready", "issuer_key_ready", "issuer_trust_pinned", "association_report", "issuer_report",
-                  "executor_lock_1", "executor_lock_2", "executor_report",
+                  "executor_trust_denials", "executor_lock_1", "executor_lock_2", "executor_report",
                   "verifier_confirmation", "verifier_receipt", "reader_verified",
               ],
               "distinct_namespaces": True,
               "stable_running_pids": True,
               "all_finished": True,
               "sign_calls": 1,
+              "trust_denials": ["public_key_replaced", "key_and_policy_replaced",
+                                "pin_changed", "pin_removed", "pin_and_trust_replaced"],
+              "negative_credential_resolutions": 0,
+              "negative_lock_calls": 0,
+              "negative_consumption_absent": True,
+              "negative_posts": 0,
               "governed_posts": 1,
               "recovery_posts": 0,
           }
@@ -994,7 +1000,8 @@ jobs:
               raise SystemExit("E2E association lineage mismatch")
           if evidence["receipt_bundle_hash"] != mandatory["restricted_receipt_bundle_hash"]:
               raise SystemExit("E2E receipt lineage mismatch")
-          print(json.dumps({"workers": 4, "live_checkpoints": 11, "sign_calls": 1,
+          print(json.dumps({"workers": 4, "live_checkpoints": 12, "sign_calls": 1,
+                            "trust_denials": 5, "negative_posts": 0,
                             "governed_posts": 1, "recovery_posts": 0, "all_finished": True}))
           PYTHON
       - name: Remove disposable Keycloak
