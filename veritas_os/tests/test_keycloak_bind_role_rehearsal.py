@@ -2827,67 +2827,162 @@ async def test_keycloak_lab_executor_https_boundary(
                             await conn.execute(sql.SQL("SET ROLE {}").format(
                                 sql.Identifier(roles["verifier"]),
                             ))
-                    # Only read credentials are passed to the recovery routine.
-                    reader_keycloak = {k: v for k, v in keycloak.items() if k != "writer"}
+                    # Fixed read-only bridge proxy. The harness remains trusted
+                    # for transport; no writer credential is delivered to the worker.
+                    from urllib.parse import parse_qs, urlsplit
 
-                    async def reconcile_as_principal():
-                        return await _read_durable_grant(
-                            effect.operation_id, effect.record_hash, reader_keycloak,
-                            lab_deployment=deployment, close_owned_pool=False,
-                        )
+                    read_requests = []
+                    audit_path = f"/admin/realms/{keycloak['realm']}/admin-events"
+                    mapping_path = urlsplit(principal_binding.endpoint_url).path
 
-                    evidence = await run_as("verifier", reconcile_as_principal)
-                    # The helper must not close the independently owned admin pool.
-                    assert await db.get_pool() is pool
-                    async with pool.connection() as owner_conn:
-                        cursor = await owner_conn.execute("SELECT 1")
-                        assert await cursor.fetchone() == (1,)
-                    assert evidence["confirmation_hash"] is not None
-                    assert evidence["recovery_post_requests"] == 0
-
-                    async def publish_as_principal():
-                        bundle = await publish_keycloak_receipts(
-                            effect.operation_id, principal_artifact,
-                            **principal_prepared[1],
-                        )
-                        assert await read_verified_keycloak_receipts(effect.operation_id) == bundle
-                        return bundle
-
-                    # Test first-write receipt admission against genuine
-                    # confirmed lineage before publishing the legitimate bundle.
-                    confirmation = await read_verified_keycloak_confirmation(effect.operation_id)
-                    assert confirmation is not None
-                    confirmed_record = confirmation.record.model_dump(mode="json")
-                    stored_intent = confirmation.intent.model_dump(mode="json")
-                    stored_observation = confirmation.observation.model_dump(mode="json")
-
-                    async def receipt_probe(conn, payload):
+                    async def read_forward(reader, writer):
                         try:
-                            async with conn.transaction():
-                                await receipt_call(conn, payload)
-                        except InsufficientPrivilege as exc:
-                            assert exc.sqlstate == "42501"
-                        cursor = await conn.execute(
-                            "SELECT receipt_bundle FROM public.bind_keycloak_dispatch_intents "
-                            "WHERE operation_id=%s", (effect.operation_id,),
-                        )
-                        return (await cursor.fetchone())[0]
+                            raw = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
+                            request, *lines = raw.decode("ascii").split("\r\n")[:-2]
+                            method, raw_path, _ = request.split(" ")
+                            parsed = urlsplit(raw_path)
+                            headers = {key.lower(): value for key, value in
+                                       (line.split(": ", 1) for line in lines)}
+                            assert method == "GET" and not parsed.netloc and not parsed.scheme
+                            assert headers.get("content-length", "0") == "0"
+                            assert "transfer-encoding" not in headers
+                            if parsed.path == audit_path:
+                                assert headers["authorization"] == "Bearer " + keycloak["audit_reader"]
+                                assert parse_qs(parsed.query) == {
+                                    "resourcePath": [bridge.audit_path], "max": [str(AUDIT_PAGE_LIMIT)],
+                                }
+                            else:
+                                assert parsed.path == mapping_path and not parsed.query
+                                assert headers["authorization"] == "Bearer " + keycloak["reader"]
+                            read_requests.append(parsed.path)
+                            response = await upstream.get(
+                                raw_path, headers={"Authorization": headers["authorization"]},
+                            )
+                            assert response.status_code == 200
+                            body = response.content
+                            writer.write(
+                                f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n"
+                                "Content-Type: application/json\r\nConnection: close\r\n\r\n".encode()
+                                + body
+                            )
+                            await writer.drain()
+                        finally:
+                            writer.close()
+                            await writer.wait_closed()
 
-                    async def receipt_call(conn, payload):
-                        await conn.execute(
-                            "SELECT public.archive_keycloak_receipt_bundle(%s,%s,%s,%s,%s,%s)",
-                            (effect.operation_id, confirmation.record.record_hash,
-                             Jsonb(confirmed_record), Jsonb(payload), Jsonb(stored_intent),
-                             Jsonb(stored_observation)),
+                    verifier_peer = await asyncio.start_server(read_forward, gateway, 0)
+                    verifier_name = f"kc-verifier-{uuid4().hex}"
+                    verifier_proc = None
+                    verifier_env = {**worker_env, "PGUSER": roles["verifier"]}
+                    try:
+                        subprocess.run([
+                            "docker", "create", "-i", "--name", verifier_name,
+                            "--network", "bridge", "--add-host", "host.docker.internal:host-gateway",
+                            "--user", "65534:65534", "--read-only", "--cap-drop", "ALL",
+                            "--security-opt", "no-new-privileges:true", "--pids-limit", "64",
+                            "--memory", "512m",
+                            *[arg for key, value in verifier_env.items() for arg in ("--env", f"{key}={value}")],
+                            "--entrypoint", "python3", worker_image, "-m",
+                            "veritas_os.tests.keycloak_verifier_process",
+                        ], check=True, capture_output=True, timeout=30)
+                        verifier_info = json.loads(subprocess.check_output(
+                            ["docker", "inspect", verifier_name], text=True, timeout=10,
+                        ))[0]
+                        cfg = verifier_info["HostConfig"]
+                        assert not cfg["Privileged"] and cfg["ReadonlyRootfs"]
+                        assert cfg["CapDrop"] == ["ALL"] and not cfg["Binds"] and not verifier_info["Mounts"]
+                        assert cfg["PidMode"] != "host" and cfg["NetworkMode"] == "bridge"
+                        assert not cfg["PortBindings"]
+                        verify_probe_environment(
+                            dict(entry.split("=", 1) for entry in verifier_info["Config"]["Env"]),
+                            verifier_env, worker_defaults, worker_forbidden,
                         )
+                        verifier_input = json.dumps({
+                            "password": passwords["verifier"], "reader_token": keycloak["reader"],
+                            "audit_token": keycloak["audit_reader"], "operation_id": effect.operation_id,
+                            "reservation_hash": effect.record_hash, "deployment": encode(deployment),
+                            "anchors": encode(principal_prepared[1]),
+                            "artifact": principal_artifact.model_dump(mode="json"),
+                            "read_port": verifier_peer.sockets[0].getsockname()[1],
+                        })
+                        for label, secret in worker_forbidden.items():
+                            if label not in ("db:verifier", "provider:reader", "provider:audit_reader"):
+                                assert secret not in verifier_input
+                        verifier_proc = await asyncio.create_subprocess_exec(
+                            "docker", "start", "-a", "-i", verifier_name,
+                            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.DEVNULL,
+                        )
+                        verifier_proc.stdin.write(verifier_input.encode() + b"\n")
+                        await verifier_proc.stdin.drain()
+                        checkpoint = json.loads(await asyncio.wait_for(verifier_proc.stdout.readline(), timeout=90))
+                        assert set(checkpoint) == {"confirmation_hash"}, (
+                            "isolated verifier checkpoint failed: " + str(checkpoint.get("stage"))
+                        )
+                        assert checkpoint["confirmation_hash"] is not None
+                        assert await db.get_pool() is pool
+                        # Test first-write receipt admission against genuine
+                        # confirmed lineage before publishing the legitimate bundle.
+                        confirmation = await read_verified_keycloak_confirmation(effect.operation_id)
+                        assert confirmation is not None
+                        confirmed_record = confirmation.record.model_dump(mode="json")
+                        stored_intent = confirmation.intent.model_dump(mode="json")
+                        stored_observation = confirmation.observation.model_dump(mode="json")
 
-                    async with await principal_connection("reader") as conn:
-                        async with conn.transaction(force_rollback=True):
-                            reader_boundary["malformed_receipt_accepted"] = await receipt_probe(conn, {}) == {}
-                    assert await read_verified_keycloak_receipts(effect.operation_id) is None
-                    bundle = await run_as("verifier", publish_as_principal)
-                    assert await run_as("verifier", publish_as_principal) == bundle
+                        async def receipt_probe(conn, payload):
+                            try:
+                                async with conn.transaction():
+                                    await receipt_call(conn, payload)
+                            except InsufficientPrivilege as exc:
+                                assert exc.sqlstate == "42501"
+                            cursor = await conn.execute(
+                                "SELECT receipt_bundle FROM public.bind_keycloak_dispatch_intents "
+                                "WHERE operation_id=%s", (effect.operation_id,),
+                            )
+                            return (await cursor.fetchone())[0]
+
+                        async def receipt_call(conn, payload):
+                            await conn.execute(
+                                "SELECT public.archive_keycloak_receipt_bundle(%s,%s,%s,%s,%s,%s)",
+                                (effect.operation_id, confirmation.record.record_hash,
+                                 Jsonb(confirmed_record), Jsonb(payload), Jsonb(stored_intent),
+                                 Jsonb(stored_observation)),
+                            )
+
+                        async with await principal_connection("reader") as conn:
+                            async with conn.transaction(force_rollback=True):
+                                reader_boundary["malformed_receipt_accepted"] = await receipt_probe(conn, {}) == {}
+                        assert await read_verified_keycloak_receipts(effect.operation_id) is None
+                        verifier_proc.stdin.write(b"continue\n")
+                        await verifier_proc.stdin.drain()
+                        evidence = json.loads(await asyncio.wait_for(verifier_proc.stdout.readline(), timeout=90))
+                        await asyncio.wait_for(verifier_proc.wait(), timeout=15)
+                        assert verifier_proc.returncode == 0, (
+                            "isolated verifier failed: " + str(evidence.get("stage"))
+                        )
+                        assert evidence["confirmation_hash"] == checkpoint["confirmation_hash"]
+                        assert evidence["negative_mapping_rejected"] is True
+                        assert evidence["repeat_confirmation_rejected"] is True
+                        assert evidence["receipt_idempotent"] is True
+                        assert evidence["get_requests"] == len(read_requests) == 5
+                        assert evidence["recovery_post_requests"] == 0
+                        for field, namespace in (("pid_namespace", "pid"), ("mount_namespace", "mnt"),
+                                                 ("network_namespace", "net")):
+                            assert evidence[field] != os.readlink(f"/proc/self/ns/{namespace}")
+                        bundle = await run_as("reader", lambda: read_verified_keycloak_receipts(effect.operation_id))
+                        assert bundle is not None and bundle.bundle_hash == evidence["receipt_bundle_hash"]
+                    finally:
+                        verifier_peer.close()
+                        await verifier_peer.wait_closed()
+                        if verifier_proc is not None and verifier_proc.returncode is None:
+                            verifier_proc.kill()
+                            await verifier_proc.wait()
+                        subprocess.run(
+                            ["docker", "rm", "-f", verifier_name],
+                            capture_output=True, timeout=15, check=True,
+                        )
                     assert bundle.bundle_hash
+                    assert confirmation.record.reconciliation_evidence_hash == evidence["confirmation_hash"]
                     async with await principal_connection("reader") as conn:
                         async with conn.transaction(force_rollback=True):
                             reader_boundary["receipt_replacement_accepted"] = (
@@ -2898,6 +2993,25 @@ async def test_keycloak_lab_executor_https_boundary(
                     reader_boundary["positive_control_verified"] = True
                     directory = os.getenv("VERITAS_KEYCLOAK_WORKER_EVIDENCE_DIR")
                     if directory:
+                        verifier_path = Path(directory) / "isolated_verifier.json"
+                        verifier_path.parent.mkdir(parents=True, exist_ok=True)
+                        verifier_path.write_text(json.dumps({
+                            "tested_sha": subprocess.check_output(
+                                ["git", "rev-parse", "HEAD"], text=True,
+                            ).strip(),
+                            "scope": "trusted_disposable_get_proxy",
+                            "confirmation_hash": evidence["confirmation_hash"],
+                            "receipt_bundle_hash": bundle.bundle_hash,
+                            "get_requests": evidence["get_requests"],
+                            "recovery_posts": evidence["recovery_post_requests"],
+                            "governed_posts": len(posts),
+                            "negative_mapping_rejected": evidence["negative_mapping_rejected"],
+                            "repeat_confirmation_rejected": evidence["repeat_confirmation_rejected"],
+                            "receipt_idempotent": evidence["receipt_idempotent"],
+                            "reader_verified_receipt": True,
+                            "restricted_db_identity": True,
+                            "isolated_namespaces": True,
+                        }, indent=2) + "\n", encoding="utf-8")
                         path = Path(directory) / "reader_boundary_counterexamples.json"
                         path.parent.mkdir(parents=True, exist_ok=True)
                         path.write_text(json.dumps({
