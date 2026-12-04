@@ -27,6 +27,7 @@ from veritas_os.policy.bind_effect_reconciliation import (
 )
 from veritas_os.policy.keycloak_dispatch_reservation import (
     get_keycloak_dispatch_intent,
+    reserve_and_commit_keycloak_dispatch,
     reserve_keycloak_dispatch,
 )
 from veritas_os.policy.keycloak_reconciliation import (
@@ -686,7 +687,10 @@ async def _dispatch_for_process_crash(attempts, writer_token, send, ready):
     consumptions = PostgresAtomicAuthorizationConsumptionStore()
     for attempt in attempts:
         assert await consumptions.consume_once(attempt["consumption"])
-    results = await asyncio.gather(*(reserve_keycloak_dispatch(**attempt) for attempt in attempts))
+    # The crash fixture must obey the production ordering boundary before
+    # sending a POST. A reservation alone does not authorize dispatch.
+    reserve = reserve_and_commit_keycloak_dispatch if send else reserve_keycloak_dispatch
+    results = await asyncio.gather(*(reserve(**attempt) for attempt in attempts))
     winner, = (record for record in results if record is not None)
     assert winner.state == execution.EffectExecutionState.EFFECT_UNKNOWN
 
@@ -1037,6 +1041,25 @@ def test_keycloak_durable_reservation_recovers_using_only_read_operations(
     ]
     operation_id, record_hash = _kill_dispatch_worker(attempts, keycloak["writer"], send)
     row = asyncio.run(_check_dispatch_claims_after_crash(attempts, operation_id, record_hash))
+
+    async def check_durable_order():
+        from veritas_os.storage.db import get_pool
+
+        try:
+            pool = await get_pool()
+            async with pool.connection() as conn:
+                cursor = await conn.execute(
+                    "SELECT resolution FROM public.bind_sandbox_dispatch_order WHERE authorization_id=%s",
+                    (row.authorization_id,),
+                )
+                expected = (
+                    "KEYCLOAK_DISPATCH_ALREADY_COMMITTED" if send else "KEYCLOAK_RESERVED"
+                )
+                assert await cursor.fetchone() == (expected,)
+        finally:
+            await close_pool()
+
+    asyncio.run(check_durable_order())
     original, = [a for a in attempts if a["consumption"].consumption_id == row.consumption_id]
     replacement, = [a for a in attempts if a is not original]
 
