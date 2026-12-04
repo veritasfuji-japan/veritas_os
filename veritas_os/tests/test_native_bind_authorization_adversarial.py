@@ -8,12 +8,14 @@ from pathlib import Path
 
 import pytest
 from jsonschema import Draft202012Validator
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from veritas_os.policy import native_bind_authorization as module
 from veritas_os.tests.test_native_bind_authorization import (
     issued as issued_fixture,
     api_risk_source as source_fixture,
     _setup,
+    _resign,
 )
 
 pytestmark = pytest.mark.slow
@@ -156,3 +158,119 @@ def test_quorum_contract_cannot_reach_authorization(issued):
             contract,
             inputs["source_inputs"].expected_verified_at,
         )
+
+
+@pytest.mark.parametrize(
+    "change,reason",
+    [
+        ("unknown_key", "LABA_SIGNATURE_INVALID"),
+        ("same_id_wrong_signature", "LABA_SIGNATURE_INVALID"),
+        ("public_key_only", "LABA_SIGNATURE_INVALID"),
+        ("identity_only", "LABA_SIGNER_IDENTITY_UNAPPROVED"),
+        ("role_only", "LABA_SIGNER_ROLE_UNAPPROVED"),
+        ("verifier_policy_only", "LABA_VERIFIER_POLICY_MISMATCH"),
+        ("missing_key", "LABA_SIGNATURE_INVALID"),
+    ],
+)
+def test_issuer_trust_partial_substitution_rejected(issued, change, reason):
+    """Actual v2 verifier; original source, governance and approval stay fixed."""
+    artifact, inputs, signer, *_ = issued
+    trust = inputs["trust_inputs"]
+    verifier = trust.authorization_issuer_signature_verifier
+    policy = trust.authorization_issuer_verifier_policy
+    replacement = replace(signer, private_key=Ed25519PrivateKey.generate())
+    assert replacement.private_key.public_key().public_bytes_raw() != (
+        signer.private_key.public_key().public_bytes_raw()
+    )
+    raw = artifact.model_dump(mode="json")
+    assert module.verify_native_bind_authorization(raw, **inputs) == artifact
+
+    if change == "unknown_key":
+        replacement = replace(replacement, key_id="unregistered-fixture-key")
+        raw["authorization_issuer_signer"]["key_id"] = replacement.key_id
+        raw = _resign(raw, replacement)
+    elif change == "same_id_wrong_signature":
+        raw = _resign(raw, replacement)
+    elif change == "public_key_only":
+        verifier = replace(verifier, trusted_public_keys={
+            signer.key_id: replacement.private_key.public_key().public_bytes_raw(),
+        })
+    elif change == "identity_only":
+        verifier = replace(verifier, trusted_identities={
+            signer.key_id: "service:unapproved-fixture-issuer",
+        })
+    elif change == "role_only":
+        verifier = replace(verifier, trusted_roles={
+            signer.key_id: "unapproved-fixture-role",
+        })
+    elif change == "verifier_policy_only":
+        policy = replace(policy, approved_verifiers=[
+            replace(policy.approved_verifiers[0], verifier_policy_hash="0" * 64),
+        ])
+    else:
+        assert change == "missing_key"
+        verifier = replace(verifier, trusted_public_keys={})
+
+    modified = replace(
+        trust,
+        authorization_issuer_signature_verifier=verifier,
+        authorization_issuer_verifier_policy=policy,
+    )
+    with pytest.raises(ValueError, match=reason):
+        module.verify_native_bind_authorization(
+            raw, **{**inputs, "trust_inputs": modified},
+        )
+    assert module.verify_native_bind_authorization(artifact, **inputs) == artifact
+
+
+def test_issuer_trust_coordinated_replacement_characterization(issued):
+    """Document the API trust-input assumption, not an authorization bypass.
+
+    The caller supplying deployment trust can replace the issuer key and its
+    matching approved verifier hash. A genuine upstream GO remains required.
+    No consumption, credential resolution, dispatch or external effect occurs.
+    """
+    original, inputs, signer, risk, decision, start, end = issued
+    trust = inputs["trust_inputs"]
+    verifier = trust.authorization_issuer_signature_verifier
+    policy = trust.authorization_issuer_verifier_policy
+    replacement = replace(signer, private_key=Ed25519PrivateKey.generate())
+    public_key = replacement.private_key.public_key().public_bytes_raw()
+    assert public_key != verifier.trusted_public_keys[signer.key_id]
+    substituted = replace(verifier, trusted_public_keys={signer.key_id: public_key})
+    assert substituted.policy_hash() != verifier.policy_hash()
+    coordinated = replace(
+        trust,
+        authorization_issuer_signature_verifier=substituted,
+        authorization_issuer_verifier_policy=replace(
+            policy, approved_verifiers=[
+                replace(policy.approved_verifiers[0],
+                        verifier_policy_hash=substituted.policy_hash()),
+            ],
+        ),
+    )
+    replaced_inputs = {**inputs, "trust_inputs": coordinated}
+    # Positive control and unchanged independent upstream anchors.
+    assert module.verify_native_bind_authorization(original, **inputs) == original
+    for field in ("source_inputs", "governance_inputs"):
+        assert replaced_inputs[field] is inputs[field]
+    assert coordinated.authorizer_signature_verifier is trust.authorizer_signature_verifier
+    assert coordinated.authorization_issuer_signer_policy is trust.authorization_issuer_signer_policy
+
+    alternative = module.issue_native_bind_authorization(
+        risk, decision, start, end, **replaced_inputs,
+        authorization_issuer_signer=replacement,
+    )
+    assert alternative.authorization_id != original.authorization_id
+    assert alternative.authorization_issuer_signer == original.authorization_issuer_signer
+    assert alternative.execution_intent == original.execution_intent
+    assert module.verify_native_bind_authorization(alternative, **replaced_inputs) == alternative
+    assert alternative.authorization_consumption_state == "NOT_CONSUMED"
+    assert alternative.external_effect_occurred is False
+    # The original deployment trust rejects the replacement, and vice versa.
+    with pytest.raises(ValueError, match="LABA_SIGNATURE_INVALID"):
+        module.verify_native_bind_authorization(alternative, **inputs)
+    with pytest.raises(ValueError, match="LABA_SIGNATURE_INVALID"):
+        module.verify_native_bind_authorization(original, **replaced_inputs)
+    # This acceptance under coordinated replacement is the current trust model,
+    # not a security pass. ETR-02 must introduce independently anchored inputs.
