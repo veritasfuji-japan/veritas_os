@@ -58,10 +58,19 @@ class KeycloakLabDeployment:
     writer_scope: str
     require_proposal_association: bool = False
     require_issuance_claim: bool = False
+    issuer_trust_pin: str | None = None
 
     def __post_init__(self) -> None:
         if (
-            type(self.require_issuance_claim) is not bool
+            (
+                self.issuer_trust_pin is not None
+                and (
+                    type(self.issuer_trust_pin) is not str
+                    or not _DIGEST.fullmatch(self.issuer_trust_pin)
+                    or self.require_issuance_claim is not True
+                )
+            )
+            or type(self.require_issuance_claim) is not bool
             or (self.require_issuance_claim and not self.require_proposal_association)
             or type(self.require_proposal_association) is not bool
             or type(self.target) is not KeycloakRoleGrantTarget
@@ -100,6 +109,8 @@ class KeycloakLabDeployment:
     def digest(self) -> str:
         """Bind the local TLS peer, target and distinct credential identities."""
         policy = asdict(self)
+        if self.issuer_trust_pin is None:
+            del policy["issuer_trust_pin"]
         if not self.require_issuance_claim:
             del policy["require_issuance_claim"]
         # Preserve historical lab digests; the new profile is explicitly bound.

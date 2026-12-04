@@ -38,6 +38,7 @@ from veritas_os.policy.live_adapter_bind_authorization_contracts import (
     BindAuthorizationTrustInputs,
     RealBindAuthorizationGovernanceInputs,
 )
+from veritas_os.policy.native_issuer_trust_anchor import require_pinned_issuer_trust
 from veritas_os.policy.native_bind_authorization import NativeAuthorizationSourceInputs
 from veritas_os.policy.native_bind_authorization_consumption import (
     NativeAuthorizationConsumptionError,
@@ -171,6 +172,10 @@ class KeycloakLabExecutor:
             proof_scope=KEYCLOAK_LAB_SCOPE,
         )
         deployment = self._deployment
+        if deployment.issuer_trust_pin is not None:
+            trust_inputs = require_pinned_issuer_trust(
+                trust_inputs, expected_digest=deployment.issuer_trust_pin,
+            )
         request = dict(
             target=deployment.target,
             event_id=event_id,
@@ -212,6 +217,10 @@ class KeycloakLabExecutor:
             or current.source.required_credential_scope != deployment.writer_scope
         ):
             raise KeycloakLabExecutionError("KGR_LAB_CREDENTIAL_SCOPE_MISMATCH")
+        if deployment.issuer_trust_pin is not None:
+            trust_inputs = require_pinned_issuer_trust(
+                trust_inputs, expected_digest=deployment.issuer_trust_pin,
+            )
         consumed = await consume_native_bind_authorization(
             authorization,
             issuance_source_inputs=issuance_source_inputs,
@@ -234,6 +243,10 @@ class KeycloakLabExecutor:
             raise KeycloakLabExecutionError("KGR_LAB_CREDENTIAL_INVALID")
 
         def recheck() -> None:
+            if deployment.issuer_trust_pin is not None:
+                require_pinned_issuer_trust(
+                    trust_inputs, expected_digest=deployment.issuer_trust_pin,
+                )
             started = self._clock()
             _window(started, verified)
             fresh = self._load_current_inputs(started.now)
