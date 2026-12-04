@@ -5,12 +5,16 @@ This primitive does not establish independent administration by itself.
 """
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import asdict, replace
 from hmac import compare_digest
 import re
 
 from veritas_os.policy.live_adapter_bind_authorization_contracts import (
+    ApprovedBindAuthorizationVerifier,
+    BindAuthorizationSignerPolicy,
     BindAuthorizationTrustInputs,
+    BindAuthorizationVerifierPolicy,
     LiveAdapterBindAuthorizationError,
 )
 from veritas_os.policy.live_adapter_bind_authorization_signing import (
@@ -38,7 +42,14 @@ def issuer_trust_digest(trust: BindAuthorizationTrustInputs) -> str:
         raise LiveAdapterBindAuthorizationError("ETR_ISSUER_TRUST_INVALID")
     signer = trust.authorization_issuer_signer_policy
     policy = trust.authorization_issuer_verifier_policy
-    if signer.purpose != "authorization_issuer" or not policy.approved_verifiers:
+    if (
+        type(signer) is not BindAuthorizationSignerPolicy
+        or type(policy) is not BindAuthorizationVerifierPolicy
+        or signer.purpose != "authorization_issuer"
+        or not policy.approved_verifiers
+        or any(type(entry) is not ApprovedBindAuthorizationVerifier
+               for entry in policy.approved_verifiers)
+    ):
         raise LiveAdapterBindAuthorizationError("ETR_ISSUER_TRUST_INVALID")
     return sha256_of_canonical_json({
         "domain": "veritas.native-issuer-trust-anchor/v1",
@@ -61,14 +72,14 @@ def require_pinned_issuer_trust(
         r"[0-9a-f]{64}", expected_digest
     ):
         raise LiveAdapterBindAuthorizationError("ETR_ISSUER_PIN_REQUIRED")
-    from copy import deepcopy
-
     # Do not invoke arbitrary verifier copy hooks. Only the concrete supported
     # backend is accepted on this opt-in path.
     if type(trust.authorization_issuer_signature_verifier) is not (
         TrustedEd25519BindAuthorizationVerifier
     ):
         raise LiveAdapterBindAuthorizationError("ETR_ISSUER_TRUST_INVALID")
+    # Validate concrete policy types before copying, not only after hashing.
+    issuer_trust_digest(trust)
     snapshot = replace(
         trust,
         authorization_issuer_signature_verifier=deepcopy(
@@ -84,3 +95,15 @@ def require_pinned_issuer_trust(
     if not compare_digest(issuer_trust_digest(snapshot), expected_digest):
         raise LiveAdapterBindAuthorizationError("ETR_ISSUER_PIN_MISMATCH")
     return snapshot
+
+
+def recheck_pinned_issuer_trust(
+    snapshot: BindAuthorizationTrustInputs, *, expected_digest: str,
+) -> BindAuthorizationTrustInputs:
+    """Revalidate and detach the snapshot immediately before a trusted use.
+
+    The snapshot contains mutable collections. Callers must use this returned
+    copy without exposing it to untrusted code and must not treat a previous
+    successful pin check as a permanent authorization.
+    """
+    return require_pinned_issuer_trust(snapshot, expected_digest=expected_digest)
