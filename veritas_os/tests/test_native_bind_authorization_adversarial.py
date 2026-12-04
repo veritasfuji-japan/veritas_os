@@ -13,6 +13,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from veritas_os.policy import native_bind_authorization as module
 from veritas_os.policy.native_issuer_trust_anchor import (
     issuer_trust_digest, require_pinned_issuer_trust,
+    recheck_pinned_issuer_trust,
 )
 from veritas_os.tests.test_native_bind_authorization import (
     issued as issued_fixture,
@@ -339,3 +340,37 @@ def test_pinned_issuer_snapshot_is_detached(issued):
         original, **{**inputs, "trust_inputs": pinned},
     ) == original
     assert signer.key_id in pinned.authorization_issuer_signature_verifier.trusted_public_keys
+
+
+@pytest.mark.parametrize("field", [
+    "authorization_issuer_signer_policy",
+    "authorization_issuer_verifier_policy",
+])
+def test_issuer_pin_refuses_nonconcrete_policy(issued, field):
+    _, inputs, *_ = issued
+    trust = inputs["trust_inputs"]
+    pin = issuer_trust_digest(trust)
+    original_policy = getattr(trust, field)
+
+    class UnexpectedPolicy(type(original_policy)):
+        def __deepcopy__(self, memo):
+            pytest.fail("unapproved policy must not reach deepcopy")
+
+    unexpected = UnexpectedPolicy(**vars(original_policy))
+    changed = replace(trust, **{field: unexpected})
+    with pytest.raises(ValueError, match="ETR_ISSUER_TRUST_INVALID"):
+        require_pinned_issuer_trust(changed, expected_digest=pin)
+
+
+def test_issuer_pin_recheck_rejects_snapshot_mutation(issued):
+    _, inputs, signer, *_ = issued
+    trust = inputs["trust_inputs"]
+    pin = issuer_trust_digest(trust)
+    snapshot = require_pinned_issuer_trust(trust, expected_digest=pin)
+    fresh = recheck_pinned_issuer_trust(snapshot, expected_digest=pin)
+    snapshot.authorization_issuer_signature_verifier.trusted_public_keys[
+        signer.key_id
+    ] = Ed25519PrivateKey.generate().public_key().public_bytes_raw()
+    with pytest.raises(ValueError, match="ETR_ISSUER_PIN_MISMATCH"):
+        recheck_pinned_issuer_trust(snapshot, expected_digest=pin)
+    assert issuer_trust_digest(fresh) == pin
