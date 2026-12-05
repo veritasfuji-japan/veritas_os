@@ -35,12 +35,16 @@ from veritas_os.policy.keycloak_issuance_claim import (
 )
 from veritas_os.policy.keycloak_role_grant_binding import KeycloakLabDeployment, KeycloakRoleGrantTarget
 from veritas_os.policy.live_adapter_bind_authorization_contracts import (
+    LiveAdapterBindAuthorizationError,
     ApprovedBindAuthorizationVerifier, BindAuthorizationSignerPolicy,
     BindAuthorizationTrustInputs, BindAuthorizationVerifierPolicy,
     RealBindAuthorizationGovernanceInputs,
 )
 from veritas_os.policy.live_adapter_bind_authorization_signing import TrustedEd25519BindAuthorizationVerifier
-from veritas_os.policy.native_bind_authorization import NativeAuthorizationSourceInputs
+from veritas_os.policy.native_bind_authorization import NativeAuthorizationSourceInputs, issue_native_bind_authorization, verify_native_bind_authorization
+from veritas_os.policy.native_issuer_trust_anchor import issuer_trust_digest
+from veritas_os.policy.keycloak_proposal_association import KeycloakProposalAssociationError
+from veritas_os.policy.keycloak_role_grant_binding import build_keycloak_role_grant_binding
 from veritas_os.policy.promotion_requirement_final_rechecks import PromotionRequirementFinalRecheckPacket
 from veritas_os.policy.promotion_requirement_runtime_risk import PromotionRequirementRuntimeRiskPacket
 from veritas_os.storage import db
@@ -218,12 +222,12 @@ async def run(payload, signer):
         original = db.get_pool
         db.get_pool = restricted_pool
         try:
-            async def issue():
+            async def issue(*, config=deployment, selected_trust=trust, selected_signer=signer):
                 return await issue_associated_keycloak_authorization(
                     risk, payload["decision"], begin, end,
                     event_id=payload["event_id"],
-                    attempt_id=payload["attempt_id"], deployment=deployment,
-                    **anchors, authorization_issuer_signer=signer,
+                    attempt_id=payload["attempt_id"], deployment=config,
+                    **{**anchors, "trust_inputs": selected_trust}, authorization_issuer_signer=selected_signer,
                 )
 
             mark("preflight_source")
@@ -232,6 +236,62 @@ async def run(payload, signer):
             _verified_source(risk, anchors["source_inputs"], anchors["governance_inputs"])
             mark("preflight_issuer")
             _approved_issuer_binding(signer, trust, anchors["governance_inputs"].verification_now)
+            mark("trust_negative")
+            assert deployment.issuer_trust_pin == issuer_trust_digest(trust)
+            alternate = LocalSigner(Ed25519PrivateKey.generate())
+            alternate_trust = pin_issuer_public_key(
+                trust, alternate.private_key.public_key().public_bytes_raw(),
+            )
+            alternate_pin = issuer_trust_digest(alternate_trust)
+            assert alternate_pin != deployment.issuer_trust_pin
+            wrong_pin = "0" * 64 if deployment.issuer_trust_pin != "0" * 64 else "1" * 64
+            binding = build_keycloak_role_grant_binding(
+                target=deployment.target, event_id=payload["event_id"],
+                attempt_id=payload["attempt_id"], deployment_policy_digest=deployment.digest(),
+            )
+            variants = (
+                ("alternate_key_and_policy", deployment, alternate_trust, alternate,
+                 LiveAdapterBindAuthorizationError, "ETR_ISSUER_PIN_MISMATCH"),
+                ("pin_changed", replace(deployment, issuer_trust_pin=wrong_pin), trust, signer,
+                 LiveAdapterBindAuthorizationError, "ETR_ISSUER_PIN_MISMATCH"),
+                ("pin_removed", replace(deployment, issuer_trust_pin=None), trust, signer,
+                 KeycloakProposalAssociationError, "KPA_ASSOCIATION_MISMATCH"),
+                ("pin_and_trust_replaced", replace(deployment, issuer_trust_pin=alternate_pin),
+                 alternate_trust, alternate, KeycloakProposalAssociationError, "KPA_ASSOCIATION_MISMATCH"),
+            )
+            trust_denials = {}
+            for label, config, selected_trust, selected_signer, error, code in variants:
+                try:
+                    await issue(config=config, selected_trust=selected_trust, selected_signer=selected_signer)
+                except error as exc:
+                    assert str(exc) == code
+                else:
+                    raise RuntimeError("issuer trust substitution accepted")
+                assert signer.calls == alternate.calls == 0
+                async with pool.connection() as conn:
+                    cursor = await conn.execute(
+                        "SELECT count(*) FROM public.bind_keycloak_issuance_claims WHERE business_event_key = %s",
+                        (binding.business_event_key,),
+                    )
+                    assert await cursor.fetchone() == (0,)
+                trust_denials[label] = code
+            # Native signing alone is not a durable Keycloak issuance.
+            alternate_artifact = issue_native_bind_authorization(
+                risk, payload["decision"], begin, end,
+                **{**anchors, "trust_inputs": alternate_trust},
+                authorization_issuer_signer=alternate,
+            )
+            assert alternate.calls == 1 and signer.calls == 0
+            assert verify_native_bind_authorization(
+                alternate_artifact, **{**anchors, "trust_inputs": alternate_trust},
+            ) == alternate_artifact
+            print(json.dumps({
+                "issuer_trust_denials": trust_denials, "governed_sign_calls": signer.calls,
+                "alternate_artifact": alternate_artifact.model_dump(mode="json"),
+                "alternate_public_key": alternate.private_key.public_key().public_bytes_raw().hex(),
+            }), flush=True)
+            assert await asyncio.wait_for(asyncio.to_thread(sys.stdin.readline, 16), 30) == "continue\n"
+
             mark("issue")
             artifact = await issue()
             assert signer.calls == 1
@@ -259,6 +319,7 @@ async def run(payload, signer):
     mark("report")
     return {
         "artifact": artifact.model_dump(mode="json"),
+        "issuer_trust_denials": trust_denials,
         "sign_calls": signer.calls, "duplicate_rejected": True, "denials": denials,
         "pid_namespace": os.readlink("/proc/self/ns/pid"),
         "mount_namespace": os.readlink("/proc/self/ns/mnt"),

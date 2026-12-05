@@ -2476,6 +2476,34 @@ async def test_keycloak_lab_executor_https_boundary(
                         "decision": signed_decision, "begin": begin.isoformat(), "end": end_at.isoformat(),
                     })
                     await deliver("issuer", issuer_input, {"db:issuer"})
+                    issuer_probe = await receive_worker(issuer_proc)
+                    assert set(issuer_probe) == {
+                        "issuer_trust_denials", "governed_sign_calls",
+                        "alternate_artifact", "alternate_public_key",
+                    }
+                    assert issuer_probe["issuer_trust_denials"] == {
+                        "alternate_key_and_policy": "ETR_ISSUER_PIN_MISMATCH",
+                        "pin_changed": "ETR_ISSUER_PIN_MISMATCH",
+                        "pin_removed": "KPA_ASSOCIATION_MISMATCH",
+                        "pin_and_trust_replaced": "KPA_ASSOCIATION_MISMATCH",
+                    }
+                    assert issuer_probe["governed_sign_calls"] == 0
+                    alternate_public_key = bytes.fromhex(issuer_probe["alternate_public_key"])
+                    assert len(alternate_public_key) == 32 and alternate_public_key != public_key
+                    alternate_trust = pin_issuer_public_key(anchors["trust_inputs"], alternate_public_key)
+                    alternate_artifact = verify_native_bind_authorization(
+                        issuer_probe["alternate_artifact"], **{**anchors, "trust_inputs": alternate_trust},
+                    )
+                    assert issuer_trust_digest(alternate_trust) != issuer_pin
+                    async with pool.connection() as conn:
+                        cursor = await conn.execute(
+                            "SELECT count(*) FROM public.bind_keycloak_issuance_claims WHERE business_event_key = %s",
+                            (principal_association.business_event_key,),
+                        )
+                        assert await cursor.fetchone() == (0,)
+                    assert posts == [] and received_requests == []
+                    checkpoint_workers("issuer_trust_denials")
+                    await send_worker(issuer_proc, b"continue\n")
                     issuer_report = await receive_worker(issuer_proc)
                     if "error" in issuer_report:
                         # The worker emits only fixed metadata on failure.
@@ -2527,12 +2555,13 @@ async def test_keycloak_lab_executor_https_boundary(
                         )
                     checkpoint_workers("issuer_report")
                     assert set(issuer_report) == {
-                        "artifact", "sign_calls", "duplicate_rejected", "denials",
+                        "artifact", "sign_calls", "duplicate_rejected", "denials", "issuer_trust_denials",
                         "pid_namespace", "mount_namespace", "network_namespace",
                     }
                     for field, namespace in (("pid_namespace", "pid"), ("mount_namespace", "mnt"),
                                              ("network_namespace", "net")):
                         assert issuer_report[field] != os.readlink(f"/proc/self/ns/{namespace}")
+                    assert issuer_report["issuer_trust_denials"] == issuer_probe["issuer_trust_denials"]
                     assert issuer_report["sign_calls"] == 1
                     assert issuer_report["duplicate_rejected"] is True
                     assert issuer_report["denials"] == ["associate", "consume", "reserve", "confirm", "receipt"]
@@ -2647,10 +2676,16 @@ async def test_keycloak_lab_executor_https_boundary(
                             "anchors": encode(principal_prepared[1]),
                             "artifact": principal_artifact.model_dump(mode="json"),
                             "relay_port": executor_peer.sockets[0].getsockname()[1],
+                            "alternate_artifact": alternate_artifact.model_dump(mode="json"),
+                            "alternate_public_key": alternate_public_key.hex(),
                         })
                         await deliver("executor", executor_input, {"db:executor", "provider:writer"})
                         trust_probe = await receive_worker(executor_proc, 90)
                         assert trust_probe == {
+                            "alternate_denials": [
+                                "alternate_original_trust", "alternate_replaced_trust",
+                                "alternate_replaced_pin_and_trust", "alternate_removed_pin",
+                            ],
                             "trust_denials": [
                                 "public_key_replaced", "key_and_policy_replaced",
                                 "pin_changed", "pin_removed", "pin_and_trust_replaced",
@@ -2664,6 +2699,11 @@ async def test_keycloak_lab_executor_https_boundary(
                                 cursor = await conn.execute(
                                     f"SELECT count(*) FROM public.{table} WHERE authorization_id = %s",
                                     (principal_artifact.authorization_id,),
+                                )
+                                assert await cursor.fetchone() == (0,)
+                                cursor = await conn.execute(
+                                    f"SELECT count(*) FROM public.{table} WHERE authorization_id = %s",
+                                    (alternate_artifact.authorization_id,),
                                 )
                                 assert await cursor.fetchone() == (0,)
                         checkpoint_workers("executor_trust_denials")
@@ -2695,12 +2735,13 @@ async def test_keycloak_lab_executor_https_boundary(
                         checkpoint_workers("executor_report")
                         assert set(executor_report) == {
                             "result", "negative_rejected", "replay_rejected", "credential_resolutions",
-                            "lock_calls", "trust_denials", "pid_namespace", "mount_namespace", "network_namespace",
+                            "lock_calls", "trust_denials", "alternate_denials", "pid_namespace", "mount_namespace", "network_namespace",
                         }
                         for field, namespace in (("pid_namespace", "pid"), ("mount_namespace", "mnt"),
                                                  ("network_namespace", "net")):
                             assert executor_report[field] != os.readlink(f"/proc/self/ns/{namespace}")
                         assert executor_report["trust_denials"] == trust_probe["trust_denials"]
+                        assert executor_report["alternate_denials"] == trust_probe["alternate_denials"]
                         assert executor_report["negative_rejected"] is True
                         assert executor_report["replay_rejected"] is True
                         assert executor_report["credential_resolutions"] == 1
@@ -3052,7 +3093,7 @@ async def test_keycloak_lab_executor_https_boundary(
                     for field in ("pid_namespace", "mount_namespace", "network_namespace"):
                         assert len({report[field] for report in reports.values()}) == 4
                     assert lifecycle == [
-                        "all_ready", "issuer_key_ready", "issuer_trust_pinned", "association_report", "issuer_report",
+                        "all_ready", "issuer_key_ready", "issuer_trust_pinned", "association_report", "issuer_trust_denials", "issuer_report",
                         "executor_trust_denials", "executor_lock_1", "executor_lock_2", "executor_report",
                         "verifier_confirmation", "verifier_receipt", "reader_verified",
                     ]
@@ -3076,6 +3117,10 @@ async def test_keycloak_lab_executor_https_boundary(
                             "issuer_public_key_digest": issuer_public_key_digest,
                             "issuer_trust_pin": issuer_pin,
                             "trust_denials": trust_probe["trust_denials"],
+                            "issuer_trust_denials": issuer_probe["issuer_trust_denials"],
+                            "alternate_denials": trust_probe["alternate_denials"],
+                            "alternate_authorization_id": alternate_artifact.authorization_id,
+                            "negative_issuer_sign_calls": issuer_probe["governed_sign_calls"],
                             "negative_credential_resolutions": trust_probe["credential_resolutions"],
                             "negative_lock_calls": trust_probe["lock_calls"],
                             "negative_consumption_absent": trust_probe["consumption_absent"],
