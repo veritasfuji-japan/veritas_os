@@ -4042,6 +4042,27 @@ print(json.dumps({"blocked": blocked, "uid": os.getuid(), "gid": os.getgid(),
                     await executor.execute(**{**args, "trust_inputs": clean_trust})
                 assert replay.value.reason == "ALREADY_CONSUMED"
                 assert await store.get(authorization_id) == consumption
+                directory = os.getenv("VERITAS_KEYCLOAK_WORKER_EVIDENCE_DIR")
+                if directory:
+                    evidence_dir = Path(directory)
+                    evidence_dir.mkdir(parents=True, exist_ok=True)
+                    (evidence_dir / f"{scenario}.json").write_text(
+                        json.dumps({
+                            "tested_sha": subprocess.check_output(
+                                ["git", "rev-parse", "HEAD"], text=True,
+                            ).strip(),
+                            "scenario": scenario,
+                            "injections": len(injections),
+                            "pin_rejections": pin_rejections,
+                            "consumed": True,
+                            "dispatch_rows": 0 if result is None else 1,
+                            "observation": None if result is None else result.observation,
+                            "posts": len(posts),
+                            "received_requests": len(received_requests),
+                            "grant_events": len(await bridge.audit_events(require_available=True)),
+                            "replay_reason": replay.value.reason,
+                        }, indent=2) + "\n", encoding="utf-8",
+                    )
 
             elif scenario == "permit_boundary":
                 import hashlib
