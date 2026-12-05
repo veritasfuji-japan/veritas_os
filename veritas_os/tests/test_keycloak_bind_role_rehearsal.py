@@ -1275,6 +1275,9 @@ async def lab_db_pool(monkeypatch):
         "contention",
         "same_authorization_32_consumers",
         "permit_boundary",
+        "issuer_snapshot_detached",
+        "issuer_snapshot_after_consume",
+        "issuer_snapshot_before_send",
         "reader_isolation",
         "proposal_boundary",
         "proposal_association",
@@ -1474,6 +1477,43 @@ async def test_keycloak_lab_executor_https_boundary(
                 artifact, inputs = prepared
                 return attempt_id, binding, artifact, inputs
 
+            snapshot_scenario = scenario.startswith("issuer_snapshot_")
+            if snapshot_scenario:
+                from veritas_os.tests.test_live_adapter_bind_authorization import _bind_signature_setup
+                from veritas_os.tests.keycloak_issuer_process import pin_issuer_public_key
+                from veritas_os.policy.native_issuer_trust_anchor import issuer_trust_digest
+                from veritas_os.policy.keycloak_proposal_association import associate_keycloak_proposal
+                from veritas_os.policy.keycloak_proposal_ipc import ProposalIPCReceipt
+                from veritas_os.policy.keycloak_issuance_claim import issue_associated_keycloak_authorization
+
+                _, template, pinned_signer = _bind_signature_setup()
+                pinned_key = pinned_signer.private_key.public_key().public_bytes_raw()
+                template = replace(template, authorization_issuer_signature_verifier=replace(
+                    template.authorization_issuer_signature_verifier, authorization_artifact_version="v2",
+                ))
+                pin = issuer_trust_digest(pin_issuer_public_key(template, pinned_key))
+                deployment = replace(
+                    deployment, require_proposal_association=True,
+                    require_issuance_claim=True, issuer_trust_pin=pin,
+                )
+                pinned_association = await associate_keycloak_proposal(
+                    receipt=ProposalIPCReceipt("PROPOSAL_ONLY", str(uuid4())),
+                    event_id=event_id, deployment=deployment,
+                )
+                assert pinned_association is not None
+                attempt, binding, prepared = issue(
+                    tmp_path / "pinned-first", deployment=deployment,
+                    attempt_id=pinned_association.attempt_id, prepare_only=True,
+                )
+                _, inputs, _, risk, decision, start, end = prepared
+                inputs = {**inputs, "trust_inputs": pin_issuer_public_key(inputs["trust_inputs"], pinned_key)}
+                assert issuer_trust_digest(inputs["trust_inputs"]) == pin
+                artifact = await issue_associated_keycloak_authorization(
+                    risk, decision, start, end, event_id=event_id, attempt_id=attempt,
+                    deployment=deployment, **inputs, authorization_issuer_signer=pinned_signer,
+                )
+                first = attempt, binding, artifact, inputs
+
             association = None
             if scenario in ("proposal_association", "mandatory_association", "atomic_issuance_claim", "mandatory_issuance"):
                 from veritas_os.policy.keycloak_proposal_association import (
@@ -1648,7 +1688,7 @@ async def test_keycloak_lab_executor_https_boundary(
                 assert posts == [] and received_requests == []
                 assert await bridge.mappings() == []
                 assert await bridge.audit_events(require_available=True) == []
-            else:
+            elif not snapshot_scenario:
                 first = issue(
                     tmp_path / "first",
                     attempt_id=association.attempt_id if association is not None else None,
@@ -3904,6 +3944,126 @@ print(json.dumps({"blocked": blocked, "uid": os.getuid(), "gid": os.getgid(),
                             "confirmation_hash": evidence["confirmation_hash"],
                         }, indent=2) + "\n", encoding="utf-8",
                     )
+            elif snapshot_scenario:
+                from copy import deepcopy
+                from veritas_os.policy.live_adapter_bind_authorization_contracts import LiveAdapterBindAuthorizationError
+                from veritas_os.storage.db import get_pool
+
+                bridge = KeycloakBridge(upstream, keycloak, None)
+                store = PostgresAtomicAuthorizationConsumptionStore()
+                authorization_id = first[2].authorization_id
+                original_trust = args["trust_inputs"]
+                clean_trust = deepcopy(original_trust)
+                assert await store.get(authorization_id) is None
+                assert await bridge.mappings() == []
+                assert await bridge.audit_events(require_available=True) == []
+                actual_consume = module.consume_native_bind_authorization
+                actual_pin = module.require_pinned_issuer_trust
+                actual_post = executor._post_once
+                internal = []
+                pin_rejections = []
+                injections = []
+
+                def check_pin(trust, *, expected_digest):
+                    try:
+                        return actual_pin(trust, expected_digest=expected_digest)
+                    except LiveAdapterBindAuthorizationError as exc:
+                        pin_rejections.append(str(exc))
+                        raise
+
+                def mutate(trust):
+                    keys = trust.authorization_issuer_signature_verifier.trusted_public_keys
+                    assert keys
+                    keys.clear()
+                    injections.append(scenario)
+
+                async def consume(*pos, **kw):
+                    result = await actual_consume(*pos, **kw)
+                    assert await store.get(authorization_id) is not None
+                    internal.append(kw["trust_inputs"])
+                    assert internal[0] is not original_trust
+                    if scenario == "issuer_snapshot_detached":
+                        mutate(original_trust)
+                        assert issuer_trust_digest(internal[0]) == pin
+                    elif scenario == "issuer_snapshot_after_consume":
+                        mutate(internal[0])
+                    return result
+
+                async def post(dispatch, binding, permit, credential, recheck):
+                    if scenario == "issuer_snapshot_before_send":
+                        # Inject after the real TLS connection and immediately
+                        # before the real sink's final recheck.
+                        def changed_recheck():
+                            mutate(internal[0])
+                            recheck()
+                        return await actual_post(dispatch, binding, permit, credential, changed_recheck)
+                    return await actual_post(dispatch, binding, permit, credential, recheck)
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(module, "consume_native_bind_authorization", consume)
+                    patch.setattr(module, "require_pinned_issuer_trust", check_pin)
+                    patch.setattr(executor, "_post_once", post)
+                    if scenario == "issuer_snapshot_after_consume":
+                        with pytest.raises(module.KeycloakLabExecutionError, match="KGR_LAB_EXECUTION_STOPPED"):
+                            await executor.execute(**args)
+                        result = None
+                    else:
+                        result = await executor.execute(**args)
+
+                assert injections == [scenario]
+                assert len(internal) == 1
+                consumption = await store.get(authorization_id)
+                assert consumption is not None
+                pool = await get_pool()
+                async with pool.connection() as conn:
+                    cursor = await conn.execute(
+                        "SELECT count(*) FROM public.bind_sandbox_dispatch_order WHERE authorization_id = %s",
+                        (authorization_id,),
+                    )
+                    assert await cursor.fetchone() == (
+                        0 if scenario == "issuer_snapshot_after_consume" else 1,
+                    )
+                if scenario == "issuer_snapshot_detached":
+                    assert pin_rejections == []
+                    assert result is not None and result.observation == "HTTP_204_UNVERIFIED"
+                    assert posts == [first[1].body]
+                    assert len(await bridge.audit_events(require_available=True)) == 1
+                else:
+                    assert pin_rejections == ["ETR_ISSUER_TRUST_INVALID"]
+                    assert posts == [] and received_requests == []
+                    assert await bridge.mappings() == []
+                    assert await bridge.audit_events(require_available=True) == []
+                    if scenario == "issuer_snapshot_before_send":
+                        assert result is not None and result.observation == "TRANSPORT_UNKNOWN"
+                        effect = await PostgresAtomicEffectStateStore().get(result.operation_id)
+                        assert effect is not None and effect.state == execution.EffectExecutionState.EFFECT_UNKNOWN
+                # Restore only the caller's trust, never the consumed grant.
+                with pytest.raises(module.KeycloakLabExecutionError) as replay:
+                    await executor.execute(**{**args, "trust_inputs": clean_trust})
+                assert replay.value.reason == "ALREADY_CONSUMED"
+                assert await store.get(authorization_id) == consumption
+                directory = os.getenv("VERITAS_KEYCLOAK_WORKER_EVIDENCE_DIR")
+                if directory:
+                    evidence_dir = Path(directory)
+                    evidence_dir.mkdir(parents=True, exist_ok=True)
+                    (evidence_dir / f"{scenario}.json").write_text(
+                        json.dumps({
+                            "tested_sha": subprocess.check_output(
+                                ["git", "rev-parse", "HEAD"], text=True,
+                            ).strip(),
+                            "scenario": scenario,
+                            "injections": len(injections),
+                            "pin_rejections": pin_rejections,
+                            "consumed": True,
+                            "dispatch_rows": 0 if result is None else 1,
+                            "observation": None if result is None else result.observation,
+                            "posts": len(posts),
+                            "received_requests": len(received_requests),
+                            "grant_events": len(await bridge.audit_events(require_available=True)),
+                            "replay_reason": replay.value.reason,
+                        }, indent=2) + "\n", encoding="utf-8",
+                    )
+
             elif scenario == "permit_boundary":
                 import hashlib
 
@@ -4679,6 +4839,7 @@ print(json.dumps({"blocked": blocked, "uid": os.getuid(), "gid": os.getgid(),
                 "contention": 1,
                 "same_authorization_32_consumers": 1,
                 "permit_boundary": 1,
+                "issuer_snapshot_detached": 1,
                 "reader_isolation": 1,
                 "proposal_boundary": 1,
                 "proposal_ipc": 1,

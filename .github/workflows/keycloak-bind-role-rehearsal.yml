@@ -168,6 +168,7 @@ jobs:
           for scenario in (
               "restore_after_grant", "restore_then_resume", "restore_then_resume_worker",
               "same_authorization_32_consumers", "permit_boundary",
+              "issuer_snapshot_detached", "issuer_snapshot_after_consume", "issuer_snapshot_before_send",
               "reader_isolation", "agent_network_none", "proposal_boundary",
               "proposal_ipc", "proposal_association",
               "mandatory_association",
@@ -322,6 +323,50 @@ jobs:
         with:
           name: keycloak-permit-boundary-evidence-${{ github.sha }}
           path: ${{ runner.temp }}/keycloak-worker-evidence/permit_boundary.json
+          if-no-files-found: error
+      - name: Gate post-consumption issuer trust mutation evidence
+        env:
+          WORKER_EVIDENCE_DIR: ${{ runner.temp }}/keycloak-worker-evidence
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python - "$WORKER_EVIDENCE_DIR" <<'PYTHON'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          cases = {
+              "issuer_snapshot_detached": ([], 1, "HTTP_204_UNVERIFIED", 1),
+              "issuer_snapshot_after_consume": (["ETR_ISSUER_TRUST_INVALID"], 0, None, 0),
+              "issuer_snapshot_before_send": (["ETR_ISSUER_TRUST_INVALID"], 1, "TRANSPORT_UNKNOWN", 0),
+          }
+          if {p.stem for p in root.glob("issuer_snapshot_*.json")} != set(cases):
+              raise SystemExit("Missing or unexpected issuer snapshot evidence")
+          for scenario, (denials, rows, observation, posts) in cases.items():
+              evidence = json.loads((root / f"{scenario}.json").read_text())
+              expected = {
+                  "tested_sha": os.environ["GITHUB_SHA"],
+                  "scenario": scenario, "injections": 1,
+                  "pin_rejections": denials, "consumed": True,
+                  "dispatch_rows": rows, "observation": observation,
+                  "posts": posts, "received_requests": posts,
+                  "grant_events": posts, "replay_reason": "ALREADY_CONSUMED",
+              }
+              if set(evidence) != set(expected) or any(
+                  type(evidence[key]) is not type(value) or evidence[key] != value
+                  for key, value in expected.items()
+              ):
+                  raise SystemExit("Issuer snapshot evidence mismatch: " + scenario)
+          print(json.dumps({"snapshot_cases": 3, "internal_mutation_denials": 2,
+                            "negative_posts": 0, "positive_posts": 1, "replay_denials": 3}))
+          PYTHON
+      - name: Upload post-consumption issuer trust mutation evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: keycloak-issuer-snapshot-evidence-${{ github.sha }}
+          path: ${{ runner.temp }}/keycloak-worker-evidence/issuer_snapshot_*.json
           if-no-files-found: error
       - name: Verify Keycloak reader isolation evidence
         env:
