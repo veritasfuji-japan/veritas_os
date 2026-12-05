@@ -23,7 +23,7 @@ from veritas_os.policy.keycloak_lab_executor import (
 from veritas_os.policy.live_adapter_bind_authorization_consumption_store import (
     PostgresAtomicAuthorizationConsumptionStore,
 )
-from veritas_os.policy.native_bind_authorization import _verified_source
+from veritas_os.policy.native_bind_authorization import _verified_source, verify_native_bind_authorization
 from veritas_os.policy.promotion_requirement_runtime_risk import (
     build_promotion_requirement_runtime_risk_packet,
 )
@@ -70,7 +70,7 @@ async def run(payload):
     mark("decode")
     assert set(payload) == {
         "password", "writer_token", "event_id", "attempt_id", "deployment",
-        "anchors", "artifact", "relay_port",
+        "anchors", "artifact", "relay_port", "alternate_artifact", "alternate_public_key",
     }
     anchors = decode(payload["anchors"])
     deployment = decode(payload["deployment"])
@@ -228,7 +228,46 @@ async def run(payload):
                         artifact["authorization_id"]
                     ) is None
                     trust_denials.append(label)
+                alternate_artifact = payload["alternate_artifact"]
+                alternate_key = bytes.fromhex(payload["alternate_public_key"])
+                alternate_trust = pin_issuer_public_key(trust, alternate_key)
+                alternate_pin = issuer_trust_digest(alternate_trust)
+                assert alternate_pin != deployment.issuer_trust_pin
+                assert alternate_artifact["authorization_id"] != artifact["authorization_id"]
+                assert verify_native_bind_authorization(
+                    alternate_artifact, **{**anchors, "trust_inputs": alternate_trust},
+                ).model_dump(mode="json") == alternate_artifact
+                alternate_denials = []
+                for label, config, candidate_trust in (
+                    ("alternate_original_trust", deployment, trust),
+                    ("alternate_replaced_trust", deployment, alternate_trust),
+                    ("alternate_replaced_pin_and_trust", replace(
+                        deployment, issuer_trust_pin=alternate_pin,
+                    ), alternate_trust),
+                    ("alternate_removed_pin", replace(
+                        deployment, issuer_trust_pin=None,
+                    ), alternate_trust),
+                ):
+                    candidate_executor = KeycloakLabExecutor(
+                        config, trusted_clock=clock, load_current_inputs=load_current,
+                        resolve_writer=credential,
+                    )
+                    try:
+                        await execute(
+                            alternate_artifact, selected_executor=candidate_executor,
+                            selected_trust=candidate_trust,
+                        )
+                    except KeycloakLabExecutionError:
+                        pass
+                    else:
+                        raise RuntimeError("alternate signed authorization accepted")
+                    assert resolutions == 0 and lock_calls == 0
+                    assert await PostgresAtomicAuthorizationConsumptionStore().get(
+                        alternate_artifact["authorization_id"]
+                    ) is None
+                    alternate_denials.append(label)
                 print(json.dumps({
+                    "alternate_denials": alternate_denials,
                     "trust_denials": trust_denials, "credential_resolutions": resolutions,
                     "lock_calls": lock_calls, "consumption_absent": True,
                 }), flush=True)
@@ -255,7 +294,7 @@ async def run(payload):
     return {
         "result": asdict(result), "negative_rejected": True, "replay_rejected": True,
         "credential_resolutions": resolutions, "lock_calls": lock_calls,
-        "trust_denials": trust_denials,
+        "trust_denials": trust_denials, "alternate_denials": alternate_denials,
         "pid_namespace": os.readlink("/proc/self/ns/pid"),
         "mount_namespace": os.readlink("/proc/self/ns/mnt"),
         "network_namespace": os.readlink("/proc/self/ns/net"),
