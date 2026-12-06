@@ -139,7 +139,7 @@ async def reserve_keycloak_dispatch(
             trust_inputs = require_pinned_issuer_trust(
                 trust_inputs, expected_digest=deployment.issuer_trust_pin,
             )
-        await require_current_issuer_epoch(deployment)
+        await require_current_issuer_epoch(deployment, trust_inputs)
     verified, binding = _verify_keycloak_dispatch(
         target=target, event_id=event_id, attempt_id=attempt_id,
         deployment_policy_digest=deployment_policy_digest, authorization=authorization,
@@ -256,7 +256,7 @@ async def reserve_and_commit_keycloak_dispatch(
     try:
         deployment = inputs.get("deployment")
         if deployment is not None:
-            await require_current_issuer_epoch(deployment)
+            await require_current_issuer_epoch(deployment, inputs["trust_inputs"])
         pool = await get_pool()
         async with pool.connection() as conn:
             await conn.execute(sandbox_restore.LOCK_SHARED)
