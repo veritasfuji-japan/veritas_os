@@ -36,19 +36,19 @@ class PostgresIssuerTrustEpochStore:
                 await _restore_guard(conn)
                 cursor = await conn.execute(
                     """INSERT INTO public.issuer_trust_roots
-                       (root_id, epoch, trust_digest, rotation_key_digest, revoked)
-                       VALUES (%s, %s, %s, %s, %s)
+                       (root_id, epoch, trust_digest, rotation_key_digest, revoked, issuer_key_fingerprints)
+                       VALUES (%s, %s, %s, %s, %s, %s)
                        ON CONFLICT DO NOTHING RETURNING root_id""",
                     (genesis.root_id, genesis.epoch, genesis.trust_digest,
-                     genesis.rotation_key_digest, genesis.revoked),
+                     genesis.rotation_key_digest, genesis.revoked, list(genesis.issuer_key_fingerprints)),
                 )
                 if await cursor.fetchone() != (genesis.root_id,):
                     raise IssuerTrustEpochError("ETR_ROOT_EXISTS")
                 await conn.execute(
                     """INSERT INTO public.issuer_trust_epoch_history
-                       (root_id, epoch, trust_digest, operation)
-                       VALUES (%s, 1, %s, 'GENESIS')""",
-                    (genesis.root_id, genesis.trust_digest),
+                       (root_id, epoch, trust_digest, operation, issuer_key_fingerprints)
+                       VALUES (%s, 1, %s, 'GENESIS', %s)""",
+                    (genesis.root_id, genesis.trust_digest, list(genesis.issuer_key_fingerprints)),
                 )
         except IssuerTrustEpochError:
             raise
@@ -63,14 +63,14 @@ class PostgresIssuerTrustEpochStore:
             async with pool.connection() as conn, conn.transaction():
                 await _restore_guard(conn)
                 cursor = await conn.execute(
-                    """SELECT root_id, epoch, trust_digest, rotation_key_digest, revoked
+                    """SELECT root_id, epoch, trust_digest, rotation_key_digest, revoked, issuer_key_fingerprints
                        FROM public.issuer_trust_roots WHERE root_id = %s""",
                     (root_id,),
                 )
                 row = await cursor.fetchone()
                 if row is None:
                     raise IssuerTrustEpochError("ETR_ROOT_REQUIRED")
-                return IssuerTrustEpoch(*row)
+                return IssuerTrustEpoch(*row[:5], issuer_key_fingerprints=tuple(row[5]))
         except IssuerTrustEpochError:
             raise
         except Exception:
@@ -87,14 +87,14 @@ class PostgresIssuerTrustEpochStore:
             async with pool.connection() as conn, conn.transaction():
                 await _restore_guard(conn)
                 cursor = await conn.execute(
-                    """SELECT root_id, epoch, trust_digest, rotation_key_digest, revoked
+                    """SELECT root_id, epoch, trust_digest, rotation_key_digest, revoked, issuer_key_fingerprints
                        FROM public.issuer_trust_roots WHERE root_id = %s FOR UPDATE""",
                     (root_id,),
                 )
                 row = await cursor.fetchone()
                 if row is None:
                     raise IssuerTrustEpochError("ETR_ROOT_REQUIRED")
-                current = IssuerTrustEpoch(*row)
+                current = IssuerTrustEpoch(*row[:5], issuer_key_fingerprints=tuple(row[5]))
                 successor = verify_issuer_trust_transition(
                     current, transition, signature, rotation_public_key=rotation_public_key,
                 )
@@ -106,20 +106,31 @@ class PostgresIssuerTrustEpochStore:
                     )
                     if await cursor.fetchone() is not None:
                         raise IssuerTrustEpochError("ETR_RETIRED_DIGEST")
+                if transition.operation == "ROTATE" and successor.issuer_key_fingerprints:
+                    # A retained active key is allowed; a previously removed key is not.
+                    introduced = sorted(set(successor.issuer_key_fingerprints) - set(current.issuer_key_fingerprints))
+                    if introduced:
+                        cursor = await conn.execute(
+                            """SELECT 1 FROM public.issuer_trust_epoch_history
+                               WHERE root_id = %s AND issuer_key_fingerprints && %s::text[] LIMIT 1""",
+                            (root_id, introduced),
+                        )
+                        if await cursor.fetchone() is not None:
+                            raise IssuerTrustEpochError("ETR_RETIRED_KEY")
                 await conn.execute(
                     """INSERT INTO public.issuer_trust_epoch_history
-                       (root_id, epoch, previous_digest, trust_digest, operation, signature)
-                       VALUES (%s, %s, %s, %s, %s, %s)""",
+                       (root_id, epoch, previous_digest, trust_digest, operation, signature, issuer_key_fingerprints)
+                       VALUES (%s, %s, %s, %s, %s, %s, %s)""",
                     (root_id, successor.epoch, current.trust_digest,
-                     successor.trust_digest, transition.operation, signature),
+                     successor.trust_digest, transition.operation, signature, list(successor.issuer_key_fingerprints)),
                 )
                 cursor = await conn.execute(
                     """UPDATE public.issuer_trust_roots
-                       SET epoch = %s, trust_digest = %s, revoked = %s
+                       SET epoch = %s, trust_digest = %s, revoked = %s, issuer_key_fingerprints = %s
                        WHERE root_id = %s AND epoch = %s AND trust_digest = %s
                          AND rotation_key_digest = %s AND revoked = false
                        RETURNING epoch""",
-                    (successor.epoch, successor.trust_digest, successor.revoked,
+                    (successor.epoch, successor.trust_digest, successor.revoked, list(successor.issuer_key_fingerprints),
                      root_id, current.epoch, current.trust_digest, current.rotation_key_digest),
                 )
                 if await cursor.fetchone() != (successor.epoch,):
