@@ -1018,6 +1018,23 @@ jobs:
             --durations=10 \
             --junitxml=test-reports/postgresql-contention.xml
 
+      - name: Run issuer trust epoch PostgreSQL tests
+        run: |
+          set -euxo pipefail
+          mkdir -p test-reports
+          pytest -q veritas_os/tests/test_pg_issuer_trust_epochs.py --tb=short --junitxml=test-reports/issuer-trust-epochs.xml
+          python - <<'PYTHON'
+          from xml.etree import ElementTree
+          cases = list(ElementTree.parse("test-reports/issuer-trust-epochs.xml").iter("testcase"))
+          if len(cases) != 2 or any(c.find(tag) is not None for c in cases for tag in ("skipped", "failure", "error")):
+              raise SystemExit("Issuer trust epoch tests must both run and pass")
+          PYTHON
+      - name: Upload issuer trust epoch evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: issuer-trust-epochs-${{ github.sha }}
+          path: test-reports/issuer-trust-epochs.xml
+          if-no-files-found: error
       - name: Upload PostgreSQL parity test report
         if: always()
         uses: actions/upload-artifact@v4
