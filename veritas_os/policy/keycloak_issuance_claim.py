@@ -61,7 +61,7 @@ async def issue_associated_keycloak_authorization(
         trust_inputs = require_pinned_issuer_trust(
             trust_inputs, expected_digest=deployment.issuer_trust_pin,
         )
-    await require_current_issuer_epoch(deployment)
+    await require_current_issuer_epoch(deployment, trust_inputs)
     binding = build_keycloak_role_grant_binding(
         target=deployment.target, event_id=event_id, attempt_id=attempt_id,
         deployment_policy_digest=deployment.digest(),
@@ -97,7 +97,7 @@ async def issue_associated_keycloak_authorization(
     ):
         raise KeycloakIssuanceClaimError("KIC_SIGNED_REQUEST_MISMATCH")
     try:
-        await require_current_issuer_epoch(deployment)
+        await require_current_issuer_epoch(deployment, trust_inputs)
         pool = await get_pool()
         async with pool.connection() as conn:
             await conn.execute(sandbox_restore.LOCK_SHARED)
@@ -126,7 +126,7 @@ async def issue_associated_keycloak_authorization(
             trust_inputs = require_pinned_issuer_trust(
                 trust_inputs, expected_digest=deployment.issuer_trust_pin,
             )
-        await require_current_issuer_epoch(deployment)
+        await require_current_issuer_epoch(deployment, trust_inputs)
         raw["authorization_signature"] = base64.urlsafe_b64encode(
             signer.sign(native_bind_authorization_signature_payload(raw).encode("utf-8"))
         ).decode("ascii")
@@ -151,7 +151,7 @@ async def issue_associated_keycloak_authorization(
             )
             if await cursor.fetchone() != (artifact.authorization_id,):
                 raise KeycloakIssuanceClaimError("KIC_FINALIZATION_UNKNOWN")
-        await require_current_issuer_epoch(deployment)
+        await require_current_issuer_epoch(deployment, trust_inputs)
         return artifact
     except KeycloakIssuanceClaimError:
         raise
