@@ -124,3 +124,49 @@ async def test_history_mutation_rejected(epoch_db):
         async with epoch_db.connection() as conn, conn.transaction(force_rollback=True):
             await conn.execute("TRUNCATE public.issuer_trust_epoch_history")
     assert await store.get(root.root_id) == root
+
+
+@pytest.mark.asyncio
+async def test_current_epoch_deployment_guard(epoch_db):
+    from veritas_os.policy.keycloak_current_issuer_epoch import require_current_issuer_epoch
+    from veritas_os.policy.keycloak_role_grant_binding import (
+        KeycloakLabDeployment, KeycloakRoleGrantTarget, KeycloakRoleGrantBindingError,
+    )
+
+    key, public, root = genesis()
+    store = PostgresIssuerTrustEpochStore()
+    target = KeycloakRoleGrantTarget(
+        "https://keycloak.invalid", "veritas-rehearsal-epoch",
+        str(uuid4()), str(uuid4()), str(uuid4()), str(uuid4()), "role",
+    )
+    legacy = KeycloakLabDeployment(
+        target, 18443, "test-ca", str(uuid4()), "writer",
+        "audit-reader", "mapping-reader", "reference", "scope",
+        require_proposal_association=True, require_issuance_claim=True,
+        issuer_trust_pin=root.trust_digest,
+    )
+    deployment = replace(
+        legacy, issuer_trust_root_id=root.root_id, issuer_trust_epoch=1,
+    )
+    assert deployment.digest() != legacy.digest()
+    with pytest.raises(KeycloakRoleGrantBindingError):
+        replace(legacy, issuer_trust_epoch=1)
+    with pytest.raises(KeycloakRoleGrantBindingError):
+        replace(deployment, issuer_trust_pin=None)
+    await require_current_issuer_epoch(legacy)
+    with pytest.raises(IssuerTrustEpochError, match="^ETR_ROOT_REQUIRED$"):
+        await require_current_issuer_epoch(deployment)
+    await store.bootstrap(root)
+    await require_current_issuer_epoch(deployment)
+    successor = replace(root, epoch=2, trust_digest="b" * 64)
+    await apply(store, key, public, root, successor)
+    with pytest.raises(IssuerTrustEpochError, match="^ETR_CURRENT_EPOCH_MISMATCH$"):
+        await require_current_issuer_epoch(deployment)
+    current = replace(deployment, issuer_trust_epoch=2, issuer_trust_pin=successor.trust_digest)
+    assert current.digest() != deployment.digest()
+    await require_current_issuer_epoch(current)
+    with pytest.raises(IssuerTrustEpochError, match="^ETR_CURRENT_EPOCH_MISMATCH$"):
+        await require_current_issuer_epoch(replace(current, issuer_trust_pin=root.trust_digest))
+    await apply(store, key, public, successor, replace(successor, epoch=3, revoked=True), "REVOKE")
+    with pytest.raises(IssuerTrustEpochError, match="^ETR_ROOT_REVOKED$"):
+        await require_current_issuer_epoch(current)
