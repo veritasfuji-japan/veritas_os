@@ -759,6 +759,7 @@ async def events(request: Request, heartbeat_sec: int = Query(default=15, ge=5, 
     srv = _get_server()
     event_hub = srv._event_hub
     subscriber = None
+    mounted_response = False
 
     def _ensure_subscriber():
         nonlocal subscriber
@@ -774,7 +775,10 @@ async def events(request: Request, heartbeat_sec: int = Query(default=15, ge=5, 
             yield ": connected\n\n"
             heartbeat_at = time.monotonic() + heartbeat_sec
             while True:
-                if await request.is_disconnected():
+                # Mounted responses already own a disconnect listener. Polling
+                # the same ASGI receive channel here can steal its only message.
+                # Direct iterator callers have no listener and still poll.
+                if not mounted_response and await request.is_disconnected():
                     break
                 if not stream_api_key_is_current(request):
                     break
@@ -800,6 +804,9 @@ async def events(request: Request, heartbeat_sec: int = Query(default=15, ge=5, 
         """Own the generator even when headers or a body send fail."""
 
         async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+            nonlocal mounted_response
+            mounted_response = True
+
             async def _bounded_send(message):
                 await asyncio.wait_for(send(message), timeout=sse_hub.STREAM_SEND_TIMEOUT_SEC)
 
