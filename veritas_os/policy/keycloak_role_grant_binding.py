@@ -59,6 +59,8 @@ class KeycloakLabDeployment:
     require_proposal_association: bool = False
     require_issuance_claim: bool = False
     issuer_trust_pin: str | None = None
+    issuer_trust_root_id: str | None = None
+    issuer_trust_epoch: int | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -68,6 +70,16 @@ class KeycloakLabDeployment:
                     type(self.issuer_trust_pin) is not str
                     or not _DIGEST.fullmatch(self.issuer_trust_pin)
                     or self.require_issuance_claim is not True
+                )
+            )
+            or (
+                (self.issuer_trust_root_id is not None or self.issuer_trust_epoch is not None)
+                and (
+                    self.issuer_trust_pin is None
+                    or type(self.issuer_trust_root_id) is not str
+                    or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", self.issuer_trust_root_id)
+                    or type(self.issuer_trust_epoch) is not int
+                    or not 1 <= self.issuer_trust_epoch <= 2**63 - 1
                 )
             )
             or type(self.require_issuance_claim) is not bool
@@ -111,6 +123,9 @@ class KeycloakLabDeployment:
         policy = asdict(self)
         if self.issuer_trust_pin is None:
             del policy["issuer_trust_pin"]
+        if self.issuer_trust_root_id is None:
+            del policy["issuer_trust_root_id"]
+            del policy["issuer_trust_epoch"]
         if not self.require_issuance_claim:
             del policy["require_issuance_claim"]
         # Preserve historical lab digests; the new profile is explicitly bound.
