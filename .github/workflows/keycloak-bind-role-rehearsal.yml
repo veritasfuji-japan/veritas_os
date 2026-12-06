@@ -169,6 +169,7 @@ jobs:
               "restore_after_grant", "restore_then_resume", "restore_then_resume_worker",
               "same_authorization_32_consumers", "permit_boundary",
               "issuer_snapshot_detached", "issuer_snapshot_after_consume", "issuer_snapshot_before_send",
+              "issuer_epoch_rotated", "issuer_epoch_revoked",
               "reader_isolation", "agent_network_none", "proposal_boundary",
               "proposal_ipc", "proposal_association",
               "mandatory_association",
@@ -367,6 +368,48 @@ jobs:
         with:
           name: keycloak-issuer-snapshot-evidence-${{ github.sha }}
           path: ${{ runner.temp }}/keycloak-worker-evidence/issuer_snapshot_*.json
+          if-no-files-found: error
+      - name: Gate durable issuer epoch rotation and revocation evidence
+        env:
+          WORKER_EVIDENCE_DIR: ${{ runner.temp }}/keycloak-worker-evidence
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python - "$WORKER_EVIDENCE_DIR" <<'PYTHON'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          cases = {
+              "issuer_epoch_rotated": (False, "ETR_CURRENT_EPOCH_MISMATCH", 1),
+              "issuer_epoch_revoked": (True, "ETR_ROOT_REVOKED", 0),
+          }
+          if {p.stem for p in root.glob("issuer_epoch_*.json")} != set(cases):
+              raise SystemExit("Missing or unexpected issuer epoch evidence")
+          for scenario, (revoked, code, posts) in cases.items():
+              evidence = json.loads((root / f"{scenario}.json").read_text())
+              expected = {
+                  "tested_sha": os.environ["GITHUB_SHA"], "scenario": scenario,
+                  "epoch": 2, "revoked": revoked, "stale_sign_calls": 0,
+                  "stale_rejection": code, "old_signature_verified": True,
+                  "old_consumed": False, "old_dispatch_rows": 0, "stale_claims": 0,
+                  "posts": posts, "received_requests": posts, "grant_events": posts,
+              }
+              if set(evidence) != set(expected) or any(
+                  type(evidence[key]) is not type(value) or evidence[key] != value
+                  for key, value in expected.items()
+              ):
+                  raise SystemExit("Issuer epoch evidence mismatch: " + scenario)
+          print(json.dumps({"epoch_cases": 2, "stale_issuance_denials": 2,
+                            "stale_execution_denials": 2, "negative_posts": 0, "positive_posts": 1}))
+          PYTHON
+      - name: Upload durable issuer epoch evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: keycloak-issuer-epoch-evidence-${{ github.sha }}
+          path: ${{ runner.temp }}/keycloak-worker-evidence/issuer_epoch_*.json
           if-no-files-found: error
       - name: Verify Keycloak reader isolation evidence
         env:

@@ -1275,6 +1275,8 @@ async def lab_db_pool(monkeypatch):
         "contention",
         "same_authorization_32_consumers",
         "permit_boundary",
+        "issuer_epoch_rotated",
+        "issuer_epoch_revoked",
         "issuer_snapshot_detached",
         "issuer_snapshot_after_consume",
         "issuer_snapshot_before_send",
@@ -1478,7 +1480,8 @@ async def test_keycloak_lab_executor_https_boundary(
                 return attempt_id, binding, artifact, inputs
 
             snapshot_scenario = scenario.startswith("issuer_snapshot_")
-            if snapshot_scenario:
+            epoch_scenario = scenario.startswith("issuer_epoch_")
+            if snapshot_scenario or epoch_scenario:
                 from veritas_os.tests.test_live_adapter_bind_authorization import _bind_signature_setup
                 from veritas_os.tests.keycloak_issuer_process import pin_issuer_public_key
                 from veritas_os.policy.native_issuer_trust_anchor import issuer_trust_digest
@@ -1496,6 +1499,20 @@ async def test_keycloak_lab_executor_https_boundary(
                     deployment, require_proposal_association=True,
                     require_issuance_claim=True, issuer_trust_pin=pin,
                 )
+                if epoch_scenario:
+                    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+                    from veritas_os.policy.native_issuer_trust_epoch import (
+                        IssuerTrustEpoch, IssuerTrustEpochError, IssuerTrustTransition, transition_payload,
+                    )
+                    from veritas_os.policy.native_issuer_trust_epoch_store import PostgresIssuerTrustEpochStore
+                    from veritas_os.security.hash import sha256_hex
+
+                    rotation_key = Ed25519PrivateKey.generate()
+                    rotation_public = rotation_key.public_key().public_bytes_raw()
+                    root = IssuerTrustEpoch(str(uuid4()), 1, pin, sha256_hex(rotation_public))
+                    epoch_store = PostgresIssuerTrustEpochStore()
+                    await epoch_store.bootstrap(root)
+                    deployment = replace(deployment, issuer_trust_root_id=root.root_id, issuer_trust_epoch=1)
                 pinned_association = await associate_keycloak_proposal(
                     receipt=ProposalIPCReceipt("PROPOSAL_ONLY", str(uuid4())),
                     event_id=event_id, deployment=deployment,
@@ -1688,7 +1705,7 @@ async def test_keycloak_lab_executor_https_boundary(
                 assert posts == [] and received_requests == []
                 assert await bridge.mappings() == []
                 assert await bridge.audit_events(require_available=True) == []
-            elif not snapshot_scenario:
+            elif not (snapshot_scenario or epoch_scenario):
                 first = issue(
                     tmp_path / "first",
                     attempt_id=association.attempt_id if association is not None else None,
@@ -3944,6 +3961,129 @@ print(json.dumps({"blocked": blocked, "uid": os.getuid(), "gid": os.getgid(),
                             "confirmation_hash": evidence["confirmation_hash"],
                         }, indent=2) + "\n", encoding="utf-8",
                     )
+            elif epoch_scenario:
+                from veritas_os.policy.native_bind_authorization import verify_native_bind_authorization
+                from veritas_os.storage.db import get_pool
+
+                bridge = KeycloakBridge(upstream, keycloak, None)
+                store = PostgresAtomicAuthorizationConsumptionStore()
+                old_deployment = deployment
+                old_id = first[2].authorization_id
+                assert verify_native_bind_authorization(first[2], **first[3]).authorization_id == old_id
+                assert await store.get(old_id) is None
+                _, next_template, next_signer = _bind_signature_setup()
+                next_key = next_signer.private_key.public_key().public_bytes_raw()
+                next_template = replace(next_template, authorization_issuer_signature_verifier=replace(
+                    next_template.authorization_issuer_signature_verifier, authorization_artifact_version="v2",
+                ))
+                next_pin = issuer_trust_digest(pin_issuer_public_key(next_template, next_key))
+                assert next_pin != pin and next_key != pinned_key
+                revoked = scenario == "issuer_epoch_revoked"
+                successor = replace(root, epoch=2, revoked=revoked, trust_digest=pin if revoked else next_pin)
+                transition = IssuerTrustTransition(root, successor, "REVOKE" if revoked else "ROTATE")
+                assert await epoch_store.apply(
+                    root.root_id, transition, rotation_key.sign(transition_payload(transition)),
+                    rotation_public_key=rotation_public,
+                ) == successor
+                code = "ETR_ROOT_REVOKED" if revoked else "ETR_CURRENT_EPOCH_MISMATCH"
+
+                class CountingSigner:
+                    key_id = pinned_signer.key_id
+                    algorithm = pinned_signer.algorithm
+                    identity = pinned_signer.identity
+                    role = pinned_signer.role
+                    calls = 0
+
+                    def sign(self, payload):
+                        self.calls += 1
+                        return pinned_signer.sign(payload)
+
+                counted = CountingSigner()
+                stale_event = f"stale-{uuid4()}"
+                stale_association = await associate_keycloak_proposal(
+                    receipt=ProposalIPCReceipt("PROPOSAL_ONLY", str(uuid4())),
+                    event_id=stale_event, deployment=old_deployment,
+                )
+                assert stale_association is not None
+                stale_attempt, _, stale_prepared = issue(
+                    tmp_path / "stale-issue", deployment=old_deployment, event_id=stale_event,
+                    attempt_id=stale_association.attempt_id, prepare_only=True,
+                )
+                _, stale_inputs, _, stale_risk, stale_decision, stale_start, stale_end = stale_prepared
+                stale_inputs = {**stale_inputs, "trust_inputs": pin_issuer_public_key(stale_inputs["trust_inputs"], pinned_key)}
+                with pytest.raises(IssuerTrustEpochError, match=f"^{code}$"):
+                    await issue_associated_keycloak_authorization(
+                        stale_risk, stale_decision, stale_start, stale_end,
+                        event_id=stale_event, attempt_id=stale_attempt, deployment=old_deployment,
+                        **stale_inputs, authorization_issuer_signer=counted,
+                    )
+                assert counted.calls == 0
+                # The historical signature remains valid under its original trust.
+                assert verify_native_bind_authorization(first[2], **first[3]).authorization_id == old_id
+                with pytest.raises(module.KeycloakLabExecutionError, match="KGR_LAB_EXECUTION_STOPPED"):
+                    await executor.execute(**args)
+                assert await store.get(old_id) is None
+                pool = await get_pool()
+                async with pool.connection() as conn:
+                    cursor = await conn.execute(
+                        "SELECT count(*) FROM public.bind_keycloak_issuance_claims WHERE business_event_key = %s",
+                        (stale_association.business_event_key,),
+                    )
+                    assert await cursor.fetchone() == (0,)
+                    cursor = await conn.execute(
+                        "SELECT count(*) FROM public.bind_sandbox_dispatch_order WHERE authorization_id = %s",
+                        (old_id,),
+                    )
+                    assert await cursor.fetchone() == (0,)
+                assert posts == [] and received_requests == []
+                assert await bridge.mappings() == []
+                assert await bridge.audit_events(require_available=True) == []
+                if not revoked:
+                    current_deployment = replace(old_deployment, issuer_trust_epoch=2, issuer_trust_pin=next_pin)
+                    current_event = f"current-{uuid4()}"
+                    current_association = await associate_keycloak_proposal(
+                        receipt=ProposalIPCReceipt("PROPOSAL_ONLY", str(uuid4())),
+                        event_id=current_event, deployment=current_deployment,
+                    )
+                    assert current_association is not None
+                    new_attempt, new_binding, new_prepared = issue(
+                        tmp_path / "current-issue", deployment=current_deployment, event_id=current_event,
+                        attempt_id=current_association.attempt_id, prepare_only=True,
+                    )
+                    _, new_inputs, _, new_risk, new_decision, new_start, new_end = new_prepared
+                    new_inputs = {**new_inputs, "trust_inputs": pin_issuer_public_key(new_inputs["trust_inputs"], next_key)}
+                    new_artifact = await issue_associated_keycloak_authorization(
+                        new_risk, new_decision, new_start, new_end,
+                        event_id=current_event, attempt_id=new_attempt, deployment=current_deployment,
+                        **new_inputs, authorization_issuer_signer=next_signer,
+                    )
+                    assert new_artifact.authorization_id != old_id
+                    new_executor, new_args = wiring(
+                        (new_attempt, new_binding, new_artifact, new_inputs),
+                        deployment=current_deployment, event_id=current_event,
+                    )
+                    result = await new_executor.execute(**new_args)
+                    assert result is not None and result.observation == "HTTP_204_UNVERIFIED"
+                    assert await store.get(new_artifact.authorization_id) is not None
+                    assert posts == [new_binding.body]
+                    assert len(await bridge.audit_events(require_available=True)) == 1
+                assert await store.get(old_id) is None
+                directory = os.getenv("VERITAS_KEYCLOAK_WORKER_EVIDENCE_DIR")
+                if directory:
+                    evidence_dir = Path(directory)
+                    evidence_dir.mkdir(parents=True, exist_ok=True)
+                    (evidence_dir / f"{scenario}.json").write_text(
+                        json.dumps({
+                            "tested_sha": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+                            "scenario": scenario, "epoch": successor.epoch, "revoked": successor.revoked,
+                            "stale_sign_calls": counted.calls, "stale_rejection": code,
+                            "old_signature_verified": True, "old_consumed": False,
+                            "old_dispatch_rows": 0, "stale_claims": 0,
+                            "posts": len(posts), "received_requests": len(received_requests),
+                            "grant_events": len(await bridge.audit_events(require_available=True)),
+                        }, indent=2) + "\n", encoding="utf-8",
+                    )
+
             elif snapshot_scenario:
                 from copy import deepcopy
                 from veritas_os.policy.live_adapter_bind_authorization_contracts import LiveAdapterBindAuthorizationError
@@ -4839,6 +4979,7 @@ print(json.dumps({"blocked": blocked, "uid": os.getuid(), "gid": os.getgid(),
                 "contention": 1,
                 "same_authorization_32_consumers": 1,
                 "permit_boundary": 1,
+                "issuer_epoch_rotated": 1,
                 "issuer_snapshot_detached": 1,
                 "reader_isolation": 1,
                 "proposal_boundary": 1,
