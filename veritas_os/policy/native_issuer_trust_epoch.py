@@ -34,6 +34,7 @@ class IssuerTrustEpoch:
     trust_digest: str
     rotation_key_digest: str
     revoked: bool = False
+    issuer_key_fingerprints: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if (
@@ -43,6 +44,10 @@ class IssuerTrustEpoch:
             or not _digest(self.trust_digest)
             or not _digest(self.rotation_key_digest)
             or type(self.revoked) is not bool
+            or type(self.issuer_key_fingerprints) is not tuple
+            or len(self.issuer_key_fingerprints) > 64
+            or any(not _digest(key) for key in self.issuer_key_fingerprints)
+            or tuple(sorted(set(self.issuer_key_fingerprints))) != self.issuer_key_fingerprints
         ):
             raise IssuerTrustEpochError("ETR_EPOCH_INVALID")
 
@@ -64,9 +69,15 @@ def transition_payload(transition: IssuerTrustTransition) -> bytes:
         or transition.operation not in ("ROTATE", "REVOKE")
     ):
         raise IssuerTrustEpochError("ETR_TRANSITION_INVALID")
+    data = asdict(transition)
+    keyed = bool(transition.previous.issuer_key_fingerprints or transition.successor.issuer_key_fingerprints)
+    if not keyed:
+        # Historical v1 signatures remain byte-for-byte verifiable.
+        del data["previous"]["issuer_key_fingerprints"]
+        del data["successor"]["issuer_key_fingerprints"]
     return canonical_json_dumps({
-        "domain": "veritas.native-issuer-trust-transition/v1",
-        **asdict(transition),
+        "domain": "veritas.native-issuer-trust-transition/v2" if keyed else "veritas.native-issuer-trust-transition/v1",
+        **data,
     }).encode("utf-8")
 
 
@@ -103,6 +114,10 @@ def verify_issuer_trust_transition(
         or successor.epoch != current.epoch + 1
     ):
         raise IssuerTrustEpochError("ETR_SUCCESSOR_MISMATCH")
+    if bool(current.issuer_key_fingerprints) != bool(successor.issuer_key_fingerprints):
+        raise IssuerTrustEpochError("ETR_KEY_PROFILE_MISMATCH")
+    if transition.operation == "REVOKE" and successor.issuer_key_fingerprints != current.issuer_key_fingerprints:
+        raise IssuerTrustEpochError("ETR_REVOCATION_INVALID")
     if transition.operation == "ROTATE":
         if successor.revoked or successor.trust_digest == current.trust_digest:
             raise IssuerTrustEpochError("ETR_ROTATION_INVALID")
