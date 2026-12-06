@@ -32,6 +32,7 @@ from veritas_os.policy.live_adapter_bind_authorization_consumption_store import 
     PostgresAtomicAuthorizationConsumptionStore,
     build_authorization_consumption_record,
 )
+from veritas_os.policy.keycloak_current_issuer_epoch import require_current_issuer_epoch
 from veritas_os.policy.native_issuer_trust_anchor import require_pinned_issuer_trust
 from veritas_os.policy.native_bind_authorization import (
     NativeAuthorizationSourceInputs,
@@ -138,6 +139,7 @@ async def reserve_keycloak_dispatch(
             trust_inputs = require_pinned_issuer_trust(
                 trust_inputs, expected_digest=deployment.issuer_trust_pin,
             )
+        await require_current_issuer_epoch(deployment)
     verified, binding = _verify_keycloak_dispatch(
         target=target, event_id=event_id, attempt_id=attempt_id,
         deployment_policy_digest=deployment_policy_digest, authorization=authorization,
@@ -252,13 +254,15 @@ async def reserve_and_commit_keycloak_dispatch(
     if record is None:
         return None
     try:
+        deployment = inputs.get("deployment")
+        if deployment is not None:
+            await require_current_issuer_epoch(deployment)
         pool = await get_pool()
         async with pool.connection() as conn:
             await conn.execute(sandbox_restore.LOCK_SHARED)
             recovery = await conn.execute(sandbox_restore.RECOVERY_PENDING)
             if await recovery.fetchone() != (False,):
                 return None
-            deployment = inputs.get("deployment")
             if deployment is not None and deployment.require_issuance_claim:
                 from veritas_os.policy.keycloak_issuance_claim import (
                     _lock_keycloak_issued_authorization,
