@@ -173,7 +173,7 @@ class KeycloakLabExecutor:
             proof_scope=KEYCLOAK_LAB_SCOPE,
         )
         deployment = self._deployment
-        await require_current_issuer_epoch(deployment)
+        await require_current_issuer_epoch(deployment, trust_inputs)
         if deployment.issuer_trust_pin is not None:
             trust_inputs = require_pinned_issuer_trust(
                 trust_inputs, expected_digest=deployment.issuer_trust_pin,
@@ -223,7 +223,7 @@ class KeycloakLabExecutor:
             trust_inputs = require_pinned_issuer_trust(
                 trust_inputs, expected_digest=deployment.issuer_trust_pin,
             )
-        await require_current_issuer_epoch(deployment)
+        await require_current_issuer_epoch(deployment, trust_inputs)
         consumed = await consume_native_bind_authorization(
             authorization,
             issuance_source_inputs=issuance_source_inputs,
@@ -274,7 +274,7 @@ class KeycloakLabExecutor:
             ):
                 raise KeycloakLabExecutionError("KGR_LAB_SEND_WINDOW_INVALID")
 
-        await require_current_issuer_epoch(deployment)
+        await require_current_issuer_epoch(deployment, trust_inputs)
         recheck()
         if deployment.require_issuance_claim:
             await require_keycloak_issued_authorization(
@@ -346,6 +346,7 @@ class KeycloakLabExecutor:
                 _mint_bound_execution_permit(permit_binding),
                 credential,
                 recheck,
+                **({"epoch_trust_inputs": trust_inputs} if deployment.issuer_trust_root_id is not None else {}),
             )
         except asyncio.CancelledError:
             raise
@@ -360,6 +361,8 @@ class KeycloakLabExecutor:
         permit: object,
         credential: KeycloakLabWriterCredential,
         recheck: Callable[[], None],
+        *,
+        epoch_trust_inputs: BindAuthorizationTrustInputs | None = None,
     ) -> Literal["HTTP_204_UNVERIFIED", "TRANSPORT_UNKNOWN"]:
         writer = None
         try:
@@ -395,7 +398,7 @@ class KeycloakLabExecutor:
                     limit=1024,
                     ssl_handshake_timeout=_REQUEST_TIMEOUT,
                 )
-                await require_current_issuer_epoch(self._deployment)
+                await require_current_issuer_epoch(self._deployment, epoch_trust_inputs)
                 recheck()
                 consume_bound_execution_permit(permit, binding, dispatch)
                 writer.write(prefix + token + b"\r\n\r\n" + body)
