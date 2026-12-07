@@ -1277,6 +1277,7 @@ async def lab_db_pool(monkeypatch):
         "permit_boundary",
         "issuer_epoch_rotated",
         "issuer_epoch_revoked",
+        "issuer_epoch_keyed_lifecycle",
         "issuer_fence_revoke_first",
         "issuer_fence_send_first",
         "issuer_fence_expire_wait",
@@ -1484,6 +1485,7 @@ async def test_keycloak_lab_executor_https_boundary(
 
             snapshot_scenario = scenario.startswith("issuer_snapshot_")
             fence_scenario = scenario.startswith("issuer_fence_")
+            keyed_scenario = scenario == "issuer_epoch_keyed_lifecycle" or fence_scenario
             epoch_scenario = scenario.startswith("issuer_epoch_") or fence_scenario
             if epoch_scenario and not fence_scenario:
                 # A single connection must suffice for all protected database
@@ -1496,7 +1498,7 @@ async def test_keycloak_lab_executor_https_boundary(
             if snapshot_scenario or epoch_scenario:
                 from veritas_os.tests.test_live_adapter_bind_authorization import _bind_signature_setup
                 from veritas_os.tests.keycloak_issuer_process import pin_issuer_public_key
-                from veritas_os.policy.native_issuer_trust_anchor import issuer_trust_digest
+                from veritas_os.policy.native_issuer_trust_anchor import issuer_key_fingerprints, issuer_trust_digest
                 from veritas_os.policy.keycloak_proposal_association import associate_keycloak_proposal
                 from veritas_os.policy.keycloak_proposal_ipc import ProposalIPCReceipt
                 from veritas_os.policy.keycloak_issuance_claim import issue_associated_keycloak_authorization
@@ -1521,7 +1523,12 @@ async def test_keycloak_lab_executor_https_boundary(
 
                     rotation_key = Ed25519PrivateKey.generate()
                     rotation_public = rotation_key.public_key().public_bytes_raw()
-                    root = IssuerTrustEpoch(str(uuid4()), 1, pin, sha256_hex(rotation_public))
+                    root = IssuerTrustEpoch(
+                        str(uuid4()), 1, pin, sha256_hex(rotation_public),
+                        issuer_key_fingerprints=issuer_key_fingerprints(
+                            pin_issuer_public_key(template, pinned_key),
+                        ) if keyed_scenario else (),
+                    )
                     epoch_store = PostgresIssuerTrustEpochStore()
                     await epoch_store.bootstrap(root)
                     deployment = replace(deployment, issuer_trust_root_id=root.root_id, issuer_trust_epoch=1)
@@ -4128,13 +4135,67 @@ print(json.dumps({"blocked": blocked, "uid": os.getuid(), "gid": os.getgid(),
                 next_pin = issuer_trust_digest(pin_issuer_public_key(next_template, next_key))
                 assert next_pin != pin and next_key != pinned_key
                 revoked = scenario == "issuer_epoch_revoked"
-                successor = replace(root, epoch=2, revoked=revoked, trust_digest=pin if revoked else next_pin)
+                successor = replace(
+                    root, epoch=2, revoked=revoked, trust_digest=pin if revoked else next_pin,
+                    issuer_key_fingerprints=(sha256_hex(next_key),) if keyed_scenario else (),
+                )
                 transition = IssuerTrustTransition(root, successor, "REVOKE" if revoked else "ROTATE")
                 assert await epoch_store.apply(
                     root.root_id, transition, rotation_key.sign(transition_payload(transition)),
                     rotation_public_key=rotation_public,
                 ) == successor
                 code = "ETR_ROOT_REVOKED" if revoked else "ETR_CURRENT_EPOCH_MISMATCH"
+                retired_denials = []
+                if keyed_scenario:
+                    active_trust = pin_issuer_public_key(next_template, next_key)
+                    old_trust = pin_issuer_public_key(template, pinned_key)
+                    verifier = active_trust.authorization_issuer_signature_verifier
+                    key_id = next_signer.key_id
+                    for label, keys in (
+                        ("alias", {"retired-alias": pinned_key}),
+                        ("mixed", {key_id: next_key, "retired-alias": pinned_key}),
+                    ):
+                        candidate_verifier = replace(
+                            verifier, trusted_public_keys=keys,
+                            trusted_identities={k: verifier.trusted_identities[key_id] for k in keys},
+                            trusted_roles={k: verifier.trusted_roles[key_id] for k in keys},
+                        )
+                        policy = active_trust.authorization_issuer_verifier_policy
+                        candidate_trust = replace(
+                            active_trust, authorization_issuer_signature_verifier=candidate_verifier,
+                            authorization_issuer_verifier_policy=replace(policy, approved_verifiers=[
+                                replace(policy.approved_verifiers[0], verifier_policy_hash=candidate_verifier.policy_hash()),
+                            ]),
+                        )
+                        candidate = replace(
+                            successor, epoch=3, trust_digest=issuer_trust_digest(candidate_trust),
+                            issuer_key_fingerprints=issuer_key_fingerprints(candidate_trust),
+                        )
+                        assert candidate.trust_digest not in (root.trust_digest, successor.trust_digest)
+                        attack = IssuerTrustTransition(successor, candidate, "ROTATE")
+                        with pytest.raises(IssuerTrustEpochError, match="^ETR_RETIRED_KEY$"):
+                            await epoch_store.apply(
+                                root.root_id, attack, rotation_key.sign(transition_payload(attack)),
+                                rotation_public_key=rotation_public,
+                            )
+                        retired_denials.append(label)
+                    replay = IssuerTrustTransition(successor, replace(
+                        successor, epoch=3, trust_digest=issuer_trust_digest(old_trust),
+                        issuer_key_fingerprints=issuer_key_fingerprints(old_trust),
+                    ), "ROTATE")
+                    with pytest.raises(IssuerTrustEpochError, match="^ETR_RETIRED_DIGEST$"):
+                        await epoch_store.apply(
+                            root.root_id, replay, rotation_key.sign(transition_payload(replay)),
+                            rotation_public_key=rotation_public,
+                        )
+                    retired_denials.append("original")
+                    assert await epoch_store.get(root.root_id) == successor
+                    from veritas_os.policy.keycloak_current_issuer_epoch import require_current_issuer_epoch
+
+                    current_profile = replace(deployment, issuer_trust_epoch=2, issuer_trust_pin=next_pin)
+                    with pytest.raises(IssuerTrustEpochError, match="^ETR_ISSUER_KEY_SET_MISMATCH$"):
+                        await require_current_issuer_epoch(current_profile, old_trust)
+                    await require_current_issuer_epoch(current_profile, active_trust)
 
                 class CountingSigner:
                     key_id = pinned_signer.key_id
@@ -4216,6 +4277,92 @@ print(json.dumps({"blocked": blocked, "uid": os.getuid(), "gid": os.getgid(),
                     assert await store.get(new_artifact.authorization_id) is not None
                     assert posts == [new_binding.body]
                     assert len(await bridge.audit_events(require_available=True)) == 1
+                    if keyed_scenario:
+                        pending_event = f"pending-{uuid4()}"
+                        pending_association = await associate_keycloak_proposal(
+                            receipt=ProposalIPCReceipt("PROPOSAL_ONLY", str(uuid4())),
+                            event_id=pending_event, deployment=current_deployment,
+                        )
+                        assert pending_association is not None
+                        pending_attempt, pending_binding, pending_prepared = issue(
+                            tmp_path / "pending-revoke", deployment=current_deployment,
+                            event_id=pending_event, attempt_id=pending_association.attempt_id, prepare_only=True,
+                        )
+                        _, pending_inputs, _, pending_risk, pending_decision, pending_start, pending_end = pending_prepared
+                        pending_inputs = {**pending_inputs, "trust_inputs": pin_issuer_public_key(
+                            pending_inputs["trust_inputs"], next_key,
+                        )}
+                        pending = await issue_associated_keycloak_authorization(
+                            pending_risk, pending_decision, pending_start, pending_end,
+                            event_id=pending_event, attempt_id=pending_attempt,
+                            deployment=current_deployment, **pending_inputs, authorization_issuer_signer=next_signer,
+                        )
+                        assert verify_native_bind_authorization(pending, **pending_inputs).authorization_id == pending.authorization_id
+                        terminal = replace(successor, epoch=3, revoked=True)
+                        revoke_transition = IssuerTrustTransition(successor, terminal, "REVOKE")
+                        assert await epoch_store.apply(
+                            root.root_id, revoke_transition, rotation_key.sign(transition_payload(revoke_transition)),
+                            rotation_public_key=rotation_public,
+                        ) == terminal
+                        pending_executor, pending_args = wiring(
+                            (pending_attempt, pending_binding, pending, pending_inputs),
+                            deployment=current_deployment, event_id=pending_event,
+                        )
+                        with pytest.raises(module.KeycloakLabExecutionError, match="KGR_LAB_EXECUTION_STOPPED"):
+                            await pending_executor.execute(**pending_args)
+                        assert await store.get(pending.authorization_id) is None
+                        after_event = f"after-revoke-{uuid4()}"
+                        after_association = await associate_keycloak_proposal(
+                            receipt=ProposalIPCReceipt("PROPOSAL_ONLY", str(uuid4())),
+                            event_id=after_event, deployment=current_deployment,
+                        )
+                        assert after_association is not None
+                        after_attempt, _, after_prepared = issue(
+                            tmp_path / "after-revoke", deployment=current_deployment,
+                            event_id=after_event, attempt_id=after_association.attempt_id, prepare_only=True,
+                        )
+                        _, after_inputs, _, after_risk, after_decision, after_start, after_end = after_prepared
+                        after_inputs = {**after_inputs, "trust_inputs": pin_issuer_public_key(
+                            after_inputs["trust_inputs"], next_key,
+                        )}
+                        with pytest.raises(IssuerTrustEpochError, match="^ETR_ROOT_REVOKED$"):
+                            await issue_associated_keycloak_authorization(
+                                after_risk, after_decision, after_start, after_end,
+                                event_id=after_event, attempt_id=after_attempt,
+                                deployment=current_deployment, **after_inputs, authorization_issuer_signer=next_signer,
+                            )
+                        reactivate = IssuerTrustTransition(terminal, replace(
+                            terminal, epoch=4, revoked=False, trust_digest=root.trust_digest,
+                        ), "ROTATE")
+                        with pytest.raises(IssuerTrustEpochError, match="^ETR_ROOT_REVOKED$"):
+                            await epoch_store.apply(
+                                root.root_id, reactivate, rotation_key.sign(transition_payload(reactivate)),
+                                rotation_public_key=rotation_public,
+                            )
+                        assert await epoch_store.get(root.root_id) == terminal
+                        async with pool.connection() as conn:
+                            cursor = await conn.execute(
+                                "SELECT count(*) FROM public.bind_sandbox_dispatch_order WHERE authorization_id = %s",
+                                (pending.authorization_id,),
+                            )
+                            assert await cursor.fetchone() == (0,)
+                            cursor = await conn.execute(
+                                "SELECT count(*) FROM public.bind_keycloak_issuance_claims WHERE business_event_key = %s",
+                                (after_association.business_event_key,),
+                            )
+                            assert await cursor.fetchone() == (0,)
+                            cursor = await conn.execute(
+                                """SELECT epoch, operation, issuer_key_fingerprints
+                                   FROM public.issuer_trust_epoch_history WHERE root_id = %s ORDER BY epoch""",
+                                (root.root_id,),
+                            )
+                            assert await cursor.fetchall() == [
+                                (1, "GENESIS", list(root.issuer_key_fingerprints)),
+                                (2, "ROTATE", list(successor.issuer_key_fingerprints)),
+                                (3, "REVOKE", list(terminal.issuer_key_fingerprints)),
+                            ]
+                        assert posts == [new_binding.body] and len(received_requests) == 1
+                        assert len(await bridge.audit_events(require_available=True)) == 1
                 assert await store.get(old_id) is None
                 directory = os.getenv("VERITAS_KEYCLOAK_WORKER_EVIDENCE_DIR")
                 if directory:
@@ -4230,6 +4377,10 @@ print(json.dumps({"blocked": blocked, "uid": os.getuid(), "gid": os.getgid(),
                             "old_dispatch_rows": 0, "stale_claims": 0,
                             "posts": len(posts), "received_requests": len(received_requests),
                             "grant_events": len(await bridge.audit_events(require_available=True)),
+                            **({"retired_denials": retired_denials, "terminal_epoch": terminal.epoch,
+                                "terminal_revoked": terminal.revoked, "post_revoke_issue_denied": True,
+                                "post_revoke_execution_denied": True, "reactivation_denied": True,
+                                "fingerprint_mismatch_denied": True} if keyed_scenario else {}),
                         }, indent=2) + "\n", encoding="utf-8",
                     )
 
@@ -5129,6 +5280,7 @@ print(json.dumps({"blocked": blocked, "uid": os.getuid(), "gid": os.getgid(),
                 "same_authorization_32_consumers": 1,
                 "permit_boundary": 1,
                 "issuer_epoch_rotated": 1,
+                "issuer_epoch_keyed_lifecycle": 1,
                 "issuer_fence_send_first": 1,
                 "issuer_snapshot_detached": 1,
                 "reader_isolation": 1,
