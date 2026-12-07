@@ -169,7 +169,7 @@ jobs:
               "restore_after_grant", "restore_then_resume", "restore_then_resume_worker",
               "same_authorization_32_consumers", "permit_boundary",
               "issuer_snapshot_detached", "issuer_snapshot_after_consume", "issuer_snapshot_before_send",
-              "issuer_epoch_rotated", "issuer_epoch_revoked",
+              "issuer_epoch_rotated", "issuer_epoch_revoked", "issuer_epoch_keyed_lifecycle",
               "issuer_fence_revoke_first", "issuer_fence_send_first", "issuer_fence_expire_wait",
               "reader_isolation", "agent_network_none", "proposal_boundary",
               "proposal_ipc", "proposal_association",
@@ -386,6 +386,7 @@ jobs:
           cases = {
               "issuer_epoch_rotated": (False, "ETR_CURRENT_EPOCH_MISMATCH", 1),
               "issuer_epoch_revoked": (True, "ETR_ROOT_REVOKED", 0),
+              "issuer_epoch_keyed_lifecycle": (False, "ETR_CURRENT_EPOCH_MISMATCH", 1),
           }
           if {p.stem for p in root.glob("issuer_epoch_*.json")} != set(cases):
               raise SystemExit("Missing or unexpected issuer epoch evidence")
@@ -398,13 +399,21 @@ jobs:
                   "old_consumed": False, "old_dispatch_rows": 0, "stale_claims": 0,
                   "posts": posts, "received_requests": posts, "grant_events": posts,
               }
+              if scenario == "issuer_epoch_keyed_lifecycle":
+                  expected.update({
+                      "retired_denials": ["alias", "mixed", "original"],
+                      "terminal_epoch": 3, "terminal_revoked": True,
+                      "post_revoke_issue_denied": True, "post_revoke_execution_denied": True,
+                      "reactivation_denied": True, "fingerprint_mismatch_denied": True,
+                  })
               if set(evidence) != set(expected) or any(
                   type(evidence[key]) is not type(value) or evidence[key] != value
                   for key, value in expected.items()
               ):
                   raise SystemExit("Issuer epoch evidence mismatch: " + scenario)
-          print(json.dumps({"epoch_cases": 2, "stale_issuance_denials": 2,
-                            "stale_execution_denials": 2, "negative_posts": 0, "positive_posts": 1}))
+          print(json.dumps({"epoch_cases": 3, "stale_issuance_denials": 3,
+                            "stale_execution_denials": 3, "negative_posts": 0, "positive_posts": 2,
+                            "keyed_terminal_revocation": True, "retired_denials": 3}))
           PYTHON
       - name: Upload durable issuer epoch evidence
         uses: actions/upload-artifact@v4
