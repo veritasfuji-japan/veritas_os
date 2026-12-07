@@ -38,7 +38,7 @@ from veritas_os.policy.live_adapter_bind_authorization_contracts import (
     BindAuthorizationTrustInputs,
     RealBindAuthorizationGovernanceInputs,
 )
-from veritas_os.policy.keycloak_current_issuer_epoch import require_current_issuer_epoch
+from veritas_os.policy.keycloak_current_issuer_epoch import current_issuer_epoch_fence, require_current_issuer_epoch
 from veritas_os.policy.native_issuer_trust_anchor import require_pinned_issuer_trust
 from veritas_os.policy.native_bind_authorization import NativeAuthorizationSourceInputs
 from veritas_os.policy.native_bind_authorization_consumption import (
@@ -398,11 +398,11 @@ class KeycloakLabExecutor:
                     limit=1024,
                     ssl_handshake_timeout=_REQUEST_TIMEOUT,
                 )
-                await require_current_issuer_epoch(self._deployment, epoch_trust_inputs)
-                recheck()
-                consume_bound_execution_permit(permit, binding, dispatch)
-                writer.write(prefix + token + b"\r\n\r\n" + body)
-                await writer.drain()
+                async with current_issuer_epoch_fence(self._deployment, epoch_trust_inputs):
+                    recheck()
+                    consume_bound_execution_permit(permit, binding, dispatch)
+                    writer.write(prefix + token + b"\r\n\r\n" + body)
+                    await writer.drain()
                 status = await reader.readline()
                 if re.fullmatch(rb"HTTP/1\.[01] 204(?: [^\r\n]*)?\r\n", status):
                     return "HTTP_204_UNVERIFIED"
