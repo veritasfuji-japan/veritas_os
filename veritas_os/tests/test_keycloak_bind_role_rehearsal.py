@@ -1481,6 +1481,14 @@ async def test_keycloak_lab_executor_https_boundary(
 
             snapshot_scenario = scenario.startswith("issuer_snapshot_")
             epoch_scenario = scenario.startswith("issuer_epoch_")
+            if epoch_scenario:
+                # A single connection must suffice for all protected database
+                # operations; a nested pool acquisition would stall the test.
+                from veritas_os.storage import db as epoch_db_module
+
+                await close_pool()
+                monkeypatch.setattr(epoch_db_module, "_pool_min_size", lambda: 1)
+                monkeypatch.setattr(epoch_db_module, "_pool_max_size", lambda: 1)
             if snapshot_scenario or epoch_scenario:
                 from veritas_os.tests.test_live_adapter_bind_authorization import _bind_signature_setup
                 from veritas_os.tests.keycloak_issuer_process import pin_issuer_public_key
@@ -4062,7 +4070,7 @@ print(json.dumps({"blocked": blocked, "uid": os.getuid(), "gid": os.getgid(),
                         (new_attempt, new_binding, new_artifact, new_inputs),
                         deployment=current_deployment, event_id=current_event,
                     )
-                    result = await new_executor.execute(**new_args)
+                    result = await asyncio.wait_for(new_executor.execute(**new_args), 20)
                     assert result is not None and result.observation == "HTTP_204_UNVERIFIED"
                     assert await store.get(new_artifact.authorization_id) is not None
                     assert posts == [new_binding.body]
