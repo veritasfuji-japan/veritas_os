@@ -188,11 +188,12 @@ async def reserve_keycloak_dispatch(
         authorization_id=verified.authorization_id, authorization_hash=verified.authorization_hash,
         execution_intent_hash=verified.execution_intent_hash,
     )
-    async with (current_issuer_epoch_fence(deployment, trust_inputs) if deployment is not None else nullcontext()):
+    async with (current_issuer_epoch_fence(deployment, trust_inputs) if deployment is not None else nullcontext()) as fence_conn:
         if await PostgresAtomicEffectStateStore().reserve_dispatch_intent(
             record, business_event_key=binding.business_event_key,
             keycloak_intent=durable_intent.model_dump(mode="json"),
             issuance_lock_inputs=issuance_lock_inputs,
+            **({"_fence_connection": fence_conn} if fence_conn is not None else {}),
         ):
             return record
         return None
@@ -258,8 +259,8 @@ async def reserve_and_commit_keycloak_dispatch(
     try:
         deployment = inputs.get("deployment")
         async with (current_issuer_epoch_fence(deployment, inputs["trust_inputs"]) if deployment is not None else nullcontext()):
-            pool = await get_pool()
-            async with pool.connection() as conn:
+            pool = await get_pool() if fence_conn is None else None
+            async with (pool.connection() if pool is not None else nullcontext(fence_conn)) as conn:
                 await conn.execute(sandbox_restore.LOCK_SHARED)
                 recovery = await conn.execute(sandbox_restore.RECOVERY_PENDING)
                 if await recovery.fetchone() != (False,):
