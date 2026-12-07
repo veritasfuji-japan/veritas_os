@@ -223,17 +223,17 @@ class KeycloakLabExecutor:
             trust_inputs = require_pinned_issuer_trust(
                 trust_inputs, expected_digest=deployment.issuer_trust_pin,
             )
-        await require_current_issuer_epoch(deployment, trust_inputs)
-        consumed = await consume_native_bind_authorization(
-            authorization,
-            issuance_source_inputs=issuance_source_inputs,
-            governance_inputs=governance_inputs,
-            trust_inputs=trust_inputs,
-            current_source_inputs=current.source,
-            current_runtime_risk_packet=current.runtime_risk_packet,
-            now=initial.now,
-            consumption_store=PostgresAtomicAuthorizationConsumptionStore(),
-        )
+        async with current_issuer_epoch_fence(deployment, trust_inputs):
+            consumed = await consume_native_bind_authorization(
+                authorization,
+                issuance_source_inputs=issuance_source_inputs,
+                governance_inputs=governance_inputs,
+                trust_inputs=trust_inputs,
+                current_source_inputs=current.source,
+                current_runtime_risk_packet=current.runtime_risk_packet,
+                now=initial.now,
+                consumption_store=PostgresAtomicAuthorizationConsumptionStore(),
+            )
         async with asyncio.timeout(_REQUEST_TIMEOUT):
             credential = await self._resolve_writer()
         if (
