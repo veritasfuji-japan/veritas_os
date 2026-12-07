@@ -55,6 +55,8 @@ async def current_issuer_epoch_fence(
     if deployment.issuer_trust_root_id is None:
         yield
         return
-    async with PostgresIssuerTrustEpochStore().fence(deployment.issuer_trust_root_id) as current:
+    async with PostgresIssuerTrustEpochStore().fence(
+        deployment.issuer_trust_root_id, include_connection=True,
+    ) as (current, conn):
         _validate_current(deployment, trust_inputs, current)
-        yield
+        yield conn
