@@ -170,3 +170,82 @@ async def test_current_epoch_deployment_guard(epoch_db):
     await apply(store, key, public, successor, replace(successor, epoch=3, revoked=True), "REVOKE")
     with pytest.raises(IssuerTrustEpochError, match="^ETR_ROOT_REVOKED$"):
         await require_current_issuer_epoch(current)
+
+
+@pytest.mark.asyncio
+async def test_retired_key_history_independent_of_policy(epoch_db):
+    key, public, root = genesis()
+    store = PostgresIssuerTrustEpochStore()
+    a, b, c = [sha256_hex(Ed25519PrivateKey.generate().public_key().public_bytes_raw()) for _ in range(3)]
+    root = replace(root, issuer_key_fingerprints=(a,))
+    await store.bootstrap(root)
+    overlap = replace(root, epoch=2, trust_digest="b" * 64, issuer_key_fingerprints=tuple(sorted((a, b))))
+    assert await apply(store, key, public, root, overlap) == overlap
+    active = replace(overlap, epoch=3, trust_digest="c" * 64, issuer_key_fingerprints=(b,))
+    assert await apply(store, key, public, overlap, active) == active
+    for fingerprints in ((a,), tuple(sorted((a, c))), tuple(sorted((a, b)))):
+        candidate = replace(active, epoch=4, trust_digest="d" * 64, issuer_key_fingerprints=fingerprints)
+        with pytest.raises(IssuerTrustEpochError, match="^ETR_RETIRED_KEY$"):
+            await apply(store, key, public, active, candidate)
+    with pytest.raises(IssuerTrustEpochError, match="^ETR_KEY_PROFILE_MISMATCH$"):
+        await apply(store, key, public, active, replace(
+            active, epoch=4, trust_digest="d" * 64, issuer_key_fingerprints=(),
+        ))
+    assert await store.get(root.root_id) == active
+    successor = replace(active, epoch=4, trust_digest="d" * 64, issuer_key_fingerprints=(c,))
+    transition = IssuerTrustTransition(active, successor, "ROTATE")
+    signature = key.sign(transition_payload(transition))
+    altered = replace(transition, successor=replace(successor, issuer_key_fingerprints=(b,)))
+    with pytest.raises(IssuerTrustEpochError, match="^ETR_TRANSITION_SIGNATURE_INVALID$"):
+        await store.apply(root.root_id, altered, signature, rotation_public_key=public)
+    assert await store.apply(root.root_id, transition, signature, rotation_public_key=public) == successor
+    async with epoch_db.connection() as conn:
+        cursor = await conn.execute(
+            """SELECT epoch, issuer_key_fingerprints FROM public.issuer_trust_epoch_history
+               WHERE root_id = %s ORDER BY epoch""", (root.root_id,),
+        )
+        assert await cursor.fetchall() == [
+            (1, [a]), (2, sorted((a, b))), (3, [b]), (4, [c]),
+        ]
+
+
+@pytest.mark.asyncio
+async def test_keyed_epoch_requires_actual_trust(epoch_db):
+    from veritas_os.tests.test_live_adapter_bind_authorization import _bind_signature_setup
+    from veritas_os.tests.keycloak_issuer_process import pin_issuer_public_key
+    from veritas_os.policy.native_issuer_trust_anchor import issuer_key_fingerprints, issuer_trust_digest
+    from veritas_os.policy.keycloak_current_issuer_epoch import require_current_issuer_epoch
+    from veritas_os.policy.keycloak_role_grant_binding import KeycloakLabDeployment, KeycloakRoleGrantTarget
+
+    _, template, signer = _bind_signature_setup()
+    template = replace(template, authorization_issuer_signature_verifier=replace(
+        template.authorization_issuer_signature_verifier, authorization_artifact_version="v2",
+    ))
+    public = signer.private_key.public_key().public_bytes_raw()
+    trust = pin_issuer_public_key(template, public)
+    fingerprints = issuer_key_fingerprints(trust)
+    assert fingerprints == (sha256_hex(public),)
+    _, _, root = genesis()
+    root = replace(root, trust_digest=issuer_trust_digest(trust), issuer_key_fingerprints=fingerprints)
+    store = PostgresIssuerTrustEpochStore()
+    await store.bootstrap(root)
+    target = KeycloakRoleGrantTarget(
+        "https://keycloak.invalid", "veritas-rehearsal-keys",
+        str(uuid4()), str(uuid4()), str(uuid4()), str(uuid4()), "role",
+    )
+    deployment = KeycloakLabDeployment(
+        target, 18443, "test-ca", str(uuid4()), "writer", "audit-reader", "mapping-reader",
+        "reference", "scope", require_proposal_association=True, require_issuance_claim=True,
+        issuer_trust_pin=root.trust_digest, issuer_trust_root_id=root.root_id, issuer_trust_epoch=1,
+    )
+    await require_current_issuer_epoch(deployment, trust)
+    with pytest.raises(IssuerTrustEpochError, match="^ETR_ISSUER_KEY_SET_MISMATCH$"):
+        await require_current_issuer_epoch(deployment)
+    alternative = Ed25519PrivateKey.generate().public_key().public_bytes_raw()
+    other = pin_issuer_public_key(template, alternative)
+    with pytest.raises(IssuerTrustEpochError, match="^ETR_ISSUER_KEY_SET_MISMATCH$"):
+        await require_current_issuer_epoch(deployment, other)
+    inconsistent = replace(root, root_id=str(uuid4()), issuer_key_fingerprints=(sha256_hex(alternative),))
+    await store.bootstrap(inconsistent)
+    with pytest.raises(IssuerTrustEpochError, match="^ETR_ISSUER_KEY_SET_MISMATCH$"):
+        await require_current_issuer_epoch(replace(deployment, issuer_trust_root_id=inconsistent.root_id), trust)

@@ -67,6 +67,12 @@ async def test_mounted_sse_releases_subscription(monkeypatch, publish_event, ter
     monkeypatch.setattr(server.app.state, "security_startup_pid", os.getpid(), raising=False)
     hub = SSEEventHub(timestamp_factory=lambda: "test")
     monkeypatch.setattr(server, "_event_hub", hub)
+    # A mounted stream must never compete with the response's sole disconnect
+    # listener, including when the receive channel is momentarily empty.
+    async def forbidden_poll(self):
+        pytest.fail("mounted SSE generator must not poll ASGI receive")
+
+    monkeypatch.setattr(Request, "is_disconnected", forbidden_poll)
     incoming = asyncio.Queue()
     connected = asyncio.Event()
     delivered = asyncio.Event()

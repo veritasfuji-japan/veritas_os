@@ -5,11 +5,15 @@ read check is not an atomic fence against concurrent rotation; that requires
 holding a shared root lock across the relevant operation.
 """
 from veritas_os.policy.keycloak_role_grant_binding import KeycloakLabDeployment
+from veritas_os.policy.live_adapter_bind_authorization_contracts import BindAuthorizationTrustInputs
+from veritas_os.policy.native_issuer_trust_anchor import issuer_key_fingerprints, issuer_trust_digest
 from veritas_os.policy.native_issuer_trust_epoch import IssuerTrustEpochError
 from veritas_os.policy.native_issuer_trust_epoch_store import PostgresIssuerTrustEpochStore
 
 
-async def require_current_issuer_epoch(deployment: KeycloakLabDeployment) -> None:
+async def require_current_issuer_epoch(
+    deployment: KeycloakLabDeployment, trust_inputs: BindAuthorizationTrustInputs | None = None,
+) -> None:
     """Reject missing, stale, revoked or unavailable current state."""
     if type(deployment) is not KeycloakLabDeployment:
         raise IssuerTrustEpochError("ETR_DEPLOYMENT_INVALID")
@@ -24,3 +28,9 @@ async def require_current_issuer_epoch(deployment: KeycloakLabDeployment) -> Non
         or current.trust_digest != deployment.issuer_trust_pin
     ):
         raise IssuerTrustEpochError("ETR_CURRENT_EPOCH_MISMATCH")
+    if current.issuer_key_fingerprints and (
+        trust_inputs is None
+        or issuer_trust_digest(trust_inputs) != current.trust_digest
+        or issuer_key_fingerprints(trust_inputs) != current.issuer_key_fingerprints
+    ):
+        raise IssuerTrustEpochError("ETR_ISSUER_KEY_SET_MISMATCH")

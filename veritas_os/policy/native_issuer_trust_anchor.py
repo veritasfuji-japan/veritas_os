@@ -20,7 +20,7 @@ from veritas_os.policy.live_adapter_bind_authorization_contracts import (
 from veritas_os.policy.live_adapter_bind_authorization_signing import (
     TrustedEd25519BindAuthorizationVerifier,
 )
-from veritas_os.security.hash import sha256_of_canonical_json
+from veritas_os.security.hash import sha256_hex, sha256_of_canonical_json
 
 
 def issuer_trust_digest(trust: BindAuthorizationTrustInputs) -> str:
@@ -107,3 +107,12 @@ def recheck_pinned_issuer_trust(
     successful pin check as a permanent authorization.
     """
     return require_pinned_issuer_trust(snapshot, expected_digest=expected_digest)
+
+
+def issuer_key_fingerprints(trust: BindAuthorizationTrustInputs) -> tuple[str, ...]:
+    """Identify concrete issuer keys independently of policy and key aliases."""
+    issuer_trust_digest(trust)
+    return tuple(sorted({
+        sha256_hex(key)
+        for key in trust.authorization_issuer_signature_verifier.trusted_public_keys.values()
+    }))
