@@ -223,7 +223,39 @@ class KeycloakLabExecutor:
             trust_inputs = require_pinned_issuer_trust(
                 trust_inputs, expected_digest=deployment.issuer_trust_pin,
             )
-        async with current_issuer_epoch_fence(deployment, trust_inputs):
+        async with current_issuer_epoch_fence(deployment, trust_inputs) as fence_conn:
+            if fence_conn is not None:
+                # Do not consume using a clock or risk snapshot acquired before
+                # a potentially blocking root lock.
+                acquired = self._clock()
+                _window(acquired, verified)
+                if acquired.now < initial.now or acquired.monotonic_seconds < initial.monotonic_seconds:
+                    raise KeycloakLabExecutionError("KGR_LAB_CONSUMPTION_CLOCK_ROLLBACK")
+                current = self._load_current_inputs(acquired.now)
+                if type(current) is not SandboxCurrentInputs:
+                    raise KeycloakLabExecutionError("KGR_LAB_CURRENT_INPUTS_REQUIRED")
+                risk, context, _ = _recheck_native_consumption_inputs(
+                    verified,
+                    governance_inputs=current.governance,
+                    current_source_inputs=current.source,
+                    current_runtime_risk_packet=current.runtime_risk_packet,
+                    current=acquired.now,
+                )
+                if (
+                    current.source.current_credential_reference.get("credential_reference_id")
+                    != deployment.writer_reference_id
+                    or current.source.required_credential_scope != deployment.writer_scope
+                ):
+                    raise KeycloakLabExecutionError("KGR_LAB_CREDENTIAL_SCOPE_MISMATCH")
+                finished = self._clock()
+                _, latest = _window(finished, verified)
+                if (
+                    not 0 <= (finished.now - acquired.now).total_seconds() <= 1
+                    or not 0 <= finished.monotonic_seconds - acquired.monotonic_seconds <= 1
+                    or latest >= datetime.fromisoformat(risk.risk_decision.valid_until)
+                ):
+                    raise KeycloakLabExecutionError("KGR_LAB_CONSUMPTION_WINDOW_INVALID")
+                initial = acquired
             consumed = await consume_native_bind_authorization(
                 authorization,
                 issuance_source_inputs=issuance_source_inputs,
@@ -232,7 +264,7 @@ class KeycloakLabExecutor:
                 current_source_inputs=current.source,
                 current_runtime_risk_packet=current.runtime_risk_packet,
                 now=initial.now,
-                consumption_store=PostgresAtomicAuthorizationConsumptionStore(),
+                consumption_store=PostgresAtomicAuthorizationConsumptionStore(_fence_connection=fence_conn),
             )
         async with asyncio.timeout(_REQUEST_TIMEOUT):
             credential = await self._resolve_writer()
