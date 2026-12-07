@@ -249,3 +249,53 @@ async def test_keyed_epoch_requires_actual_trust(epoch_db):
     await store.bootstrap(inconsistent)
     with pytest.raises(IssuerTrustEpochError, match="^ETR_ISSUER_KEY_SET_MISMATCH$"):
         await require_current_issuer_epoch(replace(deployment, issuer_trust_root_id=inconsistent.root_id), trust)
+
+
+@pytest.mark.asyncio
+async def test_epoch_fence_orders_rotation_and_protected_operation(epoch_db):
+    key, public, root = genesis()
+    store = PostgresIssuerTrustEpochStore()
+    await store.bootstrap(root)
+    successor = replace(root, epoch=2, trust_digest="b" * 64)
+    # Observe actual PostgreSQL blocking, not an assumed scheduling delay.
+    async with store.fence(root.root_id) as current:
+        assert current == root
+        rotation = asyncio.create_task(apply(store, key, public, root, successor))
+        try:
+            async with epoch_db.connection() as observer:
+                async with asyncio.timeout(4):
+                    while True:
+                        cursor = await observer.execute(
+                            """SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                               WHERE pid <> pg_backend_pid() AND wait_event_type = 'Lock'
+                               AND query LIKE '%issuer_trust_roots%FOR UPDATE%')"""
+                        )
+                        if await cursor.fetchone() == (True,):
+                            break
+                        await observer.rollback()
+                        await asyncio.sleep(0.01)
+            assert not rotation.done()
+            assert await store.get(root.root_id) == root
+        except BaseException:
+            rotation.cancel()
+            await asyncio.gather(rotation, return_exceptions=True)
+            raise
+    assert await asyncio.wait_for(rotation, 5) == successor
+    async with store.fence(root.root_id) as current:
+        assert current == successor
+    revoked = replace(successor, epoch=3, revoked=True)
+    await apply(store, key, public, successor, revoked, "REVOKE")
+    async with store.fence(root.root_id) as current:
+        assert current == revoked
+
+
+@pytest.mark.asyncio
+async def test_epoch_fence_releases_on_failure(epoch_db):
+    key, public, root = genesis()
+    store = PostgresIssuerTrustEpochStore()
+    await store.bootstrap(root)
+    with pytest.raises(RuntimeError, match="protected failure"):
+        async with store.fence(root.root_id):
+            raise RuntimeError("protected failure")
+    successor = replace(root, epoch=2, trust_digest="b" * 64)
+    assert await asyncio.wait_for(apply(store, key, public, root, successor), 5) == successor

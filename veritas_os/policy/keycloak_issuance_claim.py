@@ -5,6 +5,8 @@ failure. Generic native issuance remains available outside this wrapper.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 import base64
 from datetime import datetime
 from typing import Any
@@ -16,7 +18,7 @@ from veritas_os.policy.keycloak_role_grant_binding import (
     ACTION, REFERENCE_PREFIX, KeycloakLabDeployment,
     build_keycloak_role_grant_binding,
 )
-from veritas_os.policy.keycloak_current_issuer_epoch import require_current_issuer_epoch
+from veritas_os.policy.keycloak_current_issuer_epoch import current_issuer_epoch_fence, require_current_issuer_epoch
 from veritas_os.policy.native_issuer_trust_anchor import require_pinned_issuer_trust
 from veritas_os.policy.native_bind_authorization import (
     NativeAuthorizationSourceInputs, NativeBindAuthorizationArtifact,
@@ -126,32 +128,31 @@ async def issue_associated_keycloak_authorization(
             trust_inputs = require_pinned_issuer_trust(
                 trust_inputs, expected_digest=deployment.issuer_trust_pin,
             )
-        await require_current_issuer_epoch(deployment, trust_inputs)
-        raw["authorization_signature"] = base64.urlsafe_b64encode(
-            signer.sign(native_bind_authorization_signature_payload(raw).encode("utf-8"))
-        ).decode("ascii")
-        artifact = verify_native_bind_authorization(
-            raw, source_inputs=source_inputs, governance_inputs=governance_inputs,
-            trust_inputs=trust_inputs,
-        )
-        async with pool.connection() as conn:
-            await conn.execute(sandbox_restore.LOCK_SHARED)
-            recovery = await conn.execute(sandbox_restore.RECOVERY_PENDING)
-            if await recovery.fetchone() != (False,):
-                raise KeycloakIssuanceClaimError("KIC_RESTORE_PENDING")
-            cursor = await conn.execute(
-                """UPDATE public.bind_keycloak_issuance_claims
-                   SET state = 'ISSUED', signature_digest = %s
-                   WHERE business_event_key = %s AND association_digest = %s
-                     AND authorization_id = %s AND state = 'CLAIMED_UNKNOWN'
-                   RETURNING authorization_id""",
-                (sha256_hex(artifact.authorization_signature.encode("ascii")),
-                 association.business_event_key, association.association_digest,
-                 artifact.authorization_id),
+        async with current_issuer_epoch_fence(deployment, trust_inputs) as fence_conn:
+            raw["authorization_signature"] = base64.urlsafe_b64encode(
+                signer.sign(native_bind_authorization_signature_payload(raw).encode("utf-8"))
+            ).decode("ascii")
+            artifact = verify_native_bind_authorization(
+                raw, source_inputs=source_inputs, governance_inputs=governance_inputs,
+                trust_inputs=trust_inputs,
             )
-            if await cursor.fetchone() != (artifact.authorization_id,):
-                raise KeycloakIssuanceClaimError("KIC_FINALIZATION_UNKNOWN")
-        await require_current_issuer_epoch(deployment, trust_inputs)
+            async with (pool.connection() if fence_conn is None else nullcontext(fence_conn)) as conn:
+                await conn.execute(sandbox_restore.LOCK_SHARED)
+                recovery = await conn.execute(sandbox_restore.RECOVERY_PENDING)
+                if await recovery.fetchone() != (False,):
+                    raise KeycloakIssuanceClaimError("KIC_RESTORE_PENDING")
+                cursor = await conn.execute(
+                    """UPDATE public.bind_keycloak_issuance_claims
+                       SET state = 'ISSUED', signature_digest = %s
+                       WHERE business_event_key = %s AND association_digest = %s
+                         AND authorization_id = %s AND state = 'CLAIMED_UNKNOWN'
+                       RETURNING authorization_id""",
+                    (sha256_hex(artifact.authorization_signature.encode("ascii")),
+                     association.business_event_key, association.association_digest,
+                     artifact.authorization_id),
+                )
+                if await cursor.fetchone() != (artifact.authorization_id,):
+                    raise KeycloakIssuanceClaimError("KIC_FINALIZATION_UNKNOWN")
         return artifact
     except KeycloakIssuanceClaimError:
         raise

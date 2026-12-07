@@ -120,6 +120,9 @@ class PostgresAtomicAuthorizationConsumptionStore:
 
     production_safe = True
 
+    def __init__(self, *, _fence_connection=None):
+        self._fence_connection = _fence_connection
+
     async def get(
         self, live_adapter_bind_authorization_id: str
     ) -> AuthorizationConsumptionRecord | None:
@@ -146,8 +149,10 @@ class PostgresAtomicAuthorizationConsumptionStore:
             from psycopg.types.json import Jsonb
             from veritas_os.storage.db import get_pool
 
-            pool = await get_pool()
-            async with pool.connection() as conn:
+            from contextlib import nullcontext
+
+            pool = await get_pool() if self._fence_connection is None else None
+            async with (pool.connection() if pool is not None else nullcontext(self._fence_connection)) as conn:
                 async with conn.transaction():
                     cur = await conn.execute(
                         "INSERT INTO bind_authorization_consumptions "

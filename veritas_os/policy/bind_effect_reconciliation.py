@@ -594,6 +594,7 @@ class PostgresAtomicEffectStateStore:
     async def reserve_dispatch_intent(
         self, record: EffectStateRecord, *, business_event_key: str, keycloak_intent: dict[str, Any],
         issuance_lock_inputs: dict[str, Any] | None = None,
+        _fence_connection=None,
     ) -> bool:
         """Commit a durable unknown outcome and its reservation in one insert.
 
@@ -612,7 +613,7 @@ class PostgresAtomicEffectStateStore:
             raise BindEffectStateError("BES_DISPATCH_INTENT_INVALID")
         return await self._insert_effect_state(
             record, business_event_key=business_event_key, keycloak_intent=keycloak_intent,
-            issuance_lock_inputs=issuance_lock_inputs,
+            issuance_lock_inputs=issuance_lock_inputs, _fence_connection=_fence_connection,
         )
 
     async def _insert_effect_state(
@@ -622,6 +623,7 @@ class PostgresAtomicEffectStateStore:
         business_event_key: str | None,
         keycloak_intent: dict[str, Any] | None = None,
         issuance_lock_inputs: dict[str, Any] | None = None,
+        _fence_connection=None,
     ) -> bool:
         try:
             from psycopg.types.json import Jsonb
@@ -676,8 +678,10 @@ class PostgresAtomicEffectStateStore:
                     record.idempotency_key,
                     Jsonb(keycloak_intent),
                 )
-            pool = await get_pool()
-            async with pool.connection() as conn:
+            from contextlib import nullcontext
+
+            pool = await get_pool() if _fence_connection is None else None
+            async with (pool.connection() if pool is not None else nullcontext(_fence_connection)) as conn:
                 if keycloak_intent is not None:
                     from veritas_os.storage import sandbox_restore
 
@@ -702,6 +706,9 @@ class PostgresAtomicEffectStateStore:
                 cur = await conn.execute(query, parameters)
                 inserted = await cur.fetchone() is not None
                 if keycloak_intent is not None and not inserted:
+                    if _fence_connection is not None:
+                        # Abort the enclosing fence transaction, including the order row.
+                        raise BindEffectStateError("BES_FENCED_RESERVATION_NOT_INSERTED")
                     await conn.rollback()
             return inserted
         except BindEffectStateError:

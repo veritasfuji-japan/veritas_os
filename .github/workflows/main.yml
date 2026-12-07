@@ -1026,8 +1026,8 @@ jobs:
           python - <<'PYTHON'
           from xml.etree import ElementTree
           cases = list(ElementTree.parse("test-reports/issuer-trust-epochs.xml").iter("testcase"))
-          if len(cases) != 5 or any(c.find(tag) is not None for c in cases for tag in ("skipped", "failure", "error")):
-              raise SystemExit("All five issuer trust epoch tests must run and pass")
+          if len(cases) != 7 or any(c.find(tag) is not None for c in cases for tag in ("skipped", "failure", "error")):
+              raise SystemExit("All seven issuer trust epoch tests must run and pass")
           PYTHON
       - name: Upload issuer trust epoch evidence
         uses: actions/upload-artifact@v4
