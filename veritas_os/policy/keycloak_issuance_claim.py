@@ -5,6 +5,8 @@ failure. Generic native issuance remains available outside this wrapper.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 import base64
 from datetime import datetime
 from typing import Any
@@ -126,7 +128,7 @@ async def issue_associated_keycloak_authorization(
             trust_inputs = require_pinned_issuer_trust(
                 trust_inputs, expected_digest=deployment.issuer_trust_pin,
             )
-        async with current_issuer_epoch_fence(deployment, trust_inputs):
+        async with current_issuer_epoch_fence(deployment, trust_inputs) as fence_conn:
             raw["authorization_signature"] = base64.urlsafe_b64encode(
                 signer.sign(native_bind_authorization_signature_payload(raw).encode("utf-8"))
             ).decode("ascii")
@@ -134,7 +136,7 @@ async def issue_associated_keycloak_authorization(
                 raw, source_inputs=source_inputs, governance_inputs=governance_inputs,
                 trust_inputs=trust_inputs,
             )
-            async with pool.connection() as conn:
+            async with (pool.connection() if fence_conn is None else nullcontext(fence_conn)) as conn:
                 await conn.execute(sandbox_restore.LOCK_SHARED)
                 recovery = await conn.execute(sandbox_restore.RECOVERY_PENDING)
                 if await recovery.fetchone() != (False,):
