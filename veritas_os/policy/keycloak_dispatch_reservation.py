@@ -258,7 +258,7 @@ async def reserve_and_commit_keycloak_dispatch(
         return None
     try:
         deployment = inputs.get("deployment")
-        async with (current_issuer_epoch_fence(deployment, inputs["trust_inputs"]) if deployment is not None else nullcontext()):
+        async with (current_issuer_epoch_fence(deployment, inputs["trust_inputs"]) if deployment is not None else nullcontext()) as fence_conn:
             pool = await get_pool() if fence_conn is None else None
             async with (pool.connection() if pool is not None else nullcontext(fence_conn)) as conn:
                 await conn.execute(sandbox_restore.LOCK_SHARED)
