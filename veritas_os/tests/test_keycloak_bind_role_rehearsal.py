@@ -1278,6 +1278,9 @@ async def lab_db_pool(monkeypatch):
         "issuer_epoch_rotated",
         "issuer_epoch_revoked",
         "issuer_epoch_keyed_lifecycle",
+        "issuer_fault_missing_root",
+        "issuer_fault_db_unavailable",
+        "issuer_fault_read_denied",
         "issuer_fence_revoke_first",
         "issuer_fence_send_first",
         "issuer_fence_expire_wait",
@@ -1485,8 +1488,9 @@ async def test_keycloak_lab_executor_https_boundary(
 
             snapshot_scenario = scenario.startswith("issuer_snapshot_")
             fence_scenario = scenario.startswith("issuer_fence_")
-            keyed_scenario = scenario == "issuer_epoch_keyed_lifecycle" or fence_scenario
-            epoch_scenario = scenario.startswith("issuer_epoch_") or fence_scenario
+            fault_scenario = scenario.startswith("issuer_fault_")
+            keyed_scenario = scenario == "issuer_epoch_keyed_lifecycle" or fence_scenario or fault_scenario
+            epoch_scenario = scenario.startswith("issuer_epoch_") or fence_scenario or fault_scenario
             if epoch_scenario and not fence_scenario:
                 # A single connection must suffice for all protected database
                 # operations; a nested pool acquisition would stall the test.
@@ -3983,6 +3987,123 @@ print(json.dumps({"blocked": blocked, "uid": os.getuid(), "gid": os.getgid(),
                             "confirmation_hash": evidence["confirmation_hash"],
                         }, indent=2) + "\n", encoding="utf-8",
                     )
+            elif fault_scenario:
+                from contextlib import asynccontextmanager
+                from psycopg import OperationalError
+                from psycopg.errors import InsufficientPrivilege
+                from veritas_os.storage import db
+
+                bridge = KeycloakBridge(upstream, keycloak, None)
+                store = PostgresAtomicAuthorizationConsumptionStore()
+                assert await store.get(first[2].authorization_id) is None
+                fault_event = f"fault-{uuid4()}"
+                fault_association = await associate_keycloak_proposal(
+                    receipt=ProposalIPCReceipt("PROPOSAL_ONLY", str(uuid4())),
+                    event_id=fault_event, deployment=deployment,
+                )
+                assert fault_association is not None
+                fault_attempt, _, prepared = issue(
+                    tmp_path / "fault-issue", deployment=deployment, event_id=fault_event,
+                    attempt_id=fault_association.attempt_id, prepare_only=True,
+                )
+                _, fault_inputs, _, fault_risk, fault_decision, fault_start, fault_end = prepared
+                fault_inputs = {**fault_inputs, "trust_inputs": pin_issuer_public_key(
+                    fault_inputs["trust_inputs"], pinned_key,
+                )}
+
+                class CountingFaultSigner:
+                    key_id = pinned_signer.key_id
+                    algorithm = pinned_signer.algorithm
+                    identity = pinned_signer.identity
+                    role = pinned_signer.role
+                    calls = 0
+
+                    def sign(self, payload):
+                        self.calls += 1
+                        return pinned_signer.sign(payload)
+
+                counted = CountingFaultSigner()
+                actual_pool = await db.get_pool()
+                reads = []
+                missing_id = str(uuid4())
+
+                class ReadFaultConnection:
+                    def __init__(self, conn):
+                        self.conn = conn
+
+                    def transaction(self):
+                        return self.conn.transaction()
+
+                    async def execute(self, sql, params=None):
+                        if "FROM public.issuer_trust_roots WHERE root_id" in sql:
+                            reads.append(scenario)
+                            if scenario == "issuer_fault_read_denied":
+                                raise InsufficientPrivilege("injected issuer root read denial")
+                            assert scenario == "issuer_fault_missing_root"
+                            # Real query against an absent root, not a mocked row.
+                            return await self.conn.execute(sql, (missing_id,))
+                        return await self.conn.execute(sql, params)
+
+                class ReadFaultPool:
+                    @asynccontextmanager
+                    async def connection(self, *pos, **kw):
+                        async with actual_pool.connection(*pos, **kw) as conn:
+                            yield ReadFaultConnection(conn)
+
+                async def fault_pool():
+                    if scenario == "issuer_fault_db_unavailable":
+                        reads.append(scenario)
+                        raise OperationalError("injected database acquisition failure")
+                    return ReadFaultPool()
+
+                code = (
+                    "ETR_ROOT_REQUIRED" if scenario == "issuer_fault_missing_root"
+                    else "ETR_STORAGE_UNKNOWN"
+                )
+                with monkeypatch.context() as patch:
+                    patch.setattr(db, "get_pool", fault_pool)
+                    with pytest.raises(IssuerTrustEpochError, match=f"^{code}$"):
+                        await issue_associated_keycloak_authorization(
+                            fault_risk, fault_decision, fault_start, fault_end,
+                            event_id=fault_event, attempt_id=fault_attempt,
+                            deployment=deployment, **fault_inputs, authorization_issuer_signer=counted,
+                        )
+                    with pytest.raises(module.KeycloakLabExecutionError, match="KGR_LAB_EXECUTION_STOPPED"):
+                        await executor.execute(**args)
+                assert reads == [scenario, scenario]
+                assert counted.calls == 0
+                assert await store.get(first[2].authorization_id) is None
+                async with actual_pool.connection() as conn:
+                    cursor = await conn.execute(
+                        "SELECT count(*) FROM public.bind_keycloak_issuance_claims WHERE business_event_key = %s",
+                        (fault_association.business_event_key,),
+                    )
+                    assert await cursor.fetchone() == (0,)
+                    cursor = await conn.execute(
+                        "SELECT count(*) FROM public.bind_sandbox_dispatch_order WHERE authorization_id = %s",
+                        (first[2].authorization_id,),
+                    )
+                    assert await cursor.fetchone() == (0,)
+                assert posts == [] and received_requests == []
+                assert await bridge.mappings() == []
+                assert await bridge.audit_events(require_available=True) == []
+                assert await epoch_store.get(root.root_id) == root
+                directory = os.getenv("VERITAS_KEYCLOAK_WORKER_EVIDENCE_DIR")
+                if directory:
+                    evidence_dir = Path(directory)
+                    evidence_dir.mkdir(parents=True, exist_ok=True)
+                    (evidence_dir / f"{scenario}.json").write_text(
+                        json.dumps({
+                            "tested_sha": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+                            "scenario": scenario, "fault_observations": len(reads),
+                            "issuance_rejection": code, "sign_calls": counted.calls,
+                            "issuance_claims": 0, "consumed": False, "dispatch_rows": 0,
+                            "posts": len(posts), "received_requests": len(received_requests),
+                            "grant_events": len(await bridge.audit_events(require_available=True)),
+                            "root_unchanged_after_fault": True,
+                        }, indent=2) + "\n", encoding="utf-8",
+                    )
+
             elif fence_scenario:
                 from contextlib import asynccontextmanager, nullcontext
                 from psycopg import AsyncConnection
