@@ -170,6 +170,7 @@ jobs:
               "same_authorization_32_consumers", "permit_boundary",
               "issuer_snapshot_detached", "issuer_snapshot_after_consume", "issuer_snapshot_before_send",
               "issuer_epoch_rotated", "issuer_epoch_revoked",
+              "issuer_fence_revoke_first", "issuer_fence_send_first", "issuer_fence_expire_wait",
               "reader_isolation", "agent_network_none", "proposal_boundary",
               "proposal_ipc", "proposal_association",
               "mandatory_association",
