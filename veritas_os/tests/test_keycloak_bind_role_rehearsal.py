@@ -1277,6 +1277,9 @@ async def lab_db_pool(monkeypatch):
         "permit_boundary",
         "issuer_epoch_rotated",
         "issuer_epoch_revoked",
+        "issuer_fence_revoke_first",
+        "issuer_fence_send_first",
+        "issuer_fence_expire_wait",
         "issuer_snapshot_detached",
         "issuer_snapshot_after_consume",
         "issuer_snapshot_before_send",
@@ -1390,7 +1393,7 @@ async def test_keycloak_lab_executor_https_boundary(
                 try:
                     raw = await reader.readuntil(b"\r\n\r\n")
                 except asyncio.IncompleteReadError as exc:
-                    if scenario == "permit_boundary" and not exc.partial:
+                    if (scenario == "permit_boundary" or scenario.startswith("issuer_fence_")) and not exc.partial:
                         # A TLS connection without HTTP bytes is not a POST.
                         return
                     raise
@@ -1480,8 +1483,9 @@ async def test_keycloak_lab_executor_https_boundary(
                 return attempt_id, binding, artifact, inputs
 
             snapshot_scenario = scenario.startswith("issuer_snapshot_")
-            epoch_scenario = scenario.startswith("issuer_epoch_")
-            if epoch_scenario:
+            fence_scenario = scenario.startswith("issuer_fence_")
+            epoch_scenario = scenario.startswith("issuer_epoch_") or fence_scenario
+            if epoch_scenario and not fence_scenario:
                 # A single connection must suffice for all protected database
                 # operations; a nested pool acquisition would stall the test.
                 from veritas_os.storage import db as epoch_db_module
@@ -1724,6 +1728,7 @@ async def test_keycloak_lab_executor_https_boundary(
             second = issue(tmp_path / "second") if scenario == "contention" else None
             expected_path = first[1].endpoint_url.removeprefix(target.origin)
             clock_advanced = False
+            fence_expired = False
 
             staging = scenario in STAGING_SCENARIOS
             restart = staging and scenario.endswith("_restart")
@@ -1739,6 +1744,8 @@ async def test_keycloak_lab_executor_https_boundary(
 
                 def clock():
                     now = initial + timedelta(seconds=elapsed)
+                    if fence_expired:
+                        now = datetime.fromisoformat(artifact.valid_until)
                     uncertainty = 0.25 if scenario == "risk_expires" and elapsed else 0
                     return SandboxClockReading(now, elapsed, now, uncertainty)
 
@@ -3969,6 +3976,140 @@ print(json.dumps({"blocked": blocked, "uid": os.getuid(), "gid": os.getgid(),
                             "confirmation_hash": evidence["confirmation_hash"],
                         }, indent=2) + "\n", encoding="utf-8",
                     )
+            elif fence_scenario:
+                from contextlib import asynccontextmanager, nullcontext
+                from psycopg import AsyncConnection
+                from veritas_os.storage import db
+
+                bridge = KeycloakBridge(upstream, keycloak, None)
+                store = PostgresAtomicAuthorizationConsumptionStore()
+                authorization_id = first[2].authorization_id
+                assert await store.get(authorization_id) is None
+                actual_fence = module.current_issuer_epoch_fence
+                entered = asyncio.Event()
+                release = asyncio.Event()
+                successor = replace(root, epoch=2, revoked=True)
+                transition = IssuerTrustTransition(root, successor, "REVOKE")
+                calls = 0
+
+                async def revoke():
+                    return await epoch_store.apply(
+                        root.root_id, transition, rotation_key.sign(transition_payload(transition)),
+                        rotation_public_key=rotation_public,
+                    )
+
+                @asynccontextmanager
+                async def observed_fence(*fence_args, **fence_kwargs):
+                    nonlocal calls
+                    calls += 1
+                    if calls == 1 and scenario != "issuer_fence_send_first":
+                        entered.set()
+                        await release.wait()
+                    async with actual_fence(*fence_args, **fence_kwargs) as conn:
+                        if calls == 2 and scenario == "issuer_fence_send_first":
+                            entered.set()
+                            await release.wait()
+                        yield conn
+
+                monkeypatch.setattr(module, "current_issuer_epoch_fence", observed_fence)
+
+                async def wait_for_lock(observer, mode, blocker):
+                    async with asyncio.timeout(4):
+                        while True:
+                            cursor = await observer.execute(
+                                """SELECT EXISTS (
+                                    SELECT 1 FROM pg_stat_activity
+                                    WHERE wait_event_type = 'Lock'
+                                      AND %s = ANY(pg_blocking_pids(pid))
+                                      AND query LIKE %s
+                                )""", (blocker, "%issuer_trust_roots%FOR " + mode + "%"),
+                            )
+                            if await cursor.fetchone() == (True,):
+                                return
+                            await asyncio.sleep(0.01)
+
+                dsn = db._normalize_dsn(os.environ["VERITAS_DATABASE_URL"])
+                execution_task = None
+                revoke_task = None
+                try:
+                    async with await AsyncConnection.connect(dsn, autocommit=True) as observer:
+                        if scenario == "issuer_fence_send_first":
+                            execution_task = asyncio.create_task(executor.execute(**args))
+                            await asyncio.wait_for(entered.wait(), 10)
+                            cursor = await observer.execute(
+                                """SELECT pid FROM pg_stat_activity
+                                   WHERE query LIKE '%issuer_trust_roots%FOR SHARE%'
+                                     AND state = 'idle in transaction'
+                                     AND pid <> pg_backend_pid()"""
+                            )
+                            holders = await cursor.fetchall()
+                            assert len(holders) == 1
+                            revoke_task = asyncio.create_task(revoke())
+                            await wait_for_lock(observer, "UPDATE", holders[0][0])
+                            assert not revoke_task.done()
+                            assert posts == [] and received_requests == []
+                            release.set()
+                            result = await asyncio.wait_for(execution_task, 15)
+                            assert result is not None and result.observation == "HTTP_204_UNVERIFIED"
+                            assert await asyncio.wait_for(revoke_task, 5) == successor
+                            assert await store.get(authorization_id) is not None
+                            assert posts == [first[1].body]
+                            assert len(await bridge.audit_events(require_available=True)) == 1
+                        else:
+                            execution_task = asyncio.create_task(executor.execute(**args))
+                            await asyncio.wait_for(entered.wait(), 10)
+                            async with await AsyncConnection.connect(dsn) as blocker:
+                                async with blocker.transaction():
+                                    cursor = await blocker.execute(
+                                        "SELECT root_id FROM public.issuer_trust_roots WHERE root_id=%s FOR UPDATE",
+                                        (root.root_id,),
+                                    )
+                                    assert await cursor.fetchone() == (root.root_id,)
+                                    cursor = await blocker.execute("SELECT pg_backend_pid()")
+                                    blocker_pid = (await cursor.fetchone())[0]
+                                    release.set()
+                                    await wait_for_lock(observer, "SHARE", blocker_pid)
+                                    assert not execution_task.done()
+                                    assert await store.get(authorization_id) is None
+                                    if scenario == "issuer_fence_expire_wait":
+                                        fence_expired = True
+                                    else:
+                                        class HeldPool:
+                                            def connection(self):
+                                                return nullcontext(blocker)
+
+                                        async def held_pool():
+                                            return HeldPool()
+
+                                        with monkeypatch.context() as patch:
+                                            patch.setattr(db, "get_pool", held_pool)
+                                            assert await revoke() == successor
+                            with pytest.raises(module.KeycloakLabExecutionError, match="KGR_LAB_EXECUTION_STOPPED"):
+                                await asyncio.wait_for(execution_task, 10)
+                            assert await store.get(authorization_id) is None
+                            assert posts == [] and received_requests == []
+                            assert await bridge.mappings() == []
+                            assert await bridge.audit_events(require_available=True) == []
+                            pool = await db.get_pool()
+                            async with pool.connection() as conn:
+                                cursor = await conn.execute(
+                                    "SELECT count(*) FROM public.bind_sandbox_dispatch_order WHERE authorization_id=%s",
+                                    (authorization_id,),
+                                )
+                                assert await cursor.fetchone() == (0,)
+                            assert await epoch_store.get(root.root_id) == (
+                                root if scenario == "issuer_fence_expire_wait" else successor
+                            )
+                finally:
+                    release.set()
+                    for task in (execution_task, revoke_task):
+                        if task is not None and not task.done():
+                            task.cancel()
+                    await asyncio.gather(
+                        *(task for task in (execution_task, revoke_task) if task is not None),
+                        return_exceptions=True,
+                    )
+
             elif epoch_scenario:
                 from veritas_os.policy.native_bind_authorization import verify_native_bind_authorization
                 from veritas_os.storage.db import get_pool
@@ -4988,6 +5129,7 @@ print(json.dumps({"blocked": blocked, "uid": os.getuid(), "gid": os.getgid(),
                 "same_authorization_32_consumers": 1,
                 "permit_boundary": 1,
                 "issuer_epoch_rotated": 1,
+                "issuer_fence_send_first": 1,
                 "issuer_snapshot_detached": 1,
                 "reader_isolation": 1,
                 "proposal_boundary": 1,
