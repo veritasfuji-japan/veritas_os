@@ -4277,6 +4277,92 @@ print(json.dumps({"blocked": blocked, "uid": os.getuid(), "gid": os.getgid(),
                     assert await store.get(new_artifact.authorization_id) is not None
                     assert posts == [new_binding.body]
                     assert len(await bridge.audit_events(require_available=True)) == 1
+                    if keyed_scenario:
+                        pending_event = f"pending-{uuid4()}"
+                        pending_association = await associate_keycloak_proposal(
+                            receipt=ProposalIPCReceipt("PROPOSAL_ONLY", str(uuid4())),
+                            event_id=pending_event, deployment=current_deployment,
+                        )
+                        assert pending_association is not None
+                        pending_attempt, pending_binding, pending_prepared = issue(
+                            tmp_path / "pending-revoke", deployment=current_deployment,
+                            event_id=pending_event, attempt_id=pending_association.attempt_id, prepare_only=True,
+                        )
+                        _, pending_inputs, _, pending_risk, pending_decision, pending_start, pending_end = pending_prepared
+                        pending_inputs = {**pending_inputs, "trust_inputs": pin_issuer_public_key(
+                            pending_inputs["trust_inputs"], next_key,
+                        )}
+                        pending = await issue_associated_keycloak_authorization(
+                            pending_risk, pending_decision, pending_start, pending_end,
+                            event_id=pending_event, attempt_id=pending_attempt,
+                            deployment=current_deployment, **pending_inputs, authorization_issuer_signer=next_signer,
+                        )
+                        assert verify_native_bind_authorization(pending, **pending_inputs).authorization_id == pending.authorization_id
+                        terminal = replace(successor, epoch=3, revoked=True)
+                        revoke_transition = IssuerTrustTransition(successor, terminal, "REVOKE")
+                        assert await epoch_store.apply(
+                            root.root_id, revoke_transition, rotation_key.sign(transition_payload(revoke_transition)),
+                            rotation_public_key=rotation_public,
+                        ) == terminal
+                        pending_executor, pending_args = wiring(
+                            (pending_attempt, pending_binding, pending, pending_inputs),
+                            deployment=current_deployment, event_id=pending_event,
+                        )
+                        with pytest.raises(module.KeycloakLabExecutionError, match="KGR_LAB_EXECUTION_STOPPED"):
+                            await pending_executor.execute(**pending_args)
+                        assert await store.get(pending.authorization_id) is None
+                        after_event = f"after-revoke-{uuid4()}"
+                        after_association = await associate_keycloak_proposal(
+                            receipt=ProposalIPCReceipt("PROPOSAL_ONLY", str(uuid4())),
+                            event_id=after_event, deployment=current_deployment,
+                        )
+                        assert after_association is not None
+                        after_attempt, _, after_prepared = issue(
+                            tmp_path / "after-revoke", deployment=current_deployment,
+                            event_id=after_event, attempt_id=after_association.attempt_id, prepare_only=True,
+                        )
+                        _, after_inputs, _, after_risk, after_decision, after_start, after_end = after_prepared
+                        after_inputs = {**after_inputs, "trust_inputs": pin_issuer_public_key(
+                            after_inputs["trust_inputs"], next_key,
+                        )}
+                        with pytest.raises(IssuerTrustEpochError, match="^ETR_ROOT_REVOKED$"):
+                            await issue_associated_keycloak_authorization(
+                                after_risk, after_decision, after_start, after_end,
+                                event_id=after_event, attempt_id=after_attempt,
+                                deployment=current_deployment, **after_inputs, authorization_issuer_signer=next_signer,
+                            )
+                        reactivate = IssuerTrustTransition(terminal, replace(
+                            terminal, epoch=4, revoked=False, trust_digest=root.trust_digest,
+                        ), "ROTATE")
+                        with pytest.raises(IssuerTrustEpochError, match="^ETR_ROOT_REVOKED$"):
+                            await epoch_store.apply(
+                                root.root_id, reactivate, rotation_key.sign(transition_payload(reactivate)),
+                                rotation_public_key=rotation_public,
+                            )
+                        assert await epoch_store.get(root.root_id) == terminal
+                        async with pool.connection() as conn:
+                            cursor = await conn.execute(
+                                "SELECT count(*) FROM public.bind_sandbox_dispatch_order WHERE authorization_id = %s",
+                                (pending.authorization_id,),
+                            )
+                            assert await cursor.fetchone() == (0,)
+                            cursor = await conn.execute(
+                                "SELECT count(*) FROM public.bind_keycloak_issuance_claims WHERE business_event_key = %s",
+                                (after_association.business_event_key,),
+                            )
+                            assert await cursor.fetchone() == (0,)
+                            cursor = await conn.execute(
+                                """SELECT epoch, operation, issuer_key_fingerprints
+                                   FROM public.issuer_trust_epoch_history WHERE root_id = %s ORDER BY epoch""",
+                                (root.root_id,),
+                            )
+                            assert await cursor.fetchall() == [
+                                (1, "GENESIS", list(root.issuer_key_fingerprints)),
+                                (2, "ROTATE", list(successor.issuer_key_fingerprints)),
+                                (3, "REVOKE", list(terminal.issuer_key_fingerprints)),
+                            ]
+                        assert posts == [new_binding.body] and len(received_requests) == 1
+                        assert len(await bridge.audit_events(require_available=True)) == 1
                 assert await store.get(old_id) is None
                 directory = os.getenv("VERITAS_KEYCLOAK_WORKER_EVIDENCE_DIR")
                 if directory:
@@ -4291,6 +4377,10 @@ print(json.dumps({"blocked": blocked, "uid": os.getuid(), "gid": os.getgid(),
                             "old_dispatch_rows": 0, "stale_claims": 0,
                             "posts": len(posts), "received_requests": len(received_requests),
                             "grant_events": len(await bridge.audit_events(require_available=True)),
+                            **({"retired_denials": retired_denials, "terminal_epoch": terminal.epoch,
+                                "terminal_revoked": terminal.revoked, "post_revoke_issue_denied": True,
+                                "post_revoke_execution_denied": True, "reactivation_denied": True,
+                                "fingerprint_mismatch_denied": True} if keyed_scenario else {}),
                         }, indent=2) + "\n", encoding="utf-8",
                     )
 
