@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import Any, Literal, NotRequired, TypedDict, Unpack
 
@@ -32,7 +33,7 @@ from veritas_os.policy.live_adapter_bind_authorization_consumption_store import 
     PostgresAtomicAuthorizationConsumptionStore,
     build_authorization_consumption_record,
 )
-from veritas_os.policy.keycloak_current_issuer_epoch import require_current_issuer_epoch
+from veritas_os.policy.keycloak_current_issuer_epoch import current_issuer_epoch_fence, require_current_issuer_epoch
 from veritas_os.policy.native_issuer_trust_anchor import require_pinned_issuer_trust
 from veritas_os.policy.native_bind_authorization import (
     NativeAuthorizationSourceInputs,
@@ -187,13 +188,14 @@ async def reserve_keycloak_dispatch(
         authorization_id=verified.authorization_id, authorization_hash=verified.authorization_hash,
         execution_intent_hash=verified.execution_intent_hash,
     )
-    if await PostgresAtomicEffectStateStore().reserve_dispatch_intent(
-        record, business_event_key=binding.business_event_key,
-        keycloak_intent=durable_intent.model_dump(mode="json"),
-        issuance_lock_inputs=issuance_lock_inputs,
-    ):
-        return record
-    return None
+    async with (current_issuer_epoch_fence(deployment, trust_inputs) if deployment is not None else nullcontext()):
+        if await PostgresAtomicEffectStateStore().reserve_dispatch_intent(
+            record, business_event_key=binding.business_event_key,
+            keycloak_intent=durable_intent.model_dump(mode="json"),
+            issuance_lock_inputs=issuance_lock_inputs,
+        ):
+            return record
+        return None
 
 
 async def revoke_keycloak_authorization(
@@ -255,37 +257,36 @@ async def reserve_and_commit_keycloak_dispatch(
         return None
     try:
         deployment = inputs.get("deployment")
-        if deployment is not None:
-            await require_current_issuer_epoch(deployment, inputs["trust_inputs"])
-        pool = await get_pool()
-        async with pool.connection() as conn:
-            await conn.execute(sandbox_restore.LOCK_SHARED)
-            recovery = await conn.execute(sandbox_restore.RECOVERY_PENDING)
-            if await recovery.fetchone() != (False,):
-                return None
-            if deployment is not None and deployment.require_issuance_claim:
-                from veritas_os.policy.keycloak_issuance_claim import (
-                    _lock_keycloak_issued_authorization,
-                )
-
-                verification_inputs = {
-                    k: v for k, v in inputs.items() if k not in ("consumption", "deployment")
-                }
-                if deployment.issuer_trust_pin is not None:
-                    verification_inputs["trust_inputs"] = require_pinned_issuer_trust(
-                        inputs["trust_inputs"], expected_digest=deployment.issuer_trust_pin,
+        async with (current_issuer_epoch_fence(deployment, inputs["trust_inputs"]) if deployment is not None else nullcontext()):
+            pool = await get_pool()
+            async with pool.connection() as conn:
+                await conn.execute(sandbox_restore.LOCK_SHARED)
+                recovery = await conn.execute(sandbox_restore.RECOVERY_PENDING)
+                if await recovery.fetchone() != (False,):
+                    return None
+                if deployment is not None and deployment.require_issuance_claim:
+                    from veritas_os.policy.keycloak_issuance_claim import (
+                        _lock_keycloak_issued_authorization,
                     )
-                verified, _ = _verify_keycloak_dispatch(**verification_inputs)
-                await _lock_keycloak_issued_authorization(
-                    conn, event_id=inputs["event_id"], attempt_id=inputs["attempt_id"],
-                    deployment=deployment, verified=verified,
+
+                    verification_inputs = {
+                        k: v for k, v in inputs.items() if k not in ("consumption", "deployment")
+                    }
+                    if deployment.issuer_trust_pin is not None:
+                        verification_inputs["trust_inputs"] = require_pinned_issuer_trust(
+                            inputs["trust_inputs"], expected_digest=deployment.issuer_trust_pin,
+                        )
+                    verified, _ = _verify_keycloak_dispatch(**verification_inputs)
+                    await _lock_keycloak_issued_authorization(
+                        conn, event_id=inputs["event_id"], attempt_id=inputs["attempt_id"],
+                        deployment=deployment, verified=verified,
+                    )
+                cursor = await conn.execute(
+                    "SELECT * FROM public.commit_keycloak_dispatch_order(%s, %s, %s)",
+                    (record.authorization_id, record.operation_id, record.record_hash),
                 )
-            cursor = await conn.execute(
-                "SELECT * FROM public.commit_keycloak_dispatch_order(%s, %s, %s)",
-                (record.authorization_id, record.operation_id, record.record_hash),
-            )
-            applied = await cursor.fetchone() is not None
-        return record if applied else None
+                applied = await cursor.fetchone() is not None
+            return record if applied else None
     except Exception:
         raise BindEffectStateError("KGR_DISPATCH_COMMIT_FAILED_OR_UNKNOWN") from None
 
