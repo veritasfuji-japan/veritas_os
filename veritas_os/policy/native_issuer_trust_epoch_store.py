@@ -6,6 +6,8 @@ untrusted direct SQL writers, or restoring an earlier database snapshot.
 """
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
+
 from veritas_os.policy.native_issuer_trust_epoch import (
     IssuerTrustEpoch,
     IssuerTrustEpochError,
@@ -75,6 +77,30 @@ class PostgresIssuerTrustEpochStore:
             raise
         except Exception:
             raise IssuerTrustEpochError("ETR_STORAGE_UNKNOWN") from None
+
+    @asynccontextmanager
+    async def fence(self, root_id: str):
+        """Hold a shared row lock through one bounded trusted operation.
+
+        The writer's FOR UPDATE conflicts with this lock. A live connection
+        and transaction are required; this is not a provider-side fence.
+        Exceptions from the protected operation propagate unchanged.
+        """
+        from veritas_os.storage.db import get_pool
+
+        pool = await get_pool()
+        async with pool.connection(timeout=5) as conn, conn.transaction():
+            await conn.execute("SET LOCAL lock_timeout = '5s'")
+            await _restore_guard(conn)
+            cursor = await conn.execute(
+                """SELECT root_id, epoch, trust_digest, rotation_key_digest, revoked, issuer_key_fingerprints
+                   FROM public.issuer_trust_roots WHERE root_id = %s FOR SHARE""",
+                (root_id,),
+            )
+            row = await cursor.fetchone()
+            if row is None:
+                raise IssuerTrustEpochError("ETR_ROOT_REQUIRED")
+            yield IssuerTrustEpoch(*row[:5], issuer_key_fingerprints=tuple(row[5]))
 
     async def apply(
         self, root_id: str, transition: IssuerTrustTransition, signature: bytes,
