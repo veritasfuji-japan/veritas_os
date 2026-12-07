@@ -79,7 +79,7 @@ class PostgresIssuerTrustEpochStore:
             raise IssuerTrustEpochError("ETR_STORAGE_UNKNOWN") from None
 
     @asynccontextmanager
-    async def fence(self, root_id: str):
+    async def fence(self, root_id: str, *, include_connection: bool = False):
         """Hold a shared row lock through one bounded trusted operation.
 
         The writer's FOR UPDATE conflicts with this lock. A live connection
@@ -100,7 +100,8 @@ class PostgresIssuerTrustEpochStore:
             row = await cursor.fetchone()
             if row is None:
                 raise IssuerTrustEpochError("ETR_ROOT_REQUIRED")
-            yield IssuerTrustEpoch(*row[:5], issuer_key_fingerprints=tuple(row[5]))
+            current = IssuerTrustEpoch(*row[:5], issuer_key_fingerprints=tuple(row[5]))
+            yield (current, conn) if include_connection else current
 
     async def apply(
         self, root_id: str, transition: IssuerTrustTransition, signature: bytes,
