@@ -1026,8 +1026,23 @@ jobs:
           python - <<'PYTHON'
           from xml.etree import ElementTree
           cases = list(ElementTree.parse("test-reports/issuer-trust-epochs.xml").iter("testcase"))
-          if len(cases) != 7 or any(c.find(tag) is not None for c in cases for tag in ("skipped", "failure", "error")):
-              raise SystemExit("All seven issuer trust epoch tests must run and pass")
+          expected = {
+              "test_atomic_rotation_contention_and_history",
+              "test_history_mutation_rejected",
+              "test_current_epoch_deployment_guard",
+              "test_retired_key_history_independent_of_policy",
+              "test_keyed_epoch_requires_actual_trust",
+              "test_epoch_fence_orders_rotation_and_protected_operation",
+              "test_epoch_fence_releases_on_failure",
+              "test_reference_provider_atomic_effect_and_replay",
+              "test_reference_provider_revoke_first_and_unknown_issuer",
+          }
+          names = [c.attrib.get("name") for c in cases]
+          if len(names) != len(expected) or set(names) != expected:
+              raise SystemExit(f"Issuer trust/provider evidence mismatch: missing={expected - set(names)}, unexpected={set(names) - expected}, count={len(names)}")
+          if any(c.find(tag) is not None for c in cases for tag in ("skipped", "failure", "error")):
+              raise SystemExit("All nine issuer trust epoch and reference provider tests must run and pass")
+          print("issuer_trust_epoch_tests=7 reference_provider_tests=2 total=9")
           PYTHON
       - name: Upload issuer trust epoch evidence
         uses: actions/upload-artifact@v4
