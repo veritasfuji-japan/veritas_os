@@ -1036,13 +1036,18 @@ jobs:
               "test_epoch_fence_releases_on_failure",
               "test_reference_provider_atomic_effect_and_replay",
               "test_reference_provider_revoke_first_and_unknown_issuer",
+              "test_reference_provider_session_loss_rolls_back[before_insert]",
+              "test_reference_provider_session_loss_rolls_back[after_insert]",
+              "test_reference_provider_effect_first_blocks_revocation",
+              "test_reference_provider_commit_response_loss_no_duplicate",
+              "test_reference_provider_ledger_immutable",
           }
           names = [c.attrib.get("name") for c in cases]
           if len(names) != len(expected) or set(names) != expected:
               raise SystemExit(f"Issuer trust/provider evidence mismatch: missing={expected - set(names)}, unexpected={set(names) - expected}, count={len(names)}")
           if any(c.find(tag) is not None for c in cases for tag in ("skipped", "failure", "error")):
-              raise SystemExit("All nine issuer trust epoch and reference provider tests must run and pass")
-          print("issuer_trust_epoch_tests=7 reference_provider_tests=2 total=9")
+              raise SystemExit("All fourteen issuer trust epoch and reference provider tests must run and pass")
+          print("issuer_trust_epoch_tests=7 reference_provider_tests=2 reference_provider_fault_tests=5 total=14")
           PYTHON
       - name: Upload issuer trust epoch evidence
         uses: actions/upload-artifact@v4
