@@ -1291,6 +1291,9 @@ async def lab_db_pool(monkeypatch):
         "issuer_loss_reserve",
         "issuer_loss_commit",
         "issuer_loss_send",
+        "issuer_gap_sign",
+        "issuer_gap_send",
+        "issuer_gap_after_send",
         "issuer_fence_revoke_first",
         "issuer_fence_send_first",
         "issuer_fence_expire_wait",
@@ -1499,11 +1502,12 @@ async def test_keycloak_lab_executor_https_boundary(
             snapshot_scenario = scenario.startswith("issuer_snapshot_")
             fence_scenario = scenario.startswith("issuer_fence_")
             fault_scenario = scenario.startswith("issuer_fault_")
+            gap_scenario = scenario.startswith("issuer_gap_")
             loss_scenario = scenario.startswith("issuer_loss_")
             timeout_scenario = scenario.startswith(("issuer_timeout_", "issuer_loss_"))
-            keyed_scenario = scenario == "issuer_epoch_keyed_lifecycle" or fence_scenario or fault_scenario or timeout_scenario
-            epoch_scenario = scenario.startswith("issuer_epoch_") or fence_scenario or fault_scenario or timeout_scenario
-            if epoch_scenario and not (fence_scenario or timeout_scenario):
+            keyed_scenario = scenario == "issuer_epoch_keyed_lifecycle" or fence_scenario or fault_scenario or timeout_scenario or gap_scenario
+            epoch_scenario = scenario.startswith("issuer_epoch_") or fence_scenario or fault_scenario or timeout_scenario or gap_scenario
+            if epoch_scenario and not (fence_scenario or timeout_scenario or gap_scenario):
                 # A single connection must suffice for all protected database
                 # operations; a nested pool acquisition would stall the test.
                 from veritas_os.storage import db as epoch_db_module
@@ -3999,6 +4003,169 @@ print(json.dumps({"blocked": blocked, "uid": os.getuid(), "gid": os.getgid(),
                             "confirmation_hash": evidence["confirmation_hash"],
                         }, indent=2) + "\n", encoding="utf-8",
                     )
+            elif gap_scenario:
+                from psycopg import AsyncConnection
+                from veritas_os.policy import keycloak_issuance_claim as issuance_module
+                from veritas_os.storage import db
+
+                stage = scenario.removeprefix("issuer_gap_")
+                store = PostgresAtomicAuthorizationConsumptionStore()
+                bridge = KeycloakBridge(upstream, keycloak, None)
+                dsn = db._normalize_dsn(os.environ["VERITAS_DATABASE_URL"])
+                terminal = replace(root, epoch=2, revoked=True)
+                transition = IssuerTrustTransition(root, terminal, "REVOKE")
+                observed = []
+                sign_calls = []
+                claim = None
+                authorization_id = first[2].authorization_id
+
+                async def terminate_and_revoke(conn):
+                    assert conn is not None
+                    pid = conn.info.backend_pid
+                    async with await AsyncConnection.connect(dsn, autocommit=True) as observer:
+                        cursor = await observer.execute("SELECT pg_terminate_backend(%s)", (pid,))
+                        assert await cursor.fetchone() == (True,)
+                        async with asyncio.timeout(3):
+                            while True:
+                                cursor = await observer.execute(
+                                    "SELECT NOT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid=%s)", (pid,),
+                                )
+                                if await cursor.fetchone() == (True,):
+                                    break
+                                await asyncio.sleep(0.01)
+                    assert await epoch_store.apply(
+                        root.root_id, transition, rotation_key.sign(transition_payload(transition)),
+                        rotation_public_key=rotation_public,
+                    ) == terminal
+                    assert await epoch_store.get(root.root_id) == terminal
+                    observed.append(stage)
+
+                if stage == "sign":
+                    actual_probe = issuance_module.require_live_issuer_fence
+
+                    async def after_probe(conn):
+                        await actual_probe(conn)
+                        await terminate_and_revoke(conn)
+
+                    monkeypatch.setattr(issuance_module, "require_live_issuer_fence", after_probe)
+                    event = f"gap-sign-{uuid4()}"
+                    claim = await associate_keycloak_proposal(
+                        receipt=ProposalIPCReceipt("PROPOSAL_ONLY", str(uuid4())),
+                        event_id=event, deployment=deployment,
+                    )
+                    assert claim is not None
+                    attempt, _, prepared = issue(
+                        tmp_path / "gap-sign", deployment=deployment, event_id=event,
+                        attempt_id=claim.attempt_id, prepare_only=True,
+                    )
+                    _, anchors, _, risk, decision, start, end = prepared
+                    anchors = {**anchors, "trust_inputs": pin_issuer_public_key(anchors["trust_inputs"], pinned_key)}
+
+                    class GapSigner:
+                        key_id = pinned_signer.key_id
+                        algorithm = pinned_signer.algorithm
+                        identity = pinned_signer.identity
+                        role = pinned_signer.role
+
+                        def sign(self, payload):
+                            sign_calls.append(True)
+                            return pinned_signer.sign(payload)
+
+                    with pytest.raises(issuance_module.KeycloakIssuanceClaimError,
+                                       match="^KIC_ISSUANCE_FAILED_OR_UNKNOWN$"):
+                        await issuance_module.issue_associated_keycloak_authorization(
+                            risk, decision, start, end, event_id=event, attempt_id=attempt,
+                            deployment=deployment, **anchors, authorization_issuer_signer=GapSigner(),
+                        )
+                    assert sign_calls == [True]
+                    pool = await db.get_pool()
+                    async with pool.connection() as conn:
+                        cursor = await conn.execute(
+                            "SELECT state, signature_digest FROM public.bind_keycloak_issuance_claims WHERE business_event_key=%s",
+                            (claim.business_event_key,),
+                        )
+                        assert await cursor.fetchone() == ("CLAIMED_UNKNOWN", None)
+                    assert await store.get(authorization_id) is None
+                    assert posts == [] and received_requests == []
+                    assert await bridge.mappings() == []
+                    assert await bridge.audit_events(require_available=True) == []
+                else:
+                    from contextlib import asynccontextmanager
+
+                    if stage == "send":
+                        actual_probe = module.require_live_issuer_fence
+
+                        async def after_probe(conn):
+                            await actual_probe(conn)
+                            assert posts == [] and received_requests == []
+                            await terminate_and_revoke(conn)
+
+                        monkeypatch.setattr(module, "require_live_issuer_fence", after_probe)
+                    else:
+                        actual_fence = module.current_issuer_epoch_fence
+                        fences = []
+
+                        @asynccontextmanager
+                        async def after_write(*pos, **kw):
+                            async with actual_fence(*pos, **kw) as conn:
+                                fences.append(True)
+                                yield conn
+                                if len(fences) == 2:
+                                    # The real send and drain already returned. Wait for
+                                    # the provider-side grant before terminating the fence.
+                                    async with asyncio.timeout(3):
+                                        while not await bridge.audit_events(require_available=True):
+                                            await asyncio.sleep(0.01)
+                                    assert posts == [first[1].body]
+                                    await terminate_and_revoke(conn)
+
+                        monkeypatch.setattr(module, "current_issuer_epoch_fence", after_write)
+                    result = await executor.execute(**args)
+                    assert result is not None and result.observation == "TRANSPORT_UNKNOWN"
+                    effect = await PostgresAtomicEffectStateStore().get(result.operation_id)
+                    assert effect is not None and effect.state == execution.EffectExecutionState.EFFECT_UNKNOWN
+                    async with asyncio.timeout(3):
+                        while not await bridge.audit_events(require_available=True):
+                            await asyncio.sleep(0.01)
+                    assert posts == [first[1].body] and len(received_requests) == 1
+                    assert len(await bridge.audit_events(require_available=True)) == 1
+                    consumed = await store.get(authorization_id)
+                    assert consumed is not None
+                    pool = await db.get_pool()
+                    async with pool.connection() as conn:
+                        cursor = await conn.execute(
+                            "SELECT resolution FROM public.bind_sandbox_dispatch_order WHERE authorization_id=%s",
+                            (authorization_id,),
+                        )
+                        assert await cursor.fetchone() == (KeycloakDispatchOrder.COMMITTED.value,)
+                    with pytest.raises(module.KeycloakLabExecutionError, match="KGR_LAB_EXECUTION_STOPPED"):
+                        await executor.execute(**args)
+                    assert await store.get(authorization_id) == consumed
+                    assert posts == [first[1].body] and len(received_requests) == 1
+
+                assert observed == [stage]
+                assert await epoch_store.get(root.root_id) == terminal
+                directory = os.getenv("VERITAS_KEYCLOAK_WORKER_EVIDENCE_DIR")
+                if directory:
+                    evidence_dir = Path(directory)
+                    evidence_dir.mkdir(parents=True, exist_ok=True)
+                    (evidence_dir / f"{scenario}.json").write_text(
+                        json.dumps({
+                            "tested_sha": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+                            "scenario": scenario, "stage": stage,
+                            "backend_terminated": True, "terminal_revocation_committed": True,
+                            "sign_calls_after_revoke": len(sign_calls),
+                            "artifact_returned": False,
+                            "post_after_revoke": stage == "send",
+                            "post_before_revoke": stage == "after_send",
+                            "posts": len(posts), "received_requests": len(received_requests),
+                            "grant_events": len(await bridge.audit_events(require_available=True)),
+                            "effect_unknown": stage != "sign",
+                            "replay_denied_under_revocation": stage != "sign",
+                            "classification": "KNOWN_UNSAFE_GAP" if stage != "after_send" else "POST_SEND_UNKNOWN",
+                        }, indent=2) + "\n", encoding="utf-8",
+                    )
+
             elif timeout_scenario:
                 from contextlib import asynccontextmanager
                 from psycopg import AsyncConnection
@@ -5654,6 +5821,8 @@ print(json.dumps({"blocked": blocked, "uid": os.getuid(), "gid": os.getgid(),
                 "permit_boundary": 1,
                 "issuer_epoch_rotated": 1,
                 "issuer_epoch_keyed_lifecycle": 1,
+                "issuer_gap_send": 1,
+                "issuer_gap_after_send": 1,
                 "issuer_fence_send_first": 1,
                 "issuer_snapshot_detached": 1,
                 "reader_isolation": 1,
