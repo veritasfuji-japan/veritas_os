@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 import re
 from uuid import UUID
+from typing import Literal
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -67,6 +68,15 @@ class ReferenceEffectReceipt:
 
 
 @dataclass(frozen=True)
+class ReferenceEffectObservation:
+    """Read-only evidence; not an authorization or permission to retry."""
+
+    status: Literal["VERIFIED", "BLOCK", "UNKNOWN"]
+    reason: str
+    receipt: ReferenceEffectReceipt | None = None
+
+
+@dataclass(frozen=True)
 class PostgresReferenceProvider:
     """Trusted fixture deployment; no caller-controlled provider selection."""
     provider_id: str
@@ -92,7 +102,7 @@ class PostgresReferenceProvider:
         ):
             raise ProviderFenceError("PFR_HISTORY_ANCHOR_INVALID")
 
-    async def execute(self, command: ReferenceProviderCommand, signature: bytes) -> ReferenceEffectReceipt:
+    def _verified_payload(self, command: ReferenceProviderCommand, signature: bytes) -> bytes:
         payload = command_payload(command)
         if command.provider_id != self.provider_id or command.root_id != self.root_id:
             raise ProviderFenceError("PFR_DEPLOYMENT_MISMATCH")
@@ -102,7 +112,70 @@ class PostgresReferenceProvider:
             Ed25519PublicKey.from_public_bytes(self.issuer_public_key).verify(signature, payload)
         except (ValueError, InvalidSignature):
             raise ProviderFenceError("PFR_SIGNATURE_INVALID") from None
+        return payload
+
+    async def reconcile(self, command: ReferenceProviderCommand, signature: bytes) -> ReferenceEffectObservation:
+        """Observe the exact synthetic effect without consuming or executing.
+
+        A historical issuer can be valid for evidence after rotation/revocation.
+        Absence is UNKNOWN, never a retry permission. A verified row depends
+        on a trusted database/ledger writer; no external effect is asserted.
+        """
+        try:
+            payload = self._verified_payload(command, signature)
+        except ProviderFenceError as exc:
+            return ReferenceEffectObservation("BLOCK", str(exc))
+        if self.history_anchor is None:
+            return ReferenceEffectObservation("UNKNOWN", "PFR_HISTORY_ANCHOR_REQUIRED")
         digest = sha256_hex(payload)
+        try:
+            store = PostgresIssuerTrustEpochStore(self.history_anchor, True)
+            async with store.fence(self.root_id, include_connection=True) as (root, conn):
+                # The root lock serializes trusted history writers. The fence
+                # already authenticated the complete chain on this connection.
+                cursor = await conn.execute(
+                    """SELECT trust_digest, operation, issuer_key_fingerprints
+                       FROM public.issuer_trust_epoch_history
+                       WHERE root_id=%s AND epoch=%s""",
+                    (self.root_id, command.epoch),
+                )
+                historical = await cursor.fetchone()
+                if (
+                    command.epoch > root.epoch or historical is None
+                    or historical[0] != command.trust_digest
+                    or historical[1] not in ("GENESIS", "ROTATE")
+                    or sha256_hex(self.issuer_public_key) not in historical[2]
+                ):
+                    observation = ReferenceEffectObservation("BLOCK", "PFR_HISTORICAL_AUTHORITY_MISMATCH")
+                else:
+                    # Check both unique identities, including collisions across
+                    # roots/providers. Never treat a colliding row as success.
+                    cursor = await conn.execute(
+                        """SELECT authorization_id::text, provider_id, root_id, epoch, trust_digest,
+                                  business_event_id::text, resource_id::text, request_digest
+                           FROM public.provider_fence_reference_effects
+                           WHERE authorization_id=%s OR (provider_id=%s AND business_event_id=%s)""",
+                        (command.authorization_id, command.provider_id, command.business_event_id),
+                    )
+                    rows = await cursor.fetchall()
+                    expected = (command.authorization_id, command.provider_id, command.root_id,
+                                command.epoch, command.trust_digest, command.business_event_id,
+                                command.resource_id, digest)
+                    if not rows:
+                        observation = ReferenceEffectObservation("UNKNOWN", "PFR_EFFECT_NOT_OBSERVED")
+                    elif rows != [expected]:
+                        observation = ReferenceEffectObservation("BLOCK", "PFR_EFFECT_EVIDENCE_MISMATCH")
+                    else:
+                        observation = ReferenceEffectObservation(
+                            "VERIFIED", "PFR_EXACT_EFFECT_OBSERVED",
+                            ReferenceEffectReceipt(command.authorization_id, digest, self.provider_id),
+                        )
+            return observation
+        except Exception:
+            return ReferenceEffectObservation("UNKNOWN", "PFR_RECONCILIATION_UNAVAILABLE")
+
+    async def execute(self, command: ReferenceProviderCommand, signature: bytes) -> ReferenceEffectReceipt:
+        digest = sha256_hex(self._verified_payload(command, signature))
         try:
             # Same connection, same transaction, same authoritative root lock.
             # No external effect is possible between the check and SQL commit.
