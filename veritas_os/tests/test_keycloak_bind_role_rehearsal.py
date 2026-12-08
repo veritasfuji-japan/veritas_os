@@ -4545,6 +4545,8 @@ print(json.dumps({"blocked": blocked, "uid": os.getuid(), "gid": os.getgid(),
                         rotation_public_key=rotation_public,
                     )
 
+                fence_holder_pids = []
+
                 @asynccontextmanager
                 async def observed_fence(*fence_args, **fence_kwargs):
                     nonlocal calls
@@ -4554,6 +4556,7 @@ print(json.dumps({"blocked": blocked, "uid": os.getuid(), "gid": os.getgid(),
                         await release.wait()
                     async with actual_fence(*fence_args, **fence_kwargs) as conn:
                         if calls == 2 and scenario == "issuer_fence_send_first":
+                            fence_holder_pids.append(conn.info.backend_pid)
                             entered.set()
                             await release.wait()
                         yield conn
@@ -4583,16 +4586,9 @@ print(json.dumps({"blocked": blocked, "uid": os.getuid(), "gid": os.getgid(),
                         if scenario == "issuer_fence_send_first":
                             execution_task = asyncio.create_task(executor.execute(**args))
                             await asyncio.wait_for(entered.wait(), 10)
-                            cursor = await observer.execute(
-                                """SELECT pid FROM pg_stat_activity
-                                   WHERE query LIKE '%issuer_trust_roots%FOR SHARE%'
-                                     AND state = 'idle in transaction'
-                                     AND pid <> pg_backend_pid()"""
-                            )
-                            holders = await cursor.fetchall()
-                            assert len(holders) == 1
+                            assert len(fence_holder_pids) == 1
                             revoke_task = asyncio.create_task(revoke())
-                            await wait_for_lock(observer, "UPDATE", holders[0][0])
+                            await wait_for_lock(observer, "UPDATE", fence_holder_pids[0])
                             assert not revoke_task.done()
                             assert posts == [] and received_requests == []
                             release.set()
