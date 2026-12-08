@@ -18,7 +18,9 @@ from veritas_os.policy.keycloak_role_grant_binding import (
     ACTION, REFERENCE_PREFIX, KeycloakLabDeployment,
     build_keycloak_role_grant_binding,
 )
-from veritas_os.policy.keycloak_current_issuer_epoch import current_issuer_epoch_fence, require_current_issuer_epoch
+from veritas_os.policy.keycloak_current_issuer_epoch import (
+    current_issuer_epoch_fence, require_current_issuer_epoch, require_live_issuer_fence,
+)
 from veritas_os.policy.native_issuer_trust_anchor import require_pinned_issuer_trust
 from veritas_os.policy.native_bind_authorization import (
     NativeAuthorizationSourceInputs, NativeBindAuthorizationArtifact,
@@ -129,6 +131,7 @@ async def issue_associated_keycloak_authorization(
                 trust_inputs, expected_digest=deployment.issuer_trust_pin,
             )
         async with current_issuer_epoch_fence(deployment, trust_inputs) as fence_conn:
+            await require_live_issuer_fence(fence_conn)
             raw["authorization_signature"] = base64.urlsafe_b64encode(
                 signer.sign(native_bind_authorization_signature_payload(raw).encode("utf-8"))
             ).decode("ascii")

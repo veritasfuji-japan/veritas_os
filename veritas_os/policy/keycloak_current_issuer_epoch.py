@@ -60,3 +60,20 @@ async def current_issuer_epoch_fence(
     ) as (current, conn):
         _validate_current(deployment, trust_inputs, current)
         yield conn
+
+
+async def require_live_issuer_fence(conn) -> None:
+    """Probe the original fenced session immediately before a non-DB action.
+
+    A successful probe does not guarantee the session survives the following
+    instruction or that a remote provider enforces the epoch. Never reconnect
+    or substitute another session here.
+    """
+    if conn is None:
+        return
+    try:
+        cursor = await conn.execute("SELECT 1")
+        if await cursor.fetchone() != (1,):
+            raise IssuerTrustEpochError("ETR_FENCE_SESSION_UNKNOWN")
+    except Exception:
+        raise IssuerTrustEpochError("ETR_FENCE_SESSION_UNKNOWN") from None
