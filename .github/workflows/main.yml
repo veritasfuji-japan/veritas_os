@@ -1055,13 +1055,24 @@ jobs:
               "test_authenticated_history_rejects_forgery[coordinated_digest]",
               "test_authenticated_history_rejects_forgery[genesis]",
               "test_authenticated_history_requires_anchor_and_provider_positive",
+              "test_reference_reconcile_response_loss_and_revocation",
+              "test_reference_reconcile_rejects_ledger_mismatch[authorization_id]",
+              "test_reference_reconcile_rejects_ledger_mismatch[business_event_id]",
+              "test_reference_reconcile_rejects_ledger_mismatch[resource_id]",
+              "test_reference_reconcile_rejects_ledger_mismatch[request_digest]",
+              "test_reference_reconcile_rejects_ledger_mismatch[provider_id]",
+              "test_reference_reconcile_rejects_ledger_mismatch[epoch]",
+              "test_reference_reconcile_rejects_ledger_mismatch[trust_digest]",
+              "test_reference_reconcile_rejects_ledger_mismatch[root_id]",
+              "test_reference_reconcile_missing_and_identity_collision",
+              "test_reference_reconcile_invalid_authority_and_unavailable",
           }
           names = [c.attrib.get("name") for c in cases]
           if len(names) != len(expected) or set(names) != expected:
               raise SystemExit(f"Issuer trust/provider evidence mismatch: missing={expected - set(names)}, unexpected={set(names) - expected}, count={len(names)}")
           if any(c.find(tag) is not None for c in cases for tag in ("skipped", "failure", "error")):
-              raise SystemExit("All twenty-eight issuer trust epoch and reference provider tests must run and pass")
-          print("issuer_trust_epoch_tests=7 reference_provider_tests=2 reference_provider_fault_tests=5 history_integrity_tests=6 authenticated_history_tests=8 total=28")
+              raise SystemExit("All thirty-nine issuer trust epoch and reference provider tests must run and pass")
+          print("issuer_trust_epoch_tests=7 reference_provider_tests=2 reference_provider_fault_tests=5 history_integrity_tests=6 authenticated_history_tests=8 reconciliation_tests=11 total=39")
           PYTHON
       - name: Upload issuer trust epoch evidence
         uses: actions/upload-artifact@v4
