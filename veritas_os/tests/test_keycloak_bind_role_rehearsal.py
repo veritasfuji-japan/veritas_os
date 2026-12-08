@@ -1281,6 +1281,11 @@ async def lab_db_pool(monkeypatch):
         "issuer_fault_missing_root",
         "issuer_fault_db_unavailable",
         "issuer_fault_read_denied",
+        "issuer_timeout_sign",
+        "issuer_timeout_consume",
+        "issuer_timeout_reserve",
+        "issuer_timeout_commit",
+        "issuer_timeout_send",
         "issuer_fence_revoke_first",
         "issuer_fence_send_first",
         "issuer_fence_expire_wait",
@@ -1397,7 +1402,7 @@ async def test_keycloak_lab_executor_https_boundary(
                 try:
                     raw = await reader.readuntil(b"\r\n\r\n")
                 except asyncio.IncompleteReadError as exc:
-                    if (scenario == "permit_boundary" or scenario.startswith("issuer_fence_")) and not exc.partial:
+                    if (scenario == "permit_boundary" or scenario.startswith(("issuer_fence_", "issuer_timeout_"))) and not exc.partial:
                         # A TLS connection without HTTP bytes is not a POST.
                         return
                     raise
@@ -1489,9 +1494,10 @@ async def test_keycloak_lab_executor_https_boundary(
             snapshot_scenario = scenario.startswith("issuer_snapshot_")
             fence_scenario = scenario.startswith("issuer_fence_")
             fault_scenario = scenario.startswith("issuer_fault_")
-            keyed_scenario = scenario == "issuer_epoch_keyed_lifecycle" or fence_scenario or fault_scenario
-            epoch_scenario = scenario.startswith("issuer_epoch_") or fence_scenario or fault_scenario
-            if epoch_scenario and not fence_scenario:
+            timeout_scenario = scenario.startswith("issuer_timeout_")
+            keyed_scenario = scenario == "issuer_epoch_keyed_lifecycle" or fence_scenario or fault_scenario or timeout_scenario
+            epoch_scenario = scenario.startswith("issuer_epoch_") or fence_scenario or fault_scenario or timeout_scenario
+            if epoch_scenario and not (fence_scenario or timeout_scenario):
                 # A single connection must suffice for all protected database
                 # operations; a nested pool acquisition would stall the test.
                 from veritas_os.storage import db as epoch_db_module
@@ -3987,6 +3993,208 @@ print(json.dumps({"blocked": blocked, "uid": os.getuid(), "gid": os.getgid(),
                             "confirmation_hash": evidence["confirmation_hash"],
                         }, indent=2) + "\n", encoding="utf-8",
                     )
+            elif timeout_scenario:
+                from contextlib import asynccontextmanager
+                from psycopg import AsyncConnection
+                from psycopg.errors import LockNotAvailable
+                from veritas_os.policy import keycloak_dispatch_reservation as reservation_module
+                from veritas_os.policy import keycloak_issuance_claim as issuance_module
+                from veritas_os.storage import db
+
+                bridge = KeycloakBridge(upstream, keycloak, None)
+                store = PostgresAtomicAuthorizationConsumptionStore()
+                authorization_id = first[2].authorization_id
+                assert await store.get(authorization_id) is None
+                stage = scenario.removeprefix("issuer_timeout_")
+                entered = asyncio.Event()
+                release = asyncio.Event()
+                acquired = []
+                timeouts = []
+                calls = {"issuer": 0, "executor": 0, "reservation": 0}
+                target_stage = {
+                    "sign": ("issuer", 1),
+                    "consume": ("executor", 1),
+                    "reserve": ("reservation", 1),
+                    "commit": ("reservation", 2),
+                    "send": ("executor", 2),
+                }[stage]
+
+                def instrument(actual, family):
+                    @asynccontextmanager
+                    async def observed(*pos, **kw):
+                        calls[family] += 1
+                        selected = (family, calls[family]) == target_stage
+                        if selected:
+                            entered.set()
+                            await release.wait()
+                        try:
+                            async with actual(*pos, **kw) as conn:
+                                if selected:
+                                    acquired.append(stage)
+                                yield conn
+                        except LockNotAvailable:
+                            if selected:
+                                timeouts.append("postgres_lock_timeout")
+                            raise
+                        except TimeoutError:
+                            if selected:
+                                timeouts.append("client_deadline")
+                            raise
+                        except asyncio.CancelledError:
+                            if selected:
+                                timeouts.append("client_deadline_cancelled")
+                            raise
+                    return observed
+
+                monkeypatch.setattr(issuance_module, "current_issuer_epoch_fence",
+                                    instrument(issuance_module.current_issuer_epoch_fence, "issuer"))
+                monkeypatch.setattr(module, "current_issuer_epoch_fence",
+                                    instrument(module.current_issuer_epoch_fence, "executor"))
+                monkeypatch.setattr(reservation_module, "current_issuer_epoch_fence",
+                                    instrument(reservation_module.current_issuer_epoch_fence, "reservation"))
+                sign_calls = []
+                sign_association = None
+                if stage == "sign":
+                    sign_event = f"timeout-{uuid4()}"
+                    sign_association = await associate_keycloak_proposal(
+                        receipt=ProposalIPCReceipt("PROPOSAL_ONLY", str(uuid4())),
+                        event_id=sign_event, deployment=deployment,
+                    )
+                    assert sign_association is not None
+                    sign_attempt, _, prepared = issue(
+                        tmp_path / "timeout-sign", deployment=deployment, event_id=sign_event,
+                        attempt_id=sign_association.attempt_id, prepare_only=True,
+                    )
+                    _, sign_inputs, _, sign_risk, sign_decision, sign_start, sign_end = prepared
+                    sign_inputs = {**sign_inputs, "trust_inputs": pin_issuer_public_key(
+                        sign_inputs["trust_inputs"], pinned_key,
+                    )}
+
+                    class TimeoutSigner:
+                        key_id = pinned_signer.key_id
+                        algorithm = pinned_signer.algorithm
+                        identity = pinned_signer.identity
+                        role = pinned_signer.role
+
+                        def sign(self, payload):
+                            sign_calls.append(True)
+                            return pinned_signer.sign(payload)
+
+                    async def operation():
+                        return await issuance_module.issue_associated_keycloak_authorization(
+                            sign_risk, sign_decision, sign_start, sign_end,
+                            event_id=sign_event, attempt_id=sign_attempt,
+                            deployment=deployment, **sign_inputs, authorization_issuer_signer=TimeoutSigner(),
+                        )
+                else:
+                    async def operation():
+                        return await executor.execute(**args)
+
+                dsn = db._normalize_dsn(os.environ["VERITAS_DATABASE_URL"])
+                task = asyncio.create_task(operation())
+                try:
+                    await asyncio.wait_for(entered.wait(), 10)
+                    async with await AsyncConnection.connect(dsn, autocommit=True) as observer:
+                        async with await AsyncConnection.connect(dsn) as blocker:
+                            async with blocker.transaction():
+                                cursor = await blocker.execute(
+                                    "SELECT root_id FROM public.issuer_trust_roots WHERE root_id=%s FOR UPDATE",
+                                    (root.root_id,),
+                                )
+                                assert await cursor.fetchone() == (root.root_id,)
+                                cursor = await blocker.execute("SELECT pg_backend_pid()")
+                                blocker_pid = (await cursor.fetchone())[0]
+                                release.set()
+                                async with asyncio.timeout(3):
+                                    while True:
+                                        cursor = await observer.execute(
+                                            """SELECT EXISTS (
+                                               SELECT 1 FROM pg_stat_activity
+                                               WHERE wait_event_type = 'Lock'
+                                                 AND %s = ANY(pg_blocking_pids(pid))
+                                                 AND query LIKE '%%issuer_trust_roots%%FOR SHARE%%'
+                                            )""", (blocker_pid,),
+                                        )
+                                        if await cursor.fetchone() == (True,):
+                                            break
+                                        await asyncio.sleep(0.01)
+                                assert not task.done()
+                                if stage == "sign":
+                                    with pytest.raises(issuance_module.KeycloakIssuanceClaimError,
+                                                       match="^KIC_ISSUANCE_FAILED_OR_UNKNOWN$"):
+                                        await asyncio.wait_for(task, 12)
+                                elif stage == "send":
+                                    result = await asyncio.wait_for(task, 12)
+                                    assert result is not None and result.observation == "TRANSPORT_UNKNOWN"
+                                    effect = await PostgresAtomicEffectStateStore().get(result.operation_id)
+                                    assert effect is not None and effect.state == execution.EffectExecutionState.EFFECT_UNKNOWN
+                                else:
+                                    with pytest.raises(module.KeycloakLabExecutionError, match="KGR_LAB_EXECUTION_STOPPED"):
+                                        await asyncio.wait_for(task, 12)
+                                assert acquired == []
+                                assert timeouts == ["postgres_lock_timeout"] or (
+                                    stage == "send" and timeouts == ["client_deadline_cancelled"]
+                                )
+                finally:
+                    release.set()
+                    if not task.done():
+                        task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                assert sign_calls == []
+                consumed = await store.get(authorization_id)
+                expected_consumed = stage in ("reserve", "commit", "send")
+                assert (consumed is not None) == expected_consumed
+                expected_order = {
+                    "sign": None, "consume": None, "reserve": None,
+                    "commit": KeycloakDispatchOrder.RESERVED.value,
+                    "send": KeycloakDispatchOrder.COMMITTED.value,
+                }[stage]
+                pool = await db.get_pool()
+                async with pool.connection() as conn:
+                    cursor = await conn.execute(
+                        "SELECT resolution FROM public.bind_sandbox_dispatch_order WHERE authorization_id=%s",
+                        (authorization_id,),
+                    )
+                    row = await cursor.fetchone()
+                    assert row == (None if expected_order is None else (expected_order,))
+                    cursor = await conn.execute(
+                        "SELECT count(*) FROM public.bind_effect_states WHERE authorization_id=%s",
+                        (authorization_id,),
+                    )
+                    assert await cursor.fetchone() == (int(stage in ("commit", "send")),)
+                    if sign_association is not None:
+                        cursor = await conn.execute(
+                            "SELECT state, signature_digest FROM public.bind_keycloak_issuance_claims WHERE business_event_key=%s",
+                            (sign_association.business_event_key,),
+                        )
+                        assert await cursor.fetchone() == ("CLAIMED_UNKNOWN", None)
+                if expected_consumed:
+                    with pytest.raises(module.KeycloakLabExecutionError, match="KGR_LAB_EXECUTION_STOPPED") as replay:
+                        await executor.execute(**args)
+                    assert replay.value.reason == "ALREADY_CONSUMED"
+                    assert await store.get(authorization_id) == consumed
+                assert posts == [] and received_requests == []
+                assert await bridge.mappings() == []
+                assert await bridge.audit_events(require_available=True) == []
+                assert await epoch_store.get(root.root_id) == root
+                directory = os.getenv("VERITAS_KEYCLOAK_WORKER_EVIDENCE_DIR")
+                if directory:
+                    evidence_dir = Path(directory)
+                    evidence_dir.mkdir(parents=True, exist_ok=True)
+                    (evidence_dir / f"{scenario}.json").write_text(
+                        json.dumps({
+                            "tested_sha": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+                            "scenario": scenario, "stage": stage, "lock_wait_observed": True,
+                            "timeout": timeouts[0], "fence_acquired": False,
+                            "sign_calls": len(sign_calls),
+                            "claim_unknown": stage == "sign", "consumed": expected_consumed,
+                            "dispatch_order": expected_order, "effect_unknown": stage in ("commit", "send"),
+                            "replay_denied": expected_consumed, "posts": len(posts),
+                            "received_requests": len(received_requests),
+                            "grant_events": len(await bridge.audit_events(require_available=True)),
+                        }, indent=2) + "\n", encoding="utf-8",
+                    )
+
             elif fault_scenario:
                 from contextlib import asynccontextmanager
                 from psycopg import OperationalError
