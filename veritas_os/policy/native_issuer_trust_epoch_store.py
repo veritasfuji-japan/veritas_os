@@ -24,6 +24,73 @@ async def _restore_guard(conn) -> None:
         raise IssuerTrustEpochError("ETR_RESTORE_PENDING")
 
 
+def _require_history_integrity(current: IssuerTrustEpoch, history: list) -> None:
+    """Check structural continuity, not historical signature authenticity.
+
+    The rotation public key is not persisted by the existing schema.
+    Consistent rollback or privileged coordinated rewrites are outside scope.
+    """
+    error = "ETR_HISTORY_INCONSISTENT"
+    if type(history) is not list or len(history) != current.epoch:
+        raise IssuerTrustEpochError(error)
+    previous = None
+    seen_digests = set()
+    seen_keys = set()
+    for expected_epoch, row in enumerate(history, 1):
+        if type(row) is not list or len(row) != 6:
+            raise IssuerTrustEpochError(error)
+        epoch, previous_digest, digest, operation, signature, keys = row
+        if type(epoch) is not int or epoch != expected_epoch or type(keys) is not list:
+            raise IssuerTrustEpochError(error)
+        try:
+            entry = IssuerTrustEpoch(
+                current.root_id, epoch, digest, current.rotation_key_digest,
+                operation == "REVOKE", tuple(keys),
+            )
+        except IssuerTrustEpochError:
+            raise IssuerTrustEpochError(error) from None
+        active_keys = set(entry.issuer_key_fingerprints)
+        if previous is None:
+            if operation != "GENESIS" or previous_digest is not None or signature is not None:
+                raise IssuerTrustEpochError(error)
+        else:
+            if (
+                previous.revoked or previous_digest != previous.trust_digest
+                or operation not in ("ROTATE", "REVOKE")
+                or type(signature) is not str or len(signature) != 128
+                or bool(active_keys) != bool(previous.issuer_key_fingerprints)
+            ):
+                raise IssuerTrustEpochError(error)
+            if operation == "REVOKE":
+                if digest != previous.trust_digest or entry.issuer_key_fingerprints != previous.issuer_key_fingerprints:
+                    raise IssuerTrustEpochError(error)
+            elif digest in seen_digests or (active_keys - set(previous.issuer_key_fingerprints)) & seen_keys:
+                raise IssuerTrustEpochError(error)
+        seen_digests.add(digest)
+        seen_keys.update(active_keys)
+        previous = entry
+    if previous != current:
+        raise IssuerTrustEpochError(error)
+
+
+# Read root and history in one statement for the unlocked read path. Under a
+# root row lock, read history in a subsequent statement so READ COMMITTED sees
+# the writer that released the lock, rather than a pre-wait statement snapshot.
+_LOCKED_HISTORY_QUERY = """SELECT COALESCE(jsonb_agg(jsonb_build_array(
+    h.epoch, h.previous_digest, h.trust_digest, h.operation,
+    encode(h.signature, 'hex'), h.issuer_key_fingerprints
+) ORDER BY h.epoch), '[]'::jsonb)
+FROM public.issuer_trust_epoch_history AS h WHERE h.root_id = %s"""
+
+
+async def _require_locked_history(conn, current: IssuerTrustEpoch) -> None:
+    cursor = await conn.execute(_LOCKED_HISTORY_QUERY, (current.root_id,))
+    row = await cursor.fetchone()
+    if row is None:
+        raise IssuerTrustEpochError("ETR_HISTORY_INCONSISTENT")
+    _require_history_integrity(current, row[0])
+
+
 class PostgresIssuerTrustEpochStore:
     """Serialize updates by root, committing state and history together."""
 
@@ -65,14 +132,22 @@ class PostgresIssuerTrustEpochStore:
             async with pool.connection() as conn, conn.transaction():
                 await _restore_guard(conn)
                 cursor = await conn.execute(
-                    """SELECT root_id, epoch, trust_digest, rotation_key_digest, revoked, issuer_key_fingerprints
+                    """SELECT root_id, epoch, trust_digest, rotation_key_digest, revoked, issuer_key_fingerprints,
+                       (SELECT COALESCE(jsonb_agg(jsonb_build_array(
+                           h.epoch, h.previous_digest, h.trust_digest, h.operation,
+                           encode(h.signature, 'hex'), h.issuer_key_fingerprints
+                       ) ORDER BY h.epoch), '[]'::jsonb)
+                       FROM public.issuer_trust_epoch_history AS h
+                       WHERE h.root_id = issuer_trust_roots.root_id)
                        FROM public.issuer_trust_roots WHERE root_id = %s""",
                     (root_id,),
                 )
                 row = await cursor.fetchone()
                 if row is None:
                     raise IssuerTrustEpochError("ETR_ROOT_REQUIRED")
-                return IssuerTrustEpoch(*row[:5], issuer_key_fingerprints=tuple(row[5]))
+                current = IssuerTrustEpoch(*row[:5], issuer_key_fingerprints=tuple(row[5]))
+                _require_history_integrity(current, row[6])
+                return current
         except IssuerTrustEpochError:
             raise
         except Exception:
@@ -101,6 +176,7 @@ class PostgresIssuerTrustEpochStore:
             if row is None:
                 raise IssuerTrustEpochError("ETR_ROOT_REQUIRED")
             current = IssuerTrustEpoch(*row[:5], issuer_key_fingerprints=tuple(row[5]))
+            await _require_locked_history(conn, current)
             yield (current, conn) if include_connection else current
 
     async def apply(
@@ -122,6 +198,7 @@ class PostgresIssuerTrustEpochStore:
                 if row is None:
                     raise IssuerTrustEpochError("ETR_ROOT_REQUIRED")
                 current = IssuerTrustEpoch(*row[:5], issuer_key_fingerprints=tuple(row[5]))
+                await _require_locked_history(conn, current)
                 successor = verify_issuer_trust_transition(
                     current, transition, signature, rotation_public_key=rotation_public_key,
                 )

@@ -581,3 +581,52 @@ async def test_reference_provider_ledger_immutable(epoch_db):
             async with epoch_db.connection() as conn, conn.transaction(force_rollback=True):
                 await conn.execute(statement, params)
     assert await _reference_rows(epoch_db, root) == [(command.authorization_id, receipt.request_digest)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["epoch_gap", "digest_mismatch", "key_mismatch", "revocation_mismatch", "history_gap", "broken_link"])
+async def test_issuer_history_integrity_blocks_corruption(epoch_db, fault):
+    from veritas_os.policy.provider_fence_reference import ProviderFenceError
+
+    store, rotation, public, root, provider, command, signature = await _reference_fixture()
+    # Use a signed rotation retaining the fixture issuer.
+    successor = replace(root, epoch=2, trust_digest="b" * 64)
+    # The old command must encounter the integrity guard before the epoch check.
+    assert await apply(store, rotation, public, root, successor) == successor
+    assert await store.get(root.root_id) == successor
+    async with store.fence(root.root_id) as current:
+        assert current == successor
+
+    # Deliberately corrupt one side of the state/history pair in the disposable CI DB.
+    # Privileged trigger bypass is a test fixture, not an attacker capability claim.
+    async with epoch_db.connection() as conn, conn.transaction():
+        if fault == "epoch_gap":
+            await conn.execute("UPDATE public.issuer_trust_roots SET epoch=3 WHERE root_id=%s", (root.root_id,))
+        elif fault == "digest_mismatch":
+            await conn.execute("UPDATE public.issuer_trust_roots SET trust_digest=%s WHERE root_id=%s",
+                               ("c" * 64, root.root_id))
+        elif fault == "key_mismatch":
+            await conn.execute("UPDATE public.issuer_trust_roots SET issuer_key_fingerprints=%s WHERE root_id=%s",
+                               (["d" * 64], root.root_id))
+        elif fault == "revocation_mismatch":
+            await conn.execute("UPDATE public.issuer_trust_roots SET revoked=true WHERE root_id=%s", (root.root_id,))
+        else:
+            await conn.execute("ALTER TABLE public.issuer_trust_epoch_history DISABLE TRIGGER issuer_trust_history_immutable")
+            if fault == "history_gap":
+                await conn.execute("DELETE FROM public.issuer_trust_epoch_history WHERE root_id=%s AND epoch=1",
+                                   (root.root_id,))
+            else:
+                await conn.execute("UPDATE public.issuer_trust_epoch_history SET previous_digest=%s WHERE root_id=%s AND epoch=2",
+                                   ("c" * 64, root.root_id))
+            await conn.execute("ALTER TABLE public.issuer_trust_epoch_history ENABLE TRIGGER issuer_trust_history_immutable")
+    error = "^ETR_HISTORY_INCONSISTENT$"
+    with pytest.raises(IssuerTrustEpochError, match=error):
+        await store.get(root.root_id)
+    with pytest.raises(IssuerTrustEpochError, match=error):
+        async with store.fence(root.root_id):
+            pytest.fail("corrupt fence yielded")
+    with pytest.raises(IssuerTrustEpochError, match=error):
+        await apply(store, rotation, public, successor, replace(successor, epoch=3, revoked=True), "REVOKE")
+    with pytest.raises(ProviderFenceError, match="^PFR_STORAGE_OR_COMMIT_UNKNOWN$"):
+        await provider.execute(command, signature)
+    assert await _reference_rows(epoch_db, root) == []
