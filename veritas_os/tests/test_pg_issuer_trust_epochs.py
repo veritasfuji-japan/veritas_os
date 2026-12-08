@@ -375,3 +375,208 @@ async def test_reference_provider_revoke_first_and_unknown_issuer(epoch_db):
             (root.root_id,),
         )
         assert await cursor.fetchone() == (0,)
+
+
+async def _reference_fixture():
+    from veritas_os.policy.provider_fence_reference import (
+        PostgresReferenceProvider, ReferenceProviderCommand, command_payload,
+    )
+
+    rotation, public, root = genesis()
+    issuer = Ed25519PrivateKey.generate()
+    issuer_public = issuer.public_key().public_bytes_raw()
+    root = replace(root, issuer_key_fingerprints=(sha256_hex(issuer_public),))
+    store = PostgresIssuerTrustEpochStore()
+    await store.bootstrap(root)
+    provider = PostgresReferenceProvider("fixture-provider", root.root_id, issuer_public)
+    command = ReferenceProviderCommand(
+        provider.provider_id, root.root_id, root.epoch, root.trust_digest,
+        str(uuid4()), str(uuid4()), str(uuid4()),
+    )
+    return store, rotation, public, root, provider, command, issuer.sign(command_payload(command))
+
+
+async def _reference_rows(pool, root):
+    async with pool.connection() as observer:
+        cursor = await observer.execute(
+            """SELECT authorization_id::text, request_digest
+               FROM public.provider_fence_reference_effects WHERE root_id=%s""",
+            (root.root_id,),
+        )
+        return await cursor.fetchall()
+
+
+async def _terminate_reference_backend(conn):
+    from psycopg import AsyncConnection
+    from veritas_os.storage import db
+
+    pid = conn.info.backend_pid
+    async with await AsyncConnection.connect(
+        db._normalize_dsn(os.environ["VERITAS_DATABASE_URL"]), autocommit=True,
+    ) as observer:
+        cursor = await observer.execute("SELECT pg_terminate_backend(%s)", (pid,))
+        assert await cursor.fetchone() == (True,)
+        async with asyncio.timeout(4):
+            while True:
+                cursor = await observer.execute(
+                    "SELECT NOT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid=%s)", (pid,),
+                )
+                if await cursor.fetchone() == (True,):
+                    return
+                await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["before_insert", "after_insert"])
+async def test_reference_provider_session_loss_rolls_back(epoch_db, monkeypatch, stage):
+    from contextlib import asynccontextmanager
+    from veritas_os.policy.provider_fence_reference import ProviderFenceError, command_payload
+
+    store, rotation, public, root, provider, command, signature = await _reference_fixture()
+    revoked = replace(root, epoch=2, revoked=True)
+    original = PostgresIssuerTrustEpochStore.fence
+    injected = []
+
+    async def terminate_and_revoke(conn):
+        await _terminate_reference_backend(conn)
+        assert await apply(store, rotation, public, root, revoked, "REVOKE") == revoked
+        assert await _reference_rows(epoch_db, root) == []
+        injected.append(stage)
+
+    @asynccontextmanager
+    async def fault(self, root_id, *, include_connection=False):
+        async with original(self, root_id, include_connection=include_connection) as (current, conn):
+            assert include_connection and current == root
+            if stage == "before_insert":
+                await terminate_and_revoke(conn)
+            yield current, conn
+            if stage == "after_insert":
+                # Prove INSERT succeeded on the original transaction, but is not externally visible.
+                cursor = await conn.execute(
+                    "SELECT request_digest FROM public.provider_fence_reference_effects WHERE authorization_id=%s",
+                    (command.authorization_id,),
+                )
+                assert await cursor.fetchone() == (sha256_hex(command_payload(command)),)
+                assert await _reference_rows(epoch_db, root) == []
+                await terminate_and_revoke(conn)
+                # Force the dead session to surface even if context cleanup suppresses a rollback error.
+                # The real transaction must not return a receipt if commit is impossible.
+    with monkeypatch.context() as patch:
+        patch.setattr(PostgresIssuerTrustEpochStore, "fence", fault)
+        with pytest.raises(ProviderFenceError, match="^PFR_STORAGE_OR_COMMIT_UNKNOWN$"):
+            await provider.execute(command, signature)
+    assert injected == [stage]
+    assert await store.get(root.root_id) == revoked
+    assert await _reference_rows(epoch_db, root) == []
+    with pytest.raises(ProviderFenceError, match="^PFR_EPOCH_NOT_CURRENT$"):
+        await provider.execute(command, signature)
+    assert await _reference_rows(epoch_db, root) == []
+
+
+@pytest.mark.asyncio
+async def test_reference_provider_effect_first_blocks_revocation(epoch_db, monkeypatch):
+    from contextlib import asynccontextmanager
+    from veritas_os.policy.provider_fence_reference import ProviderFenceError, command_payload
+
+    store, rotation, public, root, provider, command, signature = await _reference_fixture()
+    revoked = replace(root, epoch=2, revoked=True)
+    original = PostgresIssuerTrustEpochStore.fence
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    holder = []
+
+    @asynccontextmanager
+    async def pause(self, root_id, *, include_connection=False):
+        async with original(self, root_id, include_connection=include_connection) as (current, conn):
+            yield current, conn
+            holder.append(conn.info.backend_pid)
+            entered.set()
+            await asyncio.wait_for(release.wait(), 10)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(PostgresIssuerTrustEpochStore, "fence", pause)
+        effect = asyncio.create_task(provider.execute(command, signature))
+        revoke = None
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            assert await _reference_rows(epoch_db, root) == []
+            revoke = asyncio.create_task(apply(store, rotation, public, root, revoked, "REVOKE"))
+            async with epoch_db.connection() as observer:
+                async with asyncio.timeout(4):
+                    while True:
+                        cursor = await observer.execute(
+                            """SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                               WHERE wait_event_type='Lock'
+                               AND query LIKE '%issuer_trust_roots%FOR UPDATE%'
+                               AND %s = ANY(pg_blocking_pids(pid)))""", (holder[0],),
+                        )
+                        if await cursor.fetchone() == (True,):
+                            break
+                        await observer.rollback()
+                        await asyncio.sleep(0.01)
+            assert not revoke.done()
+            release.set()
+            receipt = await asyncio.wait_for(effect, 5)
+            assert await asyncio.wait_for(revoke, 5) == revoked
+        finally:
+            release.set()
+            for task in (effect, revoke):
+                if task is not None and not task.done():
+                    task.cancel()
+            await asyncio.gather(*(t for t in (effect, revoke) if t is not None), return_exceptions=True)
+    assert receipt.request_digest == sha256_hex(command_payload(command))
+    assert await store.get(root.root_id) == revoked
+    assert await _reference_rows(epoch_db, root) == [(command.authorization_id, receipt.request_digest)]
+    with pytest.raises(ProviderFenceError, match="^PFR_EPOCH_NOT_CURRENT$"):
+        await provider.execute(command, signature)
+
+
+@pytest.mark.asyncio
+async def test_reference_provider_commit_response_loss_no_duplicate(epoch_db, monkeypatch):
+    from contextlib import asynccontextmanager
+    from veritas_os.policy.provider_fence_reference import ProviderFenceError, command_payload
+
+    store, rotation, public, root, provider, command, signature = await _reference_fixture()
+    original = PostgresIssuerTrustEpochStore.fence
+    digest = sha256_hex(command_payload(command))
+    observed = []
+
+    @asynccontextmanager
+    async def lose_response(self, root_id, *, include_connection=False):
+        async with original(self, root_id, include_connection=include_connection) as value:
+            yield value
+        # Actual commit has completed. Model loss of the provider response,
+        # not a wire-level PostgreSQL COMMIT acknowledgement loss.
+        assert await _reference_rows(epoch_db, root) == [(command.authorization_id, digest)]
+        observed.append(True)
+        raise OSError("fixture: committed effect response lost")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(PostgresIssuerTrustEpochStore, "fence", lose_response)
+        with pytest.raises(ProviderFenceError, match="^PFR_STORAGE_OR_COMMIT_UNKNOWN$"):
+            await provider.execute(command, signature)
+    assert observed == [True]
+    with pytest.raises(ProviderFenceError, match="^PFR_ALREADY_APPLIED$"):
+        await provider.execute(command, signature)
+    revoked = replace(root, epoch=2, revoked=True)
+    assert await apply(store, rotation, public, root, revoked, "REVOKE") == revoked
+    with pytest.raises(ProviderFenceError, match="^PFR_EPOCH_NOT_CURRENT$"):
+        await provider.execute(command, signature)
+    assert await _reference_rows(epoch_db, root) == [(command.authorization_id, digest)]
+
+
+@pytest.mark.asyncio
+async def test_reference_provider_ledger_immutable(epoch_db):
+    from psycopg.errors import InsufficientPrivilege
+
+    _, _, _, root, provider, command, signature = await _reference_fixture()
+    receipt = await provider.execute(command, signature)
+    for statement, params in (
+        ("UPDATE public.provider_fence_reference_effects SET resource_id=resource_id WHERE root_id=%s", (root.root_id,)),
+        ("DELETE FROM public.provider_fence_reference_effects WHERE root_id=%s", (root.root_id,)),
+        ("TRUNCATE public.provider_fence_reference_effects", ()),
+    ):
+        with pytest.raises(InsufficientPrivilege, match="PFR_EFFECT_IMMUTABLE"):
+            async with epoch_db.connection() as conn, conn.transaction(force_rollback=True):
+                await conn.execute(statement, params)
+    assert await _reference_rows(epoch_db, root) == [(command.authorization_id, receipt.request_digest)]
