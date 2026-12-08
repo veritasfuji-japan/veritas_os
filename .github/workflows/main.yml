@@ -1073,13 +1073,16 @@ jobs:
               "test_history_checkpoint_rejects_coherent_restore[digest_mismatch]",
               "test_history_checkpoint_required_and_wrong_root",
               "test_history_checkpoint_bootstrap_cannot_recreate_older_root",
+              "test_integrated_checkpoint_effect_lifecycle",
+              "test_integrated_checkpoint_session_loss_and_revocation",
+              "test_integrated_checkpoint_evidence_absence_and_unavailable",
           }
           names = [c.attrib.get("name") for c in cases]
           if len(names) != len(expected) or set(names) != expected:
               raise SystemExit(f"Issuer trust/provider evidence mismatch: missing={expected - set(names)}, unexpected={set(names) - expected}, count={len(names)}")
           if any(c.find(tag) is not None for c in cases for tag in ("skipped", "failure", "error")):
-              raise SystemExit("All forty-six issuer trust epoch and reference provider tests must run and pass")
-          print("issuer_trust_epoch_tests=7 reference_provider_tests=2 reference_provider_fault_tests=5 history_integrity_tests=6 authenticated_history_tests=8 reconciliation_tests=11 checkpoint_tests=7 total=46")
+              raise SystemExit("All forty-nine issuer trust epoch and reference provider tests must run and pass")
+          print("issuer_trust_epoch_tests=7 reference_provider_tests=2 reference_provider_fault_tests=5 history_integrity_tests=6 authenticated_history_tests=8 reconciliation_tests=11 checkpoint_tests=7 integrated_integrity_tests=3 total=49")
           PYTHON
       - name: Upload issuer trust epoch evidence
         uses: actions/upload-artifact@v4
