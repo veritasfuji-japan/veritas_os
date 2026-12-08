@@ -1286,6 +1286,11 @@ async def lab_db_pool(monkeypatch):
         "issuer_timeout_reserve",
         "issuer_timeout_commit",
         "issuer_timeout_send",
+        "issuer_loss_sign",
+        "issuer_loss_consume",
+        "issuer_loss_reserve",
+        "issuer_loss_commit",
+        "issuer_loss_send",
         "issuer_fence_revoke_first",
         "issuer_fence_send_first",
         "issuer_fence_expire_wait",
@@ -1402,7 +1407,7 @@ async def test_keycloak_lab_executor_https_boundary(
                 try:
                     raw = await reader.readuntil(b"\r\n\r\n")
                 except asyncio.IncompleteReadError as exc:
-                    if (scenario == "permit_boundary" or scenario.startswith(("issuer_fence_", "issuer_timeout_"))) and not exc.partial:
+                    if (scenario == "permit_boundary" or scenario.startswith(("issuer_fence_", "issuer_timeout_", "issuer_loss_"))) and not exc.partial:
                         # A TLS connection without HTTP bytes is not a POST.
                         return
                     raise
@@ -1494,7 +1499,8 @@ async def test_keycloak_lab_executor_https_boundary(
             snapshot_scenario = scenario.startswith("issuer_snapshot_")
             fence_scenario = scenario.startswith("issuer_fence_")
             fault_scenario = scenario.startswith("issuer_fault_")
-            timeout_scenario = scenario.startswith("issuer_timeout_")
+            loss_scenario = scenario.startswith("issuer_loss_")
+            timeout_scenario = scenario.startswith(("issuer_timeout_", "issuer_loss_"))
             keyed_scenario = scenario == "issuer_epoch_keyed_lifecycle" or fence_scenario or fault_scenario or timeout_scenario
             epoch_scenario = scenario.startswith("issuer_epoch_") or fence_scenario or fault_scenario or timeout_scenario
             if epoch_scenario and not (fence_scenario or timeout_scenario):
@@ -4005,10 +4011,11 @@ print(json.dumps({"blocked": blocked, "uid": os.getuid(), "gid": os.getgid(),
                 store = PostgresAtomicAuthorizationConsumptionStore()
                 authorization_id = first[2].authorization_id
                 assert await store.get(authorization_id) is None
-                stage = scenario.removeprefix("issuer_timeout_")
+                stage = scenario.removeprefix("issuer_timeout_").removeprefix("issuer_loss_")
                 entered = asyncio.Event()
                 release = asyncio.Event()
                 acquired = []
+                terminated = []
                 timeouts = []
                 calls = {"issuer": 0, "executor": 0, "reservation": 0}
                 target_stage = {
@@ -4024,13 +4031,18 @@ print(json.dumps({"blocked": blocked, "uid": os.getuid(), "gid": os.getgid(),
                     async def observed(*pos, **kw):
                         calls[family] += 1
                         selected = (family, calls[family]) == target_stage
-                        if selected:
+                        if selected and not loss_scenario:
                             entered.set()
                             await release.wait()
                         try:
                             async with actual(*pos, **kw) as conn:
                                 if selected:
                                     acquired.append(stage)
+                                    if loss_scenario:
+                                        assert conn is not None
+                                        terminated.append(conn.info.backend_pid)
+                                        entered.set()
+                                        await release.wait()
                                 yield conn
                         except LockNotAvailable:
                             if selected:
@@ -4095,46 +4107,76 @@ print(json.dumps({"blocked": blocked, "uid": os.getuid(), "gid": os.getgid(),
                 try:
                     await asyncio.wait_for(entered.wait(), 10)
                     async with await AsyncConnection.connect(dsn, autocommit=True) as observer:
-                        async with await AsyncConnection.connect(dsn) as blocker:
-                            async with blocker.transaction():
-                                cursor = await blocker.execute(
-                                    "SELECT root_id FROM public.issuer_trust_roots WHERE root_id=%s FOR UPDATE",
-                                    (root.root_id,),
-                                )
-                                assert await cursor.fetchone() == (root.root_id,)
-                                cursor = await blocker.execute("SELECT pg_backend_pid()")
-                                blocker_pid = (await cursor.fetchone())[0]
-                                release.set()
-                                async with asyncio.timeout(3):
-                                    while True:
-                                        cursor = await observer.execute(
-                                            """SELECT EXISTS (
-                                               SELECT 1 FROM pg_stat_activity
-                                               WHERE wait_event_type = 'Lock'
-                                                 AND %s = ANY(pg_blocking_pids(pid))
-                                                 AND query LIKE '%%issuer_trust_roots%%FOR SHARE%%'
-                                            )""", (blocker_pid,),
-                                        )
-                                        if await cursor.fetchone() == (True,):
-                                            break
-                                        await asyncio.sleep(0.01)
-                                assert not task.done()
-                                if stage == "sign":
-                                    with pytest.raises(issuance_module.KeycloakIssuanceClaimError,
-                                                       match="^KIC_ISSUANCE_FAILED_OR_UNKNOWN$"):
-                                        await asyncio.wait_for(task, 12)
-                                elif stage == "send":
-                                    result = await asyncio.wait_for(task, 12)
-                                    assert result is not None and result.observation == "TRANSPORT_UNKNOWN"
-                                    effect = await PostgresAtomicEffectStateStore().get(result.operation_id)
-                                    assert effect is not None and effect.state == execution.EffectExecutionState.EFFECT_UNKNOWN
-                                else:
-                                    with pytest.raises(module.KeycloakLabExecutionError, match="KGR_LAB_EXECUTION_STOPPED"):
-                                        await asyncio.wait_for(task, 12)
-                                assert acquired == []
-                                assert timeouts == ["postgres_lock_timeout"] or (
-                                    stage == "send" and timeouts == ["client_deadline_cancelled"]
-                                )
+                        if loss_scenario:
+                            assert len(terminated) == 1
+                            cursor = await observer.execute(
+                                "SELECT pg_terminate_backend(%s)", (terminated[0],),
+                            )
+                            assert await cursor.fetchone() == (True,)
+                            async with asyncio.timeout(3):
+                                while True:
+                                    cursor = await observer.execute(
+                                        "SELECT NOT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid=%s)",
+                                        (terminated[0],),
+                                    )
+                                    if await cursor.fetchone() == (True,):
+                                        break
+                                    await asyncio.sleep(0.01)
+                            release.set()
+                            if stage == "sign":
+                                with pytest.raises(issuance_module.KeycloakIssuanceClaimError,
+                                                   match="^KIC_ISSUANCE_FAILED_OR_UNKNOWN$"):
+                                    await asyncio.wait_for(task, 12)
+                            elif stage == "send":
+                                result = await asyncio.wait_for(task, 12)
+                                assert result is not None and result.observation == "TRANSPORT_UNKNOWN"
+                                effect = await PostgresAtomicEffectStateStore().get(result.operation_id)
+                                assert effect is not None and effect.state == execution.EffectExecutionState.EFFECT_UNKNOWN
+                            else:
+                                with pytest.raises(module.KeycloakLabExecutionError, match="KGR_LAB_EXECUTION_STOPPED"):
+                                    await asyncio.wait_for(task, 12)
+                            assert acquired == [stage]
+                        else:
+                            async with await AsyncConnection.connect(dsn) as blocker:
+                                async with blocker.transaction():
+                                    cursor = await blocker.execute(
+                                        "SELECT root_id FROM public.issuer_trust_roots WHERE root_id=%s FOR UPDATE",
+                                        (root.root_id,),
+                                    )
+                                    assert await cursor.fetchone() == (root.root_id,)
+                                    cursor = await blocker.execute("SELECT pg_backend_pid()")
+                                    blocker_pid = (await cursor.fetchone())[0]
+                                    release.set()
+                                    async with asyncio.timeout(3):
+                                        while True:
+                                            cursor = await observer.execute(
+                                                """SELECT EXISTS (
+                                                   SELECT 1 FROM pg_stat_activity
+                                                   WHERE wait_event_type = 'Lock'
+                                                     AND %s = ANY(pg_blocking_pids(pid))
+                                                     AND query LIKE '%%issuer_trust_roots%%FOR SHARE%%'
+                                                )""", (blocker_pid,),
+                                            )
+                                            if await cursor.fetchone() == (True,):
+                                                break
+                                            await asyncio.sleep(0.01)
+                                    assert not task.done()
+                                    if stage == "sign":
+                                        with pytest.raises(issuance_module.KeycloakIssuanceClaimError,
+                                                           match="^KIC_ISSUANCE_FAILED_OR_UNKNOWN$"):
+                                            await asyncio.wait_for(task, 12)
+                                    elif stage == "send":
+                                        result = await asyncio.wait_for(task, 12)
+                                        assert result is not None and result.observation == "TRANSPORT_UNKNOWN"
+                                        effect = await PostgresAtomicEffectStateStore().get(result.operation_id)
+                                        assert effect is not None and effect.state == execution.EffectExecutionState.EFFECT_UNKNOWN
+                                    else:
+                                        with pytest.raises(module.KeycloakLabExecutionError, match="KGR_LAB_EXECUTION_STOPPED"):
+                                            await asyncio.wait_for(task, 12)
+                                    assert acquired == []
+                                    assert timeouts == ["postgres_lock_timeout"] or (
+                                        stage == "send" and timeouts == ["client_deadline_cancelled"]
+                                    )
                 finally:
                     release.set()
                     if not task.done():
@@ -4184,8 +4226,10 @@ print(json.dumps({"blocked": blocked, "uid": os.getuid(), "gid": os.getgid(),
                     (evidence_dir / f"{scenario}.json").write_text(
                         json.dumps({
                             "tested_sha": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
-                            "scenario": scenario, "stage": stage, "lock_wait_observed": True,
-                            "timeout": timeouts[0], "fence_acquired": False,
+                            "scenario": scenario, "stage": stage,
+                            **({"backend_terminated": True, "fence_acquired": True} if loss_scenario else {
+                                "lock_wait_observed": True, "timeout": timeouts[0], "fence_acquired": False,
+                            }),
                             "sign_calls": len(sign_calls),
                             "claim_unknown": stage == "sign", "consumed": expected_consumed,
                             "dispatch_order": expected_order, "effect_unknown": stage in ("commit", "send"),
