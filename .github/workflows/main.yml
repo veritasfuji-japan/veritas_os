@@ -1047,13 +1047,21 @@ jobs:
               "test_issuer_history_integrity_blocks_corruption[revocation_mismatch]",
               "test_issuer_history_integrity_blocks_corruption[history_gap]",
               "test_issuer_history_integrity_blocks_corruption[broken_link]",
+              "test_authenticated_history_valid_transitions[v1]",
+              "test_authenticated_history_valid_transitions[v2]",
+              "test_authenticated_history_rejects_forgery[signature]",
+              "test_authenticated_history_rejects_forgery[foreign_signer]",
+              "test_authenticated_history_rejects_forgery[rotation_digest]",
+              "test_authenticated_history_rejects_forgery[coordinated_digest]",
+              "test_authenticated_history_rejects_forgery[genesis]",
+              "test_authenticated_history_requires_anchor_and_provider_positive",
           }
           names = [c.attrib.get("name") for c in cases]
           if len(names) != len(expected) or set(names) != expected:
               raise SystemExit(f"Issuer trust/provider evidence mismatch: missing={expected - set(names)}, unexpected={set(names) - expected}, count={len(names)}")
           if any(c.find(tag) is not None for c in cases for tag in ("skipped", "failure", "error")):
-              raise SystemExit("All twenty issuer trust epoch and reference provider tests must run and pass")
-          print("issuer_trust_epoch_tests=7 reference_provider_tests=2 reference_provider_fault_tests=5 history_integrity_tests=6 total=20")
+              raise SystemExit("All twenty-eight issuer trust epoch and reference provider tests must run and pass")
+          print("issuer_trust_epoch_tests=7 reference_provider_tests=2 reference_provider_fault_tests=5 history_integrity_tests=6 authenticated_history_tests=8 total=28")
           PYTHON
       - name: Upload issuer trust epoch evidence
         uses: actions/upload-artifact@v4
