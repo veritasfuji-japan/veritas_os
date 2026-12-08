@@ -14,6 +14,7 @@ from veritas_os.policy.keycloak_proposal_ipc import ProposalIPCReceipt
 from veritas_os.policy.keycloak_role_grant_binding import (
     KeycloakLabDeployment,
     build_keycloak_role_grant_binding,
+    require_supported_revocation_order,
 )
 from veritas_os.security.hash import sha256_of_canonical_json
 from veritas_os.storage import sandbox_restore
@@ -66,6 +67,7 @@ def _prepare(
     _validate_proposal_id(proposal_id)
     if type(deployment) is not KeycloakLabDeployment:
         raise KeycloakProposalAssociationError("KPA_DEPLOYMENT_INVALID")
+    require_supported_revocation_order(deployment)
     attempt_id = str(uuid4())
     policy_digest = deployment.digest()
     binding = build_keycloak_role_grant_binding(
