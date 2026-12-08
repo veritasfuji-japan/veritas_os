@@ -1,0 +1,120 @@
+"""Isolated reference provider: the ledger row IS the synthetic effect.
+
+No network, external callbacks, Keycloak integration or native authorization
+conversion. A dedicated trusted fixture issuer signs a narrowly scoped command.
+The provider and authoritative epoch store share a trusted PostgreSQL database.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+import re
+from uuid import UUID
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+from veritas_os.policy.native_issuer_trust_epoch_store import PostgresIssuerTrustEpochStore
+from veritas_os.security.hash import canonical_json_dumps, sha256_hex
+
+
+class ProviderFenceError(ValueError):
+    """A reference effect was denied or its commit is unknown."""
+
+
+def _uuid(value):
+    try:
+        return type(value) is str and str(UUID(value)) == value
+    except (ValueError, TypeError):
+        return False
+
+
+@dataclass(frozen=True)
+class ReferenceProviderCommand:
+    provider_id: str
+    root_id: str
+    epoch: int
+    trust_digest: str
+    authorization_id: str
+    business_event_id: str
+    resource_id: str
+
+    def __post_init__(self):
+        if (
+            any(type(v) is not str or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", v)
+                for v in (self.provider_id, self.root_id))
+            or type(self.epoch) is not int or not 1 <= self.epoch <= 2**63 - 1
+            or type(self.trust_digest) is not str or not re.fullmatch(r"[0-9a-f]{64}", self.trust_digest)
+            or not all(_uuid(v) for v in (self.authorization_id, self.business_event_id, self.resource_id))
+        ):
+            raise ProviderFenceError("PFR_COMMAND_INVALID")
+
+
+def command_payload(command: ReferenceProviderCommand) -> bytes:
+    if type(command) is not ReferenceProviderCommand:
+        raise ProviderFenceError("PFR_COMMAND_INVALID")
+    return canonical_json_dumps({
+        "domain": "veritas.reference-provider.synthetic-effect/v1",
+        "action": "record-synthetic-effect",
+        **asdict(command),
+    }).encode("utf-8")
+
+
+@dataclass(frozen=True)
+class ReferenceEffectReceipt:
+    authorization_id: str
+    request_digest: str
+    provider_id: str
+
+
+@dataclass(frozen=True)
+class PostgresReferenceProvider:
+    """Trusted fixture deployment; no caller-controlled provider selection."""
+    provider_id: str
+    root_id: str
+    issuer_public_key: bytes
+
+    def __post_init__(self):
+        if (
+            any(type(v) is not str or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", v)
+                for v in (self.provider_id, self.root_id))
+            or type(self.issuer_public_key) is not bytes or len(self.issuer_public_key) != 32
+        ):
+            raise ProviderFenceError("PFR_DEPLOYMENT_INVALID")
+
+    async def execute(self, command: ReferenceProviderCommand, signature: bytes) -> ReferenceEffectReceipt:
+        payload = command_payload(command)
+        if command.provider_id != self.provider_id or command.root_id != self.root_id:
+            raise ProviderFenceError("PFR_DEPLOYMENT_MISMATCH")
+        if type(signature) is not bytes or len(signature) != 64:
+            raise ProviderFenceError("PFR_SIGNATURE_INVALID")
+        try:
+            Ed25519PublicKey.from_public_bytes(self.issuer_public_key).verify(signature, payload)
+        except (ValueError, InvalidSignature):
+            raise ProviderFenceError("PFR_SIGNATURE_INVALID") from None
+        digest = sha256_hex(payload)
+        try:
+            # Same connection, same transaction, same authoritative root lock.
+            # No external effect is possible between the check and SQL commit.
+            async with PostgresIssuerTrustEpochStore().fence(self.root_id, include_connection=True) as (root, conn):
+                if root.revoked or root.epoch != command.epoch or root.trust_digest != command.trust_digest:
+                    raise ProviderFenceError("PFR_EPOCH_NOT_CURRENT")
+                if sha256_hex(self.issuer_public_key) not in root.issuer_key_fingerprints:
+                    raise ProviderFenceError("PFR_ISSUER_NOT_CURRENT")
+                cursor = await conn.execute(
+                    """INSERT INTO public.provider_fence_reference_effects
+                       (authorization_id, provider_id, root_id, epoch, trust_digest,
+                        business_event_id, resource_id, request_digest)
+                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                       ON CONFLICT DO NOTHING RETURNING authorization_id::text""",
+                    (command.authorization_id, command.provider_id, command.root_id,
+                     command.epoch, command.trust_digest, command.business_event_id,
+                     command.resource_id, digest),
+                )
+                if await cursor.fetchone() != (command.authorization_id,):
+                    raise ProviderFenceError("PFR_ALREADY_APPLIED")
+            # Return only after acknowledged commit, never from inside the lock.
+            return ReferenceEffectReceipt(command.authorization_id, digest, self.provider_id)
+        except ProviderFenceError:
+            raise
+        except Exception:
+            raise ProviderFenceError("PFR_STORAGE_OR_COMMIT_UNKNOWN") from None
