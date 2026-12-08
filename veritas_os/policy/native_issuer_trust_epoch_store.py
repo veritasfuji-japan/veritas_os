@@ -7,7 +7,8 @@ untrusted direct SQL writers, or restoring an earlier database snapshot.
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+import re
 
 from veritas_os.policy.native_issuer_trust_epoch import (
     IssuerTrustEpoch,
@@ -15,7 +16,7 @@ from veritas_os.policy.native_issuer_trust_epoch import (
     IssuerTrustTransition,
     verify_issuer_trust_transition,
 )
-from veritas_os.security.hash import sha256_hex
+from veritas_os.security.hash import canonical_json_dumps, sha256_hex
 from veritas_os.storage import sandbox_restore
 
 
@@ -44,12 +45,61 @@ class IssuerHistoryAnchor:
             raise IssuerTrustEpochError("ETR_HISTORY_ANCHOR_INVALID")
 
 
+@dataclass(frozen=True)
+class IssuerHistoryCheckpoint:
+    """Externally pinned exact history prefix; not a freshness service."""
+
+    root_id: str
+    epoch: int
+    history_digest: str
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.root_id) is not str
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", self.root_id)
+            or type(self.epoch) is not int or not 1 <= self.epoch <= 2**63 - 1
+            or type(self.history_digest) is not str
+            or not re.fullmatch(r"[0-9a-f]{64}", self.history_digest)
+        ):
+            raise IssuerTrustEpochError("ETR_CHECKPOINT_INVALID")
+
+
+def issuer_history_digest(anchor: IssuerHistoryAnchor, rows: list) -> str:
+    """Canonical commitment to genesis and ordered six-field history rows.
+
+    This is a commitment function, not an authority to publish checkpoints.
+    Callers must obtain the expected commitment independently of the read DB.
+    """
+    return sha256_hex(canonical_json_dumps({
+        "domain": "veritas.issuer-history-checkpoint/v1",
+        "genesis": asdict(anchor.genesis),
+        "rotation_public_key": anchor.rotation_public_key.hex(),
+        "history": rows,
+    }).encode("utf-8"))
+
+
+def _require_checkpoint(
+    current: IssuerTrustEpoch, history: list,
+    anchor: IssuerHistoryAnchor | None, checkpoint: IssuerHistoryCheckpoint | None,
+) -> None:
+    if checkpoint is None:
+        return
+    if anchor is None or current.root_id != checkpoint.root_id:
+        raise IssuerTrustEpochError("ETR_CHECKPOINT_MISMATCH")
+    if current.epoch < checkpoint.epoch:
+        raise IssuerTrustEpochError("ETR_CHECKPOINT_ROLLBACK")
+    if issuer_history_digest(anchor, history[:checkpoint.epoch]) != checkpoint.history_digest:
+        raise IssuerTrustEpochError("ETR_CHECKPOINT_MISMATCH")
+
+
 def _require_history_integrity(
     current: IssuerTrustEpoch, history: list, anchor: IssuerHistoryAnchor | None = None,
+    checkpoint: IssuerHistoryCheckpoint | None = None,
 ) -> None:
     """Check structural continuity and, when pinned, historical signatures.
 
-    Consistent rollback remains outside scope.
+    A supplied checkpoint additionally authenticates the pinned history prefix.
+    Rollback newer than that prefix remains outside scope.
     """
     error = "ETR_HISTORY_INCONSISTENT"
     if anchor is not None and (
@@ -107,6 +157,7 @@ def _require_history_integrity(
         previous = entry
     if previous != current:
         raise IssuerTrustEpochError(error)
+    _require_checkpoint(current, history, anchor, checkpoint)
 
 
 # Read root and history in one statement for the unlocked read path. Under a
@@ -119,12 +170,15 @@ _LOCKED_HISTORY_QUERY = """SELECT COALESCE(jsonb_agg(jsonb_build_array(
 FROM public.issuer_trust_epoch_history AS h WHERE h.root_id = %s"""
 
 
-async def _require_locked_history(conn, current: IssuerTrustEpoch, anchor: IssuerHistoryAnchor | None) -> None:
+async def _require_locked_history(
+    conn, current: IssuerTrustEpoch, anchor: IssuerHistoryAnchor | None,
+    checkpoint: IssuerHistoryCheckpoint | None,
+) -> None:
     cursor = await conn.execute(_LOCKED_HISTORY_QUERY, (current.root_id,))
     row = await cursor.fetchone()
     if row is None:
         raise IssuerTrustEpochError("ETR_HISTORY_INCONSISTENT")
-    _require_history_integrity(current, row[0], anchor)
+    _require_history_integrity(current, row[0], anchor, checkpoint)
 
 
 @dataclass(frozen=True)
@@ -133,6 +187,8 @@ class PostgresIssuerTrustEpochStore:
 
     history_anchor: IssuerHistoryAnchor | None = None
     require_authenticated_history: bool = False
+    history_checkpoint: IssuerHistoryCheckpoint | None = None
+    require_history_checkpoint: bool = False
 
     def __post_init__(self) -> None:
         if type(self.require_authenticated_history) is not bool:
@@ -141,6 +197,16 @@ class PostgresIssuerTrustEpochStore:
             raise IssuerTrustEpochError("ETR_HISTORY_ANCHOR_INVALID")
         if self.require_authenticated_history and self.history_anchor is None:
             raise IssuerTrustEpochError("ETR_HISTORY_ANCHOR_REQUIRED")
+        if type(self.require_history_checkpoint) is not bool:
+            raise IssuerTrustEpochError("ETR_CHECKPOINT_INVALID")
+        if self.require_history_checkpoint and self.history_checkpoint is None:
+            raise IssuerTrustEpochError("ETR_CHECKPOINT_REQUIRED")
+        if self.history_checkpoint is not None and (
+            type(self.history_checkpoint) is not IssuerHistoryCheckpoint
+            or self.history_anchor is None
+            or self.history_checkpoint.root_id != self.history_anchor.genesis.root_id
+        ):
+            raise IssuerTrustEpochError("ETR_CHECKPOINT_MISMATCH")
 
     def _require_anchor_root(self, root_id: str) -> None:
         if self.history_anchor is not None and root_id != self.history_anchor.genesis.root_id:
@@ -153,6 +219,9 @@ class PostgresIssuerTrustEpochStore:
             raise IssuerTrustEpochError("ETR_GENESIS_INVALID")
         if self.history_anchor is not None and genesis != self.history_anchor.genesis:
             raise IssuerTrustEpochError("ETR_HISTORY_ANCHOR_MISMATCH")
+        _require_checkpoint(genesis, [
+            [1, None, genesis.trust_digest, "GENESIS", None, list(genesis.issuer_key_fingerprints)],
+        ], self.history_anchor, self.history_checkpoint)
         try:
             pool = await get_pool()
             async with pool.connection() as conn, conn.transaction():
@@ -202,7 +271,7 @@ class PostgresIssuerTrustEpochStore:
                 if row is None:
                     raise IssuerTrustEpochError("ETR_ROOT_REQUIRED")
                 current = IssuerTrustEpoch(*row[:5], issuer_key_fingerprints=tuple(row[5]))
-                _require_history_integrity(current, row[6], self.history_anchor)
+                _require_history_integrity(current, row[6], self.history_anchor, self.history_checkpoint)
                 return current
         except IssuerTrustEpochError:
             raise
@@ -233,7 +302,7 @@ class PostgresIssuerTrustEpochStore:
             if row is None:
                 raise IssuerTrustEpochError("ETR_ROOT_REQUIRED")
             current = IssuerTrustEpoch(*row[:5], issuer_key_fingerprints=tuple(row[5]))
-            await _require_locked_history(conn, current, self.history_anchor)
+            await _require_locked_history(conn, current, self.history_anchor, self.history_checkpoint)
             yield (current, conn) if include_connection else current
 
     async def apply(
@@ -258,7 +327,7 @@ class PostgresIssuerTrustEpochStore:
                 if row is None:
                     raise IssuerTrustEpochError("ETR_ROOT_REQUIRED")
                 current = IssuerTrustEpoch(*row[:5], issuer_key_fingerprints=tuple(row[5]))
-                await _require_locked_history(conn, current, self.history_anchor)
+                await _require_locked_history(conn, current, self.history_anchor, self.history_checkpoint)
                 successor = verify_issuer_trust_transition(
                     current, transition, signature, rotation_public_key=rotation_public_key,
                 )
