@@ -30,7 +30,7 @@ from veritas_os.policy.keycloak_dispatch_reservation import (
 )
 from veritas_os.policy.keycloak_issuance_claim import require_keycloak_issued_authorization
 from veritas_os.policy.keycloak_proposal_association import require_keycloak_proposal_association
-from veritas_os.policy.keycloak_role_grant_binding import ACTION, KeycloakLabDeployment
+from veritas_os.policy.keycloak_role_grant_binding import ACTION, KeycloakLabDeployment, require_supported_revocation_order
 from veritas_os.policy.live_adapter_bind_authorization_consumption_store import (
     PostgresAtomicAuthorizationConsumptionStore,
 )
@@ -104,6 +104,7 @@ class KeycloakLabExecutor:
     ) -> None:
         if type(deployment) is not KeycloakLabDeployment:
             raise KeycloakLabExecutionError("KGR_LAB_DEPLOYMENT_REQUIRED")
+        require_supported_revocation_order(deployment)
         self._deployment = deployment
         self._clock = trusted_clock
         self._load_current_inputs = load_current_inputs
@@ -400,6 +401,7 @@ class KeycloakLabExecutor:
     ) -> Literal["HTTP_204_UNVERIFIED", "TRANSPORT_UNKNOWN"]:
         writer = None
         try:
+            require_supported_revocation_order(self._deployment)
             target = self._deployment.target
             expected = (
                 f"{target.origin}/admin/realms/{target.realm_name}/users/{target.user_id}"
