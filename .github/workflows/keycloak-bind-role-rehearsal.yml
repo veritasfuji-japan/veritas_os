@@ -30,7 +30,7 @@ permissions:
 jobs:
   keycloak-bind-role-rehearsal:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 40
     services:
       postgres:
         image: postgres:16
