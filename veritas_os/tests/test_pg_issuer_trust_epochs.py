@@ -901,3 +901,163 @@ async def test_reference_reconcile_invalid_authority_and_unavailable(epoch_db, m
         unknown = await provider.reconcile(command, signature)
         assert (unknown.status, unknown.reason, unknown.receipt) == ("UNKNOWN", "PFR_RECONCILIATION_UNAVAILABLE", None)
     assert await _reference_rows(epoch_db, root) == [(command.authorization_id, receipt.request_digest)]
+
+
+def _checkpoint_fixture(anchor, transitions=()):
+    from veritas_os.policy.native_issuer_trust_epoch_store import (
+        IssuerHistoryCheckpoint, issuer_history_digest,
+    )
+
+    root = anchor.genesis
+    rows = [[1, None, root.trust_digest, "GENESIS", None, list(root.issuer_key_fingerprints)]]
+    for transition, signature in transitions:
+        successor = transition.successor
+        rows.append([
+            successor.epoch, transition.previous.trust_digest, successor.trust_digest,
+            transition.operation, signature.hex(), list(successor.issuer_key_fingerprints),
+        ])
+    return IssuerHistoryCheckpoint(root.root_id, len(rows), issuer_history_digest(anchor, rows))
+
+
+@pytest.mark.asyncio
+async def test_history_checkpoint_valid_prefix_and_extension(epoch_db):
+    store, rotation, public, root, provider, command, issuer = await _anchored_reference_fixture()
+    from veritas_os.policy.provider_fence_reference import command_payload
+
+    rotated = replace(root, epoch=2, trust_digest="b" * 64)
+    transition = IssuerTrustTransition(root, rotated, "ROTATE")
+    signature = rotation.sign(transition_payload(transition))
+    checkpoint = _checkpoint_fixture(provider.history_anchor, [(transition, signature)])
+    await apply(store, rotation, public, root, rotated)
+    pinned = replace(store, history_checkpoint=checkpoint, require_history_checkpoint=True)
+    guarded = replace(provider, history_checkpoint=checkpoint, require_history_checkpoint=True)
+    assert await pinned.get(root.root_id) == rotated
+    command = replace(command, epoch=2, trust_digest=rotated.trust_digest)
+    signed = issuer.sign(command_payload(command))
+    receipt = await guarded.execute(command, signed)
+    assert (await guarded.reconcile(command, signed)).status == "VERIFIED"
+    revoked = replace(rotated, epoch=3, revoked=True)
+    assert await apply(pinned, rotation, public, rotated, revoked, "REVOKE") == revoked
+    assert await pinned.get(root.root_id) == revoked
+    assert (await guarded.reconcile(command, signed)).status == "VERIFIED"
+    assert await _reference_rows(epoch_db, root) == [(command.authorization_id, receipt.request_digest)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["epoch_rollback", "revocation_rollback", "signed_fork", "digest_mismatch"])
+async def test_history_checkpoint_rejects_coherent_restore(epoch_db, fault):
+    from veritas_os.policy.provider_fence_reference import ProviderFenceError, command_payload
+
+    store, rotation, public, root, provider, command, issuer = await _anchored_reference_fixture()
+    rotated = replace(root, epoch=2, trust_digest="b" * 64)
+    transition = IssuerTrustTransition(root, rotated, "ROTATE")
+    signature = rotation.sign(transition_payload(transition))
+    await apply(store, rotation, public, root, rotated)
+    transitions = [(transition, signature)]
+    current = rotated
+    if fault == "revocation_rollback":
+        revoked = replace(rotated, epoch=3, revoked=True)
+        revoke = IssuerTrustTransition(rotated, revoked, "REVOKE")
+        transitions.append((revoke, rotation.sign(transition_payload(revoke))))
+        await apply(store, rotation, public, rotated, revoked, "REVOKE")
+        current = revoked
+    checkpoint = _checkpoint_fixture(provider.history_anchor, transitions)
+    if fault == "digest_mismatch":
+        checkpoint = replace(checkpoint, history_digest="0" * 64)
+    elif fault != "digest_mismatch":
+        async with epoch_db.connection() as conn, conn.transaction():
+            await conn.execute("ALTER TABLE public.issuer_trust_epoch_history DISABLE TRIGGER issuer_trust_history_immutable")
+            if fault in ("epoch_rollback", "revocation_rollback"):
+                current = root if fault == "epoch_rollback" else rotated
+                await conn.execute("DELETE FROM public.issuer_trust_epoch_history WHERE root_id=%s AND epoch>%s",
+                                   (root.root_id, current.epoch))
+            else:
+                current = replace(rotated, trust_digest="c" * 64)
+                fork = IssuerTrustTransition(root, current, "ROTATE")
+                fork_signature = rotation.sign(transition_payload(fork))
+                await conn.execute(
+                    """UPDATE public.issuer_trust_epoch_history SET trust_digest=%s, signature=%s
+                       WHERE root_id=%s AND epoch=2""",
+                    (current.trust_digest, fork_signature, root.root_id),
+                )
+            await conn.execute(
+                """UPDATE public.issuer_trust_roots SET epoch=%s, trust_digest=%s, revoked=%s
+                   WHERE root_id=%s""",
+                (current.epoch, current.trust_digest, current.revoked, root.root_id),
+            )
+            await conn.execute("ALTER TABLE public.issuer_trust_epoch_history ENABLE TRIGGER issuer_trust_history_immutable")
+    # Even authenticated history alone accepts a valid rollback/fork.
+    assert await store.get(root.root_id) == current
+    pinned = replace(store, history_checkpoint=checkpoint, require_history_checkpoint=True)
+    guarded = replace(provider, history_checkpoint=checkpoint, require_history_checkpoint=True)
+    error = "^ETR_CHECKPOINT_ROLLBACK$" if fault.endswith("rollback") else "^ETR_CHECKPOINT_MISMATCH$"
+    with pytest.raises(IssuerTrustEpochError, match=error):
+        await pinned.get(root.root_id)
+    with pytest.raises(IssuerTrustEpochError, match=error):
+        async with pinned.fence(root.root_id):
+            pytest.fail("checkpoint mismatch yielded a fence")
+    with pytest.raises(IssuerTrustEpochError, match=error):
+        await apply(pinned, rotation, public, current, replace(current, epoch=current.epoch+1, revoked=True), "REVOKE")
+    command = replace(command, epoch=current.epoch, trust_digest=current.trust_digest)
+    signed = issuer.sign(command_payload(command))
+    with pytest.raises(ProviderFenceError, match="^PFR_STORAGE_OR_COMMIT_UNKNOWN$"):
+        await guarded.execute(command, signed)
+    observation = await guarded.reconcile(command, signed)
+    assert (observation.status, observation.reason, observation.receipt) == (
+        "UNKNOWN", "PFR_RECONCILIATION_UNAVAILABLE", None,
+    )
+    assert await _reference_rows(epoch_db, root) == []
+
+
+@pytest.mark.asyncio
+async def test_history_checkpoint_required_and_wrong_root(epoch_db):
+    from veritas_os.policy.provider_fence_reference import ProviderFenceError, command_payload
+
+    store, rotation, public, root, provider, command, issuer = await _anchored_reference_fixture()
+    with pytest.raises(IssuerTrustEpochError, match="^ETR_CHECKPOINT_REQUIRED$"):
+        replace(store, require_history_checkpoint=True)
+    with pytest.raises(ProviderFenceError, match="^PFR_HISTORY_CHECKPOINT_INVALID$"):
+        replace(provider, require_history_checkpoint=True)
+    checkpoint = _checkpoint_fixture(provider.history_anchor)
+    wrong = replace(checkpoint, root_id=str(uuid4()))
+    with pytest.raises(IssuerTrustEpochError, match="^ETR_CHECKPOINT_MISMATCH$"):
+        replace(store, history_checkpoint=wrong)
+    with pytest.raises(ProviderFenceError, match="^PFR_HISTORY_CHECKPOINT_INVALID$"):
+        replace(provider, history_checkpoint=wrong)
+    pinned = replace(store, history_checkpoint=checkpoint, require_history_checkpoint=True)
+    guarded = replace(provider, history_checkpoint=checkpoint, require_history_checkpoint=True)
+    assert await pinned.get(root.root_id) == root
+    signed = issuer.sign(command_payload(command))
+    observation = await guarded.reconcile(command, signed)
+    assert (observation.status, observation.reason, observation.receipt) == (
+        "UNKNOWN", "PFR_EFFECT_NOT_OBSERVED", None,
+    )
+    # A real prior effect disappearing is still UNKNOWN, not retry authority.
+    await guarded.execute(command, signed)
+    async with epoch_db.connection() as conn, conn.transaction():
+        await conn.execute("ALTER TABLE public.provider_fence_reference_effects DISABLE TRIGGER provider_fence_reference_immutable")
+        await conn.execute("DELETE FROM public.provider_fence_reference_effects WHERE authorization_id=%s",
+                           (command.authorization_id,))
+        await conn.execute("ALTER TABLE public.provider_fence_reference_effects ENABLE TRIGGER provider_fence_reference_immutable")
+    assert await guarded.reconcile(command, signed) == observation
+    assert await _reference_rows(epoch_db, root) == []
+
+
+@pytest.mark.asyncio
+async def test_history_checkpoint_bootstrap_cannot_recreate_older_root(epoch_db):
+    from veritas_os.policy.native_issuer_trust_epoch_store import IssuerHistoryAnchor
+
+    rotation, public, root = genesis()
+    anchor = IssuerHistoryAnchor(root, public)
+    rotated = replace(root, epoch=2, trust_digest="b" * 64)
+    transition = IssuerTrustTransition(root, rotated, "ROTATE")
+    checkpoint = _checkpoint_fixture(anchor, [(transition, rotation.sign(transition_payload(transition)))])
+    pinned = PostgresIssuerTrustEpochStore(anchor, True, checkpoint, True)
+    with pytest.raises(IssuerTrustEpochError, match="^ETR_CHECKPOINT_ROLLBACK$"):
+        await pinned.bootstrap(root)
+    with pytest.raises(IssuerTrustEpochError, match="^ETR_ROOT_REQUIRED$"):
+        await pinned.get(root.root_id)
+    genesis_checkpoint = _checkpoint_fixture(anchor)
+    genesis_store = replace(pinned, history_checkpoint=genesis_checkpoint)
+    await genesis_store.bootstrap(root)
+    assert await genesis_store.get(root.root_id) == root
