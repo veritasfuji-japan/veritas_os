@@ -13,7 +13,7 @@ from uuid import UUID
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-from veritas_os.policy.native_issuer_trust_epoch_store import PostgresIssuerTrustEpochStore
+from veritas_os.policy.native_issuer_trust_epoch_store import IssuerHistoryAnchor, PostgresIssuerTrustEpochStore
 from veritas_os.security.hash import canonical_json_dumps, sha256_hex
 
 
@@ -72,6 +72,8 @@ class PostgresReferenceProvider:
     provider_id: str
     root_id: str
     issuer_public_key: bytes
+    history_anchor: IssuerHistoryAnchor | None = None
+    require_authenticated_history: bool = False
 
     def __post_init__(self):
         if (
@@ -80,6 +82,15 @@ class PostgresReferenceProvider:
             or type(self.issuer_public_key) is not bytes or len(self.issuer_public_key) != 32
         ):
             raise ProviderFenceError("PFR_DEPLOYMENT_INVALID")
+        if (
+            type(self.require_authenticated_history) is not bool
+            or (self.history_anchor is not None and (
+                type(self.history_anchor) is not IssuerHistoryAnchor
+                or self.history_anchor.genesis.root_id != self.root_id
+            ))
+            or (self.require_authenticated_history and self.history_anchor is None)
+        ):
+            raise ProviderFenceError("PFR_HISTORY_ANCHOR_INVALID")
 
     async def execute(self, command: ReferenceProviderCommand, signature: bytes) -> ReferenceEffectReceipt:
         payload = command_payload(command)
@@ -95,7 +106,10 @@ class PostgresReferenceProvider:
         try:
             # Same connection, same transaction, same authoritative root lock.
             # No external effect is possible between the check and SQL commit.
-            async with PostgresIssuerTrustEpochStore().fence(self.root_id, include_connection=True) as (root, conn):
+            store = PostgresIssuerTrustEpochStore(
+                self.history_anchor, self.require_authenticated_history,
+            )
+            async with store.fence(self.root_id, include_connection=True) as (root, conn):
                 if root.revoked or root.epoch != command.epoch or root.trust_digest != command.trust_digest:
                     raise ProviderFenceError("PFR_EPOCH_NOT_CURRENT")
                 if sha256_hex(self.issuer_public_key) not in root.issuer_key_fingerprints:

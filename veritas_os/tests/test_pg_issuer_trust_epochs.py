@@ -630,3 +630,121 @@ async def test_issuer_history_integrity_blocks_corruption(epoch_db, fault):
     with pytest.raises(ProviderFenceError, match="^PFR_STORAGE_OR_COMMIT_UNKNOWN$"):
         await provider.execute(command, signature)
     assert await _reference_rows(epoch_db, root) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("keyed", [False, True], ids=["v1", "v2"])
+async def test_authenticated_history_valid_transitions(epoch_db, keyed):
+    from veritas_os.policy.native_issuer_trust_epoch_store import IssuerHistoryAnchor
+
+    key, public, root = genesis()
+    if keyed:
+        root = replace(root, issuer_key_fingerprints=(sha256_hex(public),))
+    anchor = IssuerHistoryAnchor(root, public)
+    store = PostgresIssuerTrustEpochStore(anchor, True)
+    await store.bootstrap(root)
+    rotated = replace(root, epoch=2, trust_digest="b" * 64)
+    assert await apply(store, key, public, root, rotated) == rotated
+    assert await store.get(root.root_id) == rotated
+    async with store.fence(root.root_id) as current:
+        assert current == rotated
+    revoked = replace(rotated, epoch=3, revoked=True)
+    assert await apply(store, key, public, rotated, revoked, "REVOKE") == revoked
+    assert await store.get(root.root_id) == revoked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["signature", "foreign_signer", "rotation_digest", "coordinated_digest", "genesis"])
+async def test_authenticated_history_rejects_forgery(epoch_db, fault):
+    from veritas_os.policy.native_issuer_trust_epoch_store import IssuerHistoryAnchor
+    from veritas_os.policy.provider_fence_reference import (
+        PostgresReferenceProvider, ProviderFenceError, ReferenceProviderCommand, command_payload,
+    )
+
+    rotation, public, root = genesis()
+    issuer = Ed25519PrivateKey.generate()
+    issuer_public = issuer.public_key().public_bytes_raw()
+    root = replace(root, issuer_key_fingerprints=(sha256_hex(issuer_public),))
+    anchor = IssuerHistoryAnchor(root, public)
+    store = PostgresIssuerTrustEpochStore(anchor, True)
+    await store.bootstrap(root)
+    successor = replace(root, epoch=2, trust_digest="b" * 64)
+    assert await apply(store, rotation, public, root, successor) == successor
+    provider = PostgresReferenceProvider("fixture-provider", root.root_id, issuer_public, anchor, True)
+    expected_current = successor
+    async with epoch_db.connection() as conn, conn.transaction():
+        await conn.execute("ALTER TABLE public.issuer_trust_epoch_history DISABLE TRIGGER issuer_trust_history_immutable")
+        if fault in ("signature", "foreign_signer"):
+            bad = bytes(64) if fault == "signature" else Ed25519PrivateKey.generate().sign(
+                transition_payload(IssuerTrustTransition(root, successor, "ROTATE")),
+            )
+            await conn.execute("UPDATE public.issuer_trust_epoch_history SET signature=%s WHERE root_id=%s AND epoch=2",
+                               (bad, root.root_id))
+        elif fault == "rotation_digest":
+            expected_current = replace(successor, rotation_key_digest="d" * 64)
+            await conn.execute("UPDATE public.issuer_trust_roots SET rotation_key_digest=%s WHERE root_id=%s",
+                               (expected_current.rotation_key_digest, root.root_id))
+        elif fault == "coordinated_digest":
+            expected_current = replace(successor, trust_digest="c" * 64)
+            await conn.execute("UPDATE public.issuer_trust_roots SET trust_digest=%s WHERE root_id=%s",
+                               (expected_current.trust_digest, root.root_id))
+            await conn.execute("UPDATE public.issuer_trust_epoch_history SET trust_digest=%s WHERE root_id=%s AND epoch=2",
+                               (expected_current.trust_digest, root.root_id))
+        else:
+            await conn.execute("UPDATE public.issuer_trust_epoch_history SET trust_digest=%s WHERE root_id=%s AND epoch=1",
+                               ("e" * 64, root.root_id))
+            await conn.execute("UPDATE public.issuer_trust_epoch_history SET previous_digest=%s WHERE root_id=%s AND epoch=2",
+                               ("e" * 64, root.root_id))
+        await conn.execute("ALTER TABLE public.issuer_trust_epoch_history ENABLE TRIGGER issuer_trust_history_immutable")
+    # Structural-only verification accepts these coherent fixtures; authenticated mode must not.
+    assert await PostgresIssuerTrustEpochStore().get(root.root_id) == expected_current
+    error = "^ETR_HISTORY_ANCHOR_MISMATCH$" if fault in ("rotation_digest", "genesis") else "^ETR_HISTORY_SIGNATURE_INVALID$"
+    with pytest.raises(IssuerTrustEpochError, match=error):
+        await store.get(root.root_id)
+    with pytest.raises(IssuerTrustEpochError, match=error):
+        async with store.fence(root.root_id):
+            pytest.fail("forged history yielded a fence")
+    with pytest.raises(IssuerTrustEpochError, match=error):
+        await apply(store, rotation, public, successor, replace(successor, epoch=3, revoked=True), "REVOKE")
+    command = ReferenceProviderCommand(
+        provider.provider_id, root.root_id, expected_current.epoch, expected_current.trust_digest,
+        str(uuid4()), str(uuid4()), str(uuid4()),
+    )
+    signature = issuer.sign(command_payload(command))
+    with pytest.raises(ProviderFenceError, match="^PFR_STORAGE_OR_COMMIT_UNKNOWN$"):
+        await provider.execute(command, signature)
+    assert await _reference_rows(epoch_db, root) == []
+
+
+@pytest.mark.asyncio
+async def test_authenticated_history_requires_anchor_and_provider_positive(epoch_db):
+    from veritas_os.policy.native_issuer_trust_epoch_store import IssuerHistoryAnchor
+    from veritas_os.policy.provider_fence_reference import (
+        PostgresReferenceProvider, ProviderFenceError, ReferenceProviderCommand, command_payload,
+    )
+
+    rotation, public, root = genesis()
+    issuer = Ed25519PrivateKey.generate()
+    issuer_public = issuer.public_key().public_bytes_raw()
+    root = replace(root, issuer_key_fingerprints=(sha256_hex(issuer_public),))
+    with pytest.raises(IssuerTrustEpochError, match="ETR_HISTORY_ANCHOR_REQUIRED"):
+        PostgresIssuerTrustEpochStore(require_authenticated_history=True)
+    with pytest.raises(ProviderFenceError, match="PFR_HISTORY_ANCHOR_INVALID"):
+        PostgresReferenceProvider("fixture-provider", root.root_id, issuer_public, require_authenticated_history=True)
+    with pytest.raises(IssuerTrustEpochError, match="ETR_HISTORY_ANCHOR_INVALID"):
+        IssuerHistoryAnchor(root, issuer_public)
+    anchor = IssuerHistoryAnchor(root, public)
+    store = PostgresIssuerTrustEpochStore(anchor, True)
+    await store.bootstrap(root)
+    successor = replace(root, epoch=2, trust_digest="b" * 64)
+    with pytest.raises(IssuerTrustEpochError, match="ETR_HISTORY_ANCHOR_MISMATCH"):
+        await store.apply(root.root_id, IssuerTrustTransition(root, successor, "ROTATE"), bytes(64),
+                          rotation_public_key=issuer_public)
+    await apply(store, rotation, public, root, successor)
+    provider = PostgresReferenceProvider("fixture-provider", root.root_id, issuer_public, anchor, True)
+    command = ReferenceProviderCommand(
+        provider.provider_id, root.root_id, successor.epoch, successor.trust_digest,
+        str(uuid4()), str(uuid4()), str(uuid4()),
+    )
+    receipt = await provider.execute(command, issuer.sign(command_payload(command)))
+    assert await _reference_rows(epoch_db, root) == [(command.authorization_id, receipt.request_digest)]

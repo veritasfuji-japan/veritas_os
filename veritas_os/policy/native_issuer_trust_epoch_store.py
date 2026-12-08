@@ -7,6 +7,7 @@ untrusted direct SQL writers, or restoring an earlier database snapshot.
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 
 from veritas_os.policy.native_issuer_trust_epoch import (
     IssuerTrustEpoch,
@@ -14,6 +15,7 @@ from veritas_os.policy.native_issuer_trust_epoch import (
     IssuerTrustTransition,
     verify_issuer_trust_transition,
 )
+from veritas_os.security.hash import sha256_hex
 from veritas_os.storage import sandbox_restore
 
 
@@ -24,13 +26,37 @@ async def _restore_guard(conn) -> None:
         raise IssuerTrustEpochError("ETR_RESTORE_PENDING")
 
 
-def _require_history_integrity(current: IssuerTrustEpoch, history: list) -> None:
-    """Check structural continuity, not historical signature authenticity.
+@dataclass(frozen=True)
+class IssuerHistoryAnchor:
+    """Trusted deployment input, never discovered from the database."""
 
-    The rotation public key is not persisted by the existing schema.
-    Consistent rollback or privileged coordinated rewrites are outside scope.
+    genesis: IssuerTrustEpoch
+    rotation_public_key: bytes
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.genesis) is not IssuerTrustEpoch
+            or self.genesis.epoch != 1 or self.genesis.revoked
+            or type(self.rotation_public_key) is not bytes
+            or len(self.rotation_public_key) != 32
+            or sha256_hex(self.rotation_public_key) != self.genesis.rotation_key_digest
+        ):
+            raise IssuerTrustEpochError("ETR_HISTORY_ANCHOR_INVALID")
+
+
+def _require_history_integrity(
+    current: IssuerTrustEpoch, history: list, anchor: IssuerHistoryAnchor | None = None,
+) -> None:
+    """Check structural continuity and, when pinned, historical signatures.
+
+    Consistent rollback remains outside scope.
     """
     error = "ETR_HISTORY_INCONSISTENT"
+    if anchor is not None and (
+        current.root_id != anchor.genesis.root_id
+        or current.rotation_key_digest != anchor.genesis.rotation_key_digest
+    ):
+        raise IssuerTrustEpochError("ETR_HISTORY_ANCHOR_MISMATCH")
     if type(history) is not list or len(history) != current.epoch:
         raise IssuerTrustEpochError(error)
     previous = None
@@ -53,6 +79,8 @@ def _require_history_integrity(current: IssuerTrustEpoch, history: list) -> None
         if previous is None:
             if operation != "GENESIS" or previous_digest is not None or signature is not None:
                 raise IssuerTrustEpochError(error)
+            if anchor is not None and entry != anchor.genesis:
+                raise IssuerTrustEpochError("ETR_HISTORY_ANCHOR_MISMATCH")
         else:
             if (
                 previous.revoked or previous_digest != previous.trust_digest
@@ -66,6 +94,14 @@ def _require_history_integrity(current: IssuerTrustEpoch, history: list) -> None
                     raise IssuerTrustEpochError(error)
             elif digest in seen_digests or (active_keys - set(previous.issuer_key_fingerprints)) & seen_keys:
                 raise IssuerTrustEpochError(error)
+            if anchor is not None:
+                try:
+                    verify_issuer_trust_transition(
+                        previous, IssuerTrustTransition(previous, entry, operation),
+                        bytes.fromhex(signature), rotation_public_key=anchor.rotation_public_key,
+                    )
+                except ValueError:
+                    raise IssuerTrustEpochError("ETR_HISTORY_SIGNATURE_INVALID") from None
         seen_digests.add(digest)
         seen_keys.update(active_keys)
         previous = entry
@@ -83,22 +119,40 @@ _LOCKED_HISTORY_QUERY = """SELECT COALESCE(jsonb_agg(jsonb_build_array(
 FROM public.issuer_trust_epoch_history AS h WHERE h.root_id = %s"""
 
 
-async def _require_locked_history(conn, current: IssuerTrustEpoch) -> None:
+async def _require_locked_history(conn, current: IssuerTrustEpoch, anchor: IssuerHistoryAnchor | None) -> None:
     cursor = await conn.execute(_LOCKED_HISTORY_QUERY, (current.root_id,))
     row = await cursor.fetchone()
     if row is None:
         raise IssuerTrustEpochError("ETR_HISTORY_INCONSISTENT")
-    _require_history_integrity(current, row[0])
+    _require_history_integrity(current, row[0], anchor)
 
 
+@dataclass(frozen=True)
 class PostgresIssuerTrustEpochStore:
-    """Serialize updates by root, committing state and history together."""
+    """Serialize updates; an anchored profile never falls back to structural mode."""
+
+    history_anchor: IssuerHistoryAnchor | None = None
+    require_authenticated_history: bool = False
+
+    def __post_init__(self) -> None:
+        if type(self.require_authenticated_history) is not bool:
+            raise IssuerTrustEpochError("ETR_HISTORY_ANCHOR_INVALID")
+        if self.history_anchor is not None and type(self.history_anchor) is not IssuerHistoryAnchor:
+            raise IssuerTrustEpochError("ETR_HISTORY_ANCHOR_INVALID")
+        if self.require_authenticated_history and self.history_anchor is None:
+            raise IssuerTrustEpochError("ETR_HISTORY_ANCHOR_REQUIRED")
+
+    def _require_anchor_root(self, root_id: str) -> None:
+        if self.history_anchor is not None and root_id != self.history_anchor.genesis.root_id:
+            raise IssuerTrustEpochError("ETR_HISTORY_ANCHOR_MISMATCH")
 
     async def bootstrap(self, genesis: IssuerTrustEpoch) -> None:
         from veritas_os.storage.db import get_pool
 
         if type(genesis) is not IssuerTrustEpoch or genesis.epoch != 1 or genesis.revoked:
             raise IssuerTrustEpochError("ETR_GENESIS_INVALID")
+        if self.history_anchor is not None and genesis != self.history_anchor.genesis:
+            raise IssuerTrustEpochError("ETR_HISTORY_ANCHOR_MISMATCH")
         try:
             pool = await get_pool()
             async with pool.connection() as conn, conn.transaction():
@@ -127,6 +181,8 @@ class PostgresIssuerTrustEpochStore:
     async def get(self, root_id: str) -> IssuerTrustEpoch:
         from veritas_os.storage.db import get_pool
 
+        self._require_anchor_root(root_id)
+
         try:
             pool = await get_pool()
             async with pool.connection() as conn, conn.transaction():
@@ -146,7 +202,7 @@ class PostgresIssuerTrustEpochStore:
                 if row is None:
                     raise IssuerTrustEpochError("ETR_ROOT_REQUIRED")
                 current = IssuerTrustEpoch(*row[:5], issuer_key_fingerprints=tuple(row[5]))
-                _require_history_integrity(current, row[6])
+                _require_history_integrity(current, row[6], self.history_anchor)
                 return current
         except IssuerTrustEpochError:
             raise
@@ -163,6 +219,7 @@ class PostgresIssuerTrustEpochStore:
         """
         from veritas_os.storage.db import get_pool
 
+        self._require_anchor_root(root_id)
         pool = await get_pool()
         async with pool.connection(timeout=5) as conn, conn.transaction():
             await conn.execute("SET LOCAL lock_timeout = '5s'")
@@ -176,7 +233,7 @@ class PostgresIssuerTrustEpochStore:
             if row is None:
                 raise IssuerTrustEpochError("ETR_ROOT_REQUIRED")
             current = IssuerTrustEpoch(*row[:5], issuer_key_fingerprints=tuple(row[5]))
-            await _require_locked_history(conn, current)
+            await _require_locked_history(conn, current, self.history_anchor)
             yield (current, conn) if include_connection else current
 
     async def apply(
@@ -185,6 +242,9 @@ class PostgresIssuerTrustEpochStore:
     ) -> IssuerTrustEpoch:
         from veritas_os.storage.db import get_pool
 
+        self._require_anchor_root(root_id)
+        if self.history_anchor is not None and rotation_public_key != self.history_anchor.rotation_public_key:
+            raise IssuerTrustEpochError("ETR_HISTORY_ANCHOR_MISMATCH")
         try:
             pool = await get_pool()
             async with pool.connection() as conn, conn.transaction():
@@ -198,7 +258,7 @@ class PostgresIssuerTrustEpochStore:
                 if row is None:
                     raise IssuerTrustEpochError("ETR_ROOT_REQUIRED")
                 current = IssuerTrustEpoch(*row[:5], issuer_key_fingerprints=tuple(row[5]))
-                await _require_locked_history(conn, current)
+                await _require_locked_history(conn, current, self.history_anchor)
                 successor = verify_issuer_trust_transition(
                     current, transition, signature, rotation_public_key=rotation_public_key,
                 )
