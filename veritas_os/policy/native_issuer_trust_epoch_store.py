@@ -76,15 +76,15 @@ def _require_history_integrity(current: IssuerTrustEpoch, history: list) -> None
 # Read root and history in one statement for the unlocked read path. Under a
 # root row lock, read history in a subsequent statement so READ COMMITTED sees
 # the writer that released the lock, rather than a pre-wait statement snapshot.
-_HISTORY_ROWS = """SELECT COALESCE(jsonb_agg(jsonb_build_array(
+_LOCKED_HISTORY_QUERY = """SELECT COALESCE(jsonb_agg(jsonb_build_array(
     h.epoch, h.previous_digest, h.trust_digest, h.operation,
     encode(h.signature, 'hex'), h.issuer_key_fingerprints
 ) ORDER BY h.epoch), '[]'::jsonb)
-FROM public.issuer_trust_epoch_history AS h"""
+FROM public.issuer_trust_epoch_history AS h WHERE h.root_id = %s"""
 
 
 async def _require_locked_history(conn, current: IssuerTrustEpoch) -> None:
-    cursor = await conn.execute(_HISTORY_ROWS + " WHERE h.root_id = %s", (current.root_id,))
+    cursor = await conn.execute(_LOCKED_HISTORY_QUERY, (current.root_id,))
     row = await cursor.fetchone()
     if row is None:
         raise IssuerTrustEpochError("ETR_HISTORY_INCONSISTENT")
@@ -133,7 +133,12 @@ class PostgresIssuerTrustEpochStore:
                 await _restore_guard(conn)
                 cursor = await conn.execute(
                     """SELECT root_id, epoch, trust_digest, rotation_key_digest, revoked, issuer_key_fingerprints,
-                       (""" + _HISTORY_ROWS + """ WHERE h.root_id = issuer_trust_roots.root_id)
+                       (SELECT COALESCE(jsonb_agg(jsonb_build_array(
+                           h.epoch, h.previous_digest, h.trust_digest, h.operation,
+                           encode(h.signature, 'hex'), h.issuer_key_fingerprints
+                       ) ORDER BY h.epoch), '[]'::jsonb)
+                       FROM public.issuer_trust_epoch_history AS h
+                       WHERE h.root_id = issuer_trust_roots.root_id)
                        FROM public.issuer_trust_roots WHERE root_id = %s""",
                     (root_id,),
                 )
