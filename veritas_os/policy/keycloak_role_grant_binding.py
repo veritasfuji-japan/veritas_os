@@ -61,6 +61,7 @@ class KeycloakLabDeployment:
     issuer_trust_pin: str | None = None
     issuer_trust_root_id: str | None = None
     issuer_trust_epoch: int | None = None
+    require_strict_revocation_order: bool = False
 
     def __post_init__(self) -> None:
         if (
@@ -82,6 +83,7 @@ class KeycloakLabDeployment:
                     or not 1 <= self.issuer_trust_epoch <= 2**63 - 1
                 )
             )
+            or type(self.require_strict_revocation_order) is not bool
             or type(self.require_issuance_claim) is not bool
             or (self.require_issuance_claim and not self.require_proposal_association)
             or type(self.require_proposal_association) is not bool
@@ -121,6 +123,8 @@ class KeycloakLabDeployment:
     def digest(self) -> str:
         """Bind the local TLS peer, target and distinct credential identities."""
         policy = asdict(self)
+        if not self.require_strict_revocation_order:
+            del policy["require_strict_revocation_order"]
         if self.issuer_trust_pin is None:
             del policy["issuer_trust_pin"]
         if self.issuer_trust_root_id is None:
@@ -135,6 +139,14 @@ class KeycloakLabDeployment:
         return sha256_of_canonical_json(
             {"profile": "keycloak-loopback-lab/v1", **policy}
         )
+
+
+def require_supported_revocation_order(deployment: KeycloakLabDeployment) -> None:
+    """The loopback lab has no provider-atomic epoch fence; never claim one."""
+    if type(deployment) is not KeycloakLabDeployment:
+        raise KeycloakRoleGrantBindingError("KGR_LAB_DEPLOYMENT_INVALID")
+    if deployment.require_strict_revocation_order is not False:
+        raise KeycloakRoleGrantBindingError("KGR_STRICT_REVOCATION_ORDER_UNAVAILABLE")
 
 
 @dataclass(frozen=True)
