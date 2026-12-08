@@ -6,7 +6,7 @@ holding a shared root lock across the relevant operation.
 """
 from contextlib import asynccontextmanager
 
-from veritas_os.policy.keycloak_role_grant_binding import KeycloakLabDeployment
+from veritas_os.policy.keycloak_role_grant_binding import KeycloakLabDeployment, require_supported_revocation_order
 from veritas_os.policy.live_adapter_bind_authorization_contracts import BindAuthorizationTrustInputs
 from veritas_os.policy.native_issuer_trust_anchor import issuer_key_fingerprints, issuer_trust_digest
 from veritas_os.policy.native_issuer_trust_epoch import IssuerTrustEpoch, IssuerTrustEpochError
@@ -19,6 +19,7 @@ async def require_current_issuer_epoch(
     """Reject missing, stale, revoked or unavailable current state."""
     if type(deployment) is not KeycloakLabDeployment:
         raise IssuerTrustEpochError("ETR_DEPLOYMENT_INVALID")
+    require_supported_revocation_order(deployment)
     if deployment.issuer_trust_root_id is None:
         return
     current = await PostgresIssuerTrustEpochStore().get(deployment.issuer_trust_root_id)
@@ -52,6 +53,7 @@ async def current_issuer_epoch_fence(
     """Validate while holding the root row lock until the operation exits."""
     if type(deployment) is not KeycloakLabDeployment:
         raise IssuerTrustEpochError("ETR_DEPLOYMENT_INVALID")
+    require_supported_revocation_order(deployment)
     if deployment.issuer_trust_root_id is None:
         yield
         return
