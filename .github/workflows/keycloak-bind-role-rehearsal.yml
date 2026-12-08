@@ -170,6 +170,7 @@ jobs:
               "same_authorization_32_consumers", "permit_boundary",
               "issuer_snapshot_detached", "issuer_snapshot_after_consume", "issuer_snapshot_before_send",
               "issuer_epoch_rotated", "issuer_epoch_revoked", "issuer_epoch_keyed_lifecycle",
+              "issuer_fault_missing_root", "issuer_fault_db_unavailable", "issuer_fault_read_denied",
               "issuer_fence_revoke_first", "issuer_fence_send_first", "issuer_fence_expire_wait",
               "reader_isolation", "agent_network_none", "proposal_boundary",
               "proposal_ipc", "proposal_association",
@@ -420,6 +421,50 @@ jobs:
         with:
           name: keycloak-issuer-epoch-evidence-${{ github.sha }}
           path: ${{ runner.temp }}/keycloak-worker-evidence/issuer_epoch_*.json
+          if-no-files-found: error
+      - name: Gate issuer trust read failure evidence
+        env:
+          WORKER_EVIDENCE_DIR: ${{ runner.temp }}/keycloak-worker-evidence
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python - "$WORKER_EVIDENCE_DIR" <<'PYTHON'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          cases = {
+              "issuer_fault_missing_root": "ETR_ROOT_REQUIRED",
+              "issuer_fault_db_unavailable": "ETR_STORAGE_UNKNOWN",
+              "issuer_fault_read_denied": "ETR_STORAGE_UNKNOWN",
+          }
+          if {p.stem for p in root.glob("issuer_fault_*.json")} != set(cases):
+              raise SystemExit("Missing or unexpected issuer trust fault evidence")
+          for scenario, code in cases.items():
+              evidence = json.loads((root / f"{scenario}.json").read_text())
+              expected = {
+                  "tested_sha": os.environ["GITHUB_SHA"], "scenario": scenario,
+                  "fault_observations": 2, "issuance_rejection": code,
+                  "sign_calls": 0, "issuance_claims": 0, "consumed": False,
+                  "dispatch_rows": 0, "posts": 0, "received_requests": 0,
+                  "grant_events": 0, "root_unchanged_after_fault": True,
+              }
+              if set(evidence) != set(expected) or any(
+                  type(evidence[key]) is not type(value) or evidence[key] != value
+                  for key, value in expected.items()
+              ):
+                  raise SystemExit("Issuer trust fault evidence mismatch: " + scenario)
+          print(json.dumps({"fault_cases": 3, "issuance_denials": 3,
+                            "execution_denials": 3, "fault_observations": 6,
+                            "sign_calls": 0, "negative_posts": 0}))
+          PYTHON
+      - name: Upload issuer trust read failure evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: keycloak-issuer-trust-fault-evidence-${{ github.sha }}
+          path: ${{ runner.temp }}/keycloak-worker-evidence/issuer_fault_*.json
           if-no-files-found: error
       - name: Verify Keycloak reader isolation evidence
         env:
