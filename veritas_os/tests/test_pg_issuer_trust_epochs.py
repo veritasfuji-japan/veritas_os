@@ -299,3 +299,79 @@ async def test_epoch_fence_releases_on_failure(epoch_db):
             raise RuntimeError("protected failure")
     successor = replace(root, epoch=2, trust_digest="b" * 64)
     assert await asyncio.wait_for(apply(store, key, public, root, successor), 5) == successor
+
+
+@pytest.mark.asyncio
+async def test_reference_provider_atomic_effect_and_replay(epoch_db):
+    from veritas_os.policy.provider_fence_reference import (
+        PostgresReferenceProvider, ProviderFenceError, ReferenceProviderCommand, command_payload,
+    )
+
+    rotation, public, root = genesis()
+    issuer = Ed25519PrivateKey.generate()
+    issuer_public = issuer.public_key().public_bytes_raw()
+    root = replace(root, issuer_key_fingerprints=(sha256_hex(issuer_public),))
+    store = PostgresIssuerTrustEpochStore()
+    await store.bootstrap(root)
+    provider = PostgresReferenceProvider("fixture-provider", root.root_id, issuer_public)
+    command = ReferenceProviderCommand(
+        provider.provider_id, root.root_id, root.epoch, root.trust_digest,
+        str(uuid4()), str(uuid4()), str(uuid4()),
+    )
+    signature = issuer.sign(command_payload(command))
+    with pytest.raises(ProviderFenceError, match="PFR_SIGNATURE_INVALID"):
+        await provider.execute(replace(command, resource_id=str(uuid4())), signature)
+    results = await asyncio.wait_for(asyncio.gather(
+        *(provider.execute(command, signature) for _ in range(32)),
+        return_exceptions=True,
+    ), 60)
+    receipts = [value for value in results if not isinstance(value, BaseException)]
+    assert len(receipts) == 1
+    assert receipts[0].request_digest == sha256_hex(command_payload(command))
+    assert sum(isinstance(v, ProviderFenceError) and str(v) == "PFR_ALREADY_APPLIED" for v in results) == 31
+    duplicate = replace(command, authorization_id=str(uuid4()))
+    with pytest.raises(ProviderFenceError, match="PFR_ALREADY_APPLIED"):
+        await provider.execute(duplicate, issuer.sign(command_payload(duplicate)))
+    revoked = replace(root, epoch=2, revoked=True)
+    await apply(store, rotation, public, root, revoked, "REVOKE")
+    fresh = replace(command, authorization_id=str(uuid4()), business_event_id=str(uuid4()))
+    with pytest.raises(ProviderFenceError, match="PFR_EPOCH_NOT_CURRENT"):
+        await provider.execute(fresh, issuer.sign(command_payload(fresh)))
+    async with epoch_db.connection() as conn:
+        cursor = await conn.execute(
+            "SELECT authorization_id::text, request_digest FROM public.provider_fence_reference_effects WHERE root_id=%s",
+            (root.root_id,),
+        )
+        assert await cursor.fetchall() == [(command.authorization_id, receipts[0].request_digest)]
+
+
+@pytest.mark.asyncio
+async def test_reference_provider_revoke_first_and_unknown_issuer(epoch_db):
+    from veritas_os.policy.provider_fence_reference import (
+        PostgresReferenceProvider, ProviderFenceError, ReferenceProviderCommand, command_payload,
+    )
+
+    rotation, public, root = genesis()
+    issuer = Ed25519PrivateKey.generate()
+    other = Ed25519PrivateKey.generate()
+    issuer_public = issuer.public_key().public_bytes_raw()
+    root = replace(root, issuer_key_fingerprints=(sha256_hex(issuer_public),))
+    store = PostgresIssuerTrustEpochStore()
+    await store.bootstrap(root)
+    provider = PostgresReferenceProvider("fixture-provider", root.root_id, issuer_public)
+    command = ReferenceProviderCommand(
+        provider.provider_id, root.root_id, root.epoch, root.trust_digest,
+        str(uuid4()), str(uuid4()), str(uuid4()),
+    )
+    untrusted = replace(provider, issuer_public_key=other.public_key().public_bytes_raw())
+    with pytest.raises(ProviderFenceError, match="PFR_ISSUER_NOT_CURRENT"):
+        await untrusted.execute(command, other.sign(command_payload(command)))
+    await apply(store, rotation, public, root, replace(root, epoch=2, revoked=True), "REVOKE")
+    with pytest.raises(ProviderFenceError, match="PFR_EPOCH_NOT_CURRENT"):
+        await provider.execute(command, issuer.sign(command_payload(command)))
+    async with epoch_db.connection() as conn:
+        cursor = await conn.execute(
+            "SELECT count(*) FROM public.provider_fence_reference_effects WHERE root_id=%s",
+            (root.root_id,),
+        )
+        assert await cursor.fetchone() == (0,)
