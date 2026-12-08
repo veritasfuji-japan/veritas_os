@@ -1061,3 +1061,143 @@ async def test_history_checkpoint_bootstrap_cannot_recreate_older_root(epoch_db)
     genesis_store = replace(pinned, history_checkpoint=genesis_checkpoint)
     await genesis_store.bootstrap(root)
     assert await genesis_store.get(root.root_id) == root
+
+
+@pytest.mark.asyncio
+async def test_integrated_checkpoint_effect_lifecycle(epoch_db, monkeypatch):
+    """One strict profile across commit, response loss, rotation and revocation."""
+    from contextlib import asynccontextmanager
+    from veritas_os.policy.provider_fence_reference import ProviderFenceError, command_payload
+
+    store, rotation, public, root, provider, command, issuer = await _anchored_reference_fixture()
+    checkpoint = _checkpoint_fixture(provider.history_anchor)
+    pinned = replace(store, history_checkpoint=checkpoint, require_history_checkpoint=True)
+    guarded = replace(provider, history_checkpoint=checkpoint, require_history_checkpoint=True)
+    signed = issuer.sign(command_payload(command))
+    digest = sha256_hex(command_payload(command))
+    original = PostgresIssuerTrustEpochStore.fence
+    observed = []
+
+    @asynccontextmanager
+    async def lost_response(self, root_id, *, include_connection=False):
+        assert self.history_checkpoint == checkpoint and self.require_history_checkpoint
+        async with original(self, root_id, include_connection=include_connection) as value:
+            yield value
+        assert await _reference_rows(epoch_db, root) == [(command.authorization_id, digest)]
+        observed.append(True)
+        raise OSError("fixture: provider response lost after commit")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(PostgresIssuerTrustEpochStore, "fence", lost_response)
+        with pytest.raises(ProviderFenceError, match="^PFR_STORAGE_OR_COMMIT_UNKNOWN$"):
+            await guarded.execute(command, signed)
+    assert observed == [True]
+    evidence = await guarded.reconcile(command, signed)
+    assert evidence.status == "VERIFIED" and evidence.receipt is not None
+    assert evidence.receipt.request_digest == digest
+    with pytest.raises(ProviderFenceError, match="^PFR_ALREADY_APPLIED$"):
+        await guarded.execute(command, signed)
+    next_issuer = Ed25519PrivateKey.generate()
+    next_public = next_issuer.public_key().public_bytes_raw()
+    rotated = replace(root, epoch=2, trust_digest="b" * 64,
+                      issuer_key_fingerprints=(sha256_hex(next_public),))
+    transition = IssuerTrustTransition(root, rotated, "ROTATE")
+    await apply(pinned, rotation, public, root, rotated)
+    advanced = _checkpoint_fixture(provider.history_anchor, [
+        (transition, rotation.sign(transition_payload(transition))),
+    ])
+    pinned = replace(pinned, history_checkpoint=advanced)
+    guarded = replace(guarded, history_checkpoint=advanced)
+    assert await guarded.reconcile(command, signed) == evidence
+    with pytest.raises(ProviderFenceError, match="^PFR_EPOCH_NOT_CURRENT$"):
+        await guarded.execute(command, signed)
+    next_provider = replace(guarded, issuer_public_key=next_public)
+    next_command = replace(command, epoch=2, trust_digest=rotated.trust_digest,
+                           authorization_id=str(uuid4()), business_event_id=str(uuid4()))
+    next_signed = next_issuer.sign(command_payload(next_command))
+    next_receipt = await next_provider.execute(next_command, next_signed)
+    revoked = replace(rotated, epoch=3, revoked=True)
+    await apply(pinned, rotation, public, rotated, revoked, "REVOKE")
+    assert await guarded.reconcile(command, signed) == evidence
+    assert (await next_provider.reconcile(next_command, next_signed)).receipt == next_receipt
+    with pytest.raises(ProviderFenceError, match="^PFR_EPOCH_NOT_CURRENT$"):
+        await next_provider.execute(next_command, next_signed)
+    assert set(await _reference_rows(epoch_db, root)) == {
+        (command.authorization_id, digest),
+        (next_command.authorization_id, next_receipt.request_digest),
+    }
+
+
+@pytest.mark.asyncio
+async def test_integrated_checkpoint_session_loss_and_revocation(epoch_db, monkeypatch):
+    """A strict-profile fence loses its real DB session before commit."""
+    from contextlib import asynccontextmanager
+    from veritas_os.policy.provider_fence_reference import ProviderFenceError, command_payload
+
+    store, rotation, public, root, provider, command, issuer = await _anchored_reference_fixture()
+    checkpoint = _checkpoint_fixture(provider.history_anchor)
+    pinned = replace(store, history_checkpoint=checkpoint, require_history_checkpoint=True)
+    guarded = replace(provider, history_checkpoint=checkpoint, require_history_checkpoint=True)
+    signed = issuer.sign(command_payload(command))
+    original = PostgresIssuerTrustEpochStore.fence
+    revoked = replace(root, epoch=2, revoked=True)
+    observed = []
+
+    @asynccontextmanager
+    async def lost_session(self, root_id, *, include_connection=False):
+        assert self.history_checkpoint == checkpoint and self.require_history_checkpoint
+        async with original(self, root_id, include_connection=include_connection) as (current, conn):
+            assert current == root
+            yield current, conn
+            await _terminate_reference_backend(conn)
+            assert await apply(pinned, rotation, public, root, revoked, "REVOKE") == revoked
+            observed.append(True)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(PostgresIssuerTrustEpochStore, "fence", lost_session)
+        with pytest.raises(ProviderFenceError, match="^PFR_STORAGE_OR_COMMIT_UNKNOWN$"):
+            await guarded.execute(command, signed)
+    assert observed == [True]
+    assert await pinned.get(root.root_id) == revoked
+    assert await _reference_rows(epoch_db, root) == []
+    observation = await guarded.reconcile(command, signed)
+    assert (observation.status, observation.reason, observation.receipt) == (
+        "UNKNOWN", "PFR_EFFECT_NOT_OBSERVED", None,
+    )
+    with pytest.raises(ProviderFenceError, match="^PFR_EPOCH_NOT_CURRENT$"):
+        await guarded.execute(command, signed)
+    assert await _reference_rows(epoch_db, root) == []
+
+
+@pytest.mark.asyncio
+async def test_integrated_checkpoint_evidence_absence_and_unavailable(epoch_db, monkeypatch):
+    """Missing evidence plus an inconsistent independently pinned checkpoint."""
+    from veritas_os.policy.provider_fence_reference import ProviderFenceError, command_payload
+    from veritas_os.storage import db
+
+    store, rotation, public, root, provider, command, issuer = await _anchored_reference_fixture()
+    checkpoint = _checkpoint_fixture(provider.history_anchor)
+    guarded = replace(provider, history_checkpoint=checkpoint, require_history_checkpoint=True)
+    signed = issuer.sign(command_payload(command))
+    assert (await guarded.reconcile(command, signed)).reason == "PFR_EFFECT_NOT_OBSERVED"
+    inconsistent = replace(guarded, history_checkpoint=replace(checkpoint, history_digest="0" * 64))
+    result = await inconsistent.reconcile(command, signed)
+    assert (result.status, result.reason, result.receipt) == (
+        "UNKNOWN", "PFR_RECONCILIATION_UNAVAILABLE", None,
+    )
+    with pytest.raises(ProviderFenceError, match="^PFR_STORAGE_OR_COMMIT_UNKNOWN$"):
+        await inconsistent.execute(command, signed)
+    assert await _reference_rows(epoch_db, root) == []
+    receipt = await guarded.execute(command, signed)
+
+    async def unavailable():
+        raise OSError("fixture: storage unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "get_pool", unavailable)
+        result = await guarded.reconcile(command, signed)
+        assert (result.status, result.reason, result.receipt) == (
+            "UNKNOWN", "PFR_RECONCILIATION_UNAVAILABLE", None,
+        )
+    assert (await guarded.reconcile(command, signed)).receipt == receipt
+    assert await _reference_rows(epoch_db, root) == [(command.authorization_id, receipt.request_digest)]
