@@ -507,8 +507,9 @@ async def test_reference_provider_effect_first_blocks_revocation(epoch_db, monke
                         cursor = await observer.execute(
                             """SELECT EXISTS (SELECT 1 FROM pg_stat_activity
                                WHERE wait_event_type='Lock'
-                               AND query LIKE '%issuer_trust_roots%FOR UPDATE%'
-                               AND %s = ANY(pg_blocking_pids(pid)))""", (holder[0],),
+                               AND query LIKE %s
+                               AND %s = ANY(pg_blocking_pids(pid)))""",
+                            ("%issuer_trust_roots%FOR UPDATE%", holder[0]),
                         )
                         if await cursor.fetchone() == (True,):
                             break
