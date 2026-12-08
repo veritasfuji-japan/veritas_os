@@ -175,6 +175,7 @@ jobs:
               "issuer_timeout_commit", "issuer_timeout_send",
               "issuer_loss_sign", "issuer_loss_consume", "issuer_loss_reserve",
               "issuer_loss_commit", "issuer_loss_send",
+              "issuer_gap_sign", "issuer_gap_send", "issuer_gap_after_send",
               "issuer_fence_revoke_first", "issuer_fence_send_first", "issuer_fence_expire_wait",
               "reader_isolation", "agent_network_none", "proposal_boundary",
               "proposal_ipc", "proposal_association",
@@ -577,6 +578,58 @@ jobs:
         with:
           name: keycloak-issuer-trust-session-loss-evidence-${{ github.sha }}
           path: ${{ runner.temp }}/keycloak-worker-evidence/issuer_loss_*.json
+          if-no-files-found: error
+      - name: Characterize known issuer post-probe safety gap (not a safety pass)
+        env:
+          WORKER_EVIDENCE_DIR: ${{ runner.temp }}/keycloak-worker-evidence
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python - "$WORKER_EVIDENCE_DIR" <<'PYTHON'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          stages = ("sign", "send", "after_send")
+          if {p.stem for p in root.glob("issuer_gap_*.json")} != {
+              f"issuer_gap_{stage}" for stage in stages
+          }:
+              raise SystemExit("Missing or unexpected known-gap evidence")
+          for stage in stages:
+              scenario = f"issuer_gap_{stage}"
+              evidence = json.loads((root / f"{scenario}.json").read_text())
+              expected = {
+                  "tested_sha": os.environ["GITHUB_SHA"], "scenario": scenario,
+                  "stage": stage, "backend_terminated": True,
+                  "terminal_revocation_committed": True,
+                  "sign_calls_after_revoke": int(stage == "sign"),
+                  "artifact_returned": False,
+                  "post_after_revoke": stage == "send",
+                  "post_before_revoke": stage == "after_send",
+                  "posts": int(stage != "sign"),
+                  "received_requests": int(stage != "sign"),
+                  "grant_events": int(stage != "sign"),
+                  "effect_unknown": stage != "sign",
+                  "replay_denied_under_revocation": stage != "sign",
+                  "classification": "POST_SEND_UNKNOWN" if stage == "after_send" else "KNOWN_UNSAFE_GAP",
+              }
+              if set(evidence) != set(expected) or any(
+                  type(evidence[key]) is not type(value) or evidence[key] != value
+                  for key, value in expected.items()
+              ):
+                  raise SystemExit("Known-gap characterization changed: " + stage)
+          print(json.dumps({"characterization_cases": 3, "known_unsafe_gaps": 2,
+                            "post_revoke_sign_calls": 1, "post_revoke_posts": 1,
+                            "post_send_unknown_cases": 1, "safety_claim": "NOT_ESTABLISHED"}))
+          PYTHON
+          echo "::warning::Known issuer post-probe safety gap reproduced. Characterization success is not safety success."
+      - name: Upload issuer post-probe known-gap evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: keycloak-issuer-post-probe-known-gap-evidence-${{ github.sha }}
+          path: ${{ runner.temp }}/keycloak-worker-evidence/issuer_gap_*.json
           if-no-files-found: error
       - name: Verify Keycloak reader isolation evidence
         env:
