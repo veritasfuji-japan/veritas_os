@@ -748,3 +748,156 @@ async def test_authenticated_history_requires_anchor_and_provider_positive(epoch
     )
     receipt = await provider.execute(command, issuer.sign(command_payload(command)))
     assert await _reference_rows(epoch_db, root) == [(command.authorization_id, receipt.request_digest)]
+
+
+async def _anchored_reference_fixture():
+    from veritas_os.policy.native_issuer_trust_epoch_store import IssuerHistoryAnchor
+    from veritas_os.policy.provider_fence_reference import (
+        PostgresReferenceProvider, ReferenceProviderCommand,
+    )
+
+    rotation, public, root = genesis()
+    issuer = Ed25519PrivateKey.generate()
+    issuer_public = issuer.public_key().public_bytes_raw()
+    root = replace(root, issuer_key_fingerprints=(sha256_hex(issuer_public),))
+    anchor = IssuerHistoryAnchor(root, public)
+    store = PostgresIssuerTrustEpochStore(anchor, True)
+    await store.bootstrap(root)
+    provider = PostgresReferenceProvider("fixture-provider", root.root_id, issuer_public, anchor, True)
+    command = ReferenceProviderCommand(
+        provider.provider_id, root.root_id, root.epoch, root.trust_digest,
+        str(uuid4()), str(uuid4()), str(uuid4()),
+    )
+    return store, rotation, public, root, provider, command, issuer
+
+
+@pytest.mark.asyncio
+async def test_reference_reconcile_response_loss_and_revocation(epoch_db, monkeypatch):
+    from contextlib import asynccontextmanager
+    from veritas_os.policy.provider_fence_reference import ProviderFenceError, command_payload
+
+    store, rotation, public, root, provider, command, issuer = await _anchored_reference_fixture()
+    signature = issuer.sign(command_payload(command))
+    digest = sha256_hex(command_payload(command))
+    original = PostgresIssuerTrustEpochStore.fence
+    observed = []
+
+    @asynccontextmanager
+    async def lose_response(self, root_id, *, include_connection=False):
+        async with original(self, root_id, include_connection=include_connection) as value:
+            yield value
+        assert await _reference_rows(epoch_db, root) == [(command.authorization_id, digest)]
+        observed.append(True)
+        raise OSError("fixture: committed provider response lost")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(PostgresIssuerTrustEpochStore, "fence", lose_response)
+        with pytest.raises(ProviderFenceError, match="^PFR_STORAGE_OR_COMMIT_UNKNOWN$"):
+            await provider.execute(command, signature)
+    assert observed == [True]
+    first = await provider.reconcile(command, signature)
+    assert first.status == "VERIFIED" and first.receipt is not None
+    assert first.receipt.request_digest == digest
+    # Retire the original issuer, then revoke the entire root.
+    next_issuer = Ed25519PrivateKey.generate().public_key().public_bytes_raw()
+    rotated = replace(root, epoch=2, trust_digest="b" * 64,
+                      issuer_key_fingerprints=(sha256_hex(next_issuer),))
+    await apply(store, rotation, public, root, rotated)
+    assert await provider.reconcile(command, signature) == first
+    await apply(store, rotation, public, rotated, replace(rotated, epoch=3, revoked=True), "REVOKE")
+    assert await provider.reconcile(command, signature) == first
+    with pytest.raises(ProviderFenceError, match="^PFR_EPOCH_NOT_CURRENT$"):
+        await provider.execute(command, signature)
+    assert await _reference_rows(epoch_db, root) == [(command.authorization_id, digest)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", [
+    "authorization_id", "business_event_id", "resource_id", "request_digest",
+    "provider_id", "epoch", "trust_digest", "root_id",
+])
+async def test_reference_reconcile_rejects_ledger_mismatch(epoch_db, field):
+    from veritas_os.policy.provider_fence_reference import command_payload
+
+    _, _, _, root, provider, command, issuer = await _anchored_reference_fixture()
+    signature = issuer.sign(command_payload(command))
+    await provider.execute(command, signature)
+    # Fixed SQL statements only. Privileged mutation is disposable test setup.
+    statements = {
+        "authorization_id": ("UPDATE public.provider_fence_reference_effects SET authorization_id=%s WHERE authorization_id=%s", str(uuid4())),
+        "business_event_id": ("UPDATE public.provider_fence_reference_effects SET business_event_id=%s WHERE authorization_id=%s", str(uuid4())),
+        "resource_id": ("UPDATE public.provider_fence_reference_effects SET resource_id=%s WHERE authorization_id=%s", str(uuid4())),
+        "request_digest": ("UPDATE public.provider_fence_reference_effects SET request_digest=%s WHERE authorization_id=%s", "c" * 64),
+        "provider_id": ("UPDATE public.provider_fence_reference_effects SET provider_id=%s WHERE authorization_id=%s", "foreign-provider"),
+        "epoch": ("UPDATE public.provider_fence_reference_effects SET epoch=%s WHERE authorization_id=%s", 2),
+        "trust_digest": ("UPDATE public.provider_fence_reference_effects SET trust_digest=%s WHERE authorization_id=%s", "c" * 64),
+    }
+    if field == "root_id":
+        _, _, foreign_root = genesis()
+        await PostgresIssuerTrustEpochStore().bootstrap(foreign_root)
+        statements[field] = ("UPDATE public.provider_fence_reference_effects SET root_id=%s WHERE authorization_id=%s", foreign_root.root_id)
+    statement, value = statements[field]
+    async with epoch_db.connection() as conn, conn.transaction():
+        await conn.execute("ALTER TABLE public.provider_fence_reference_effects DISABLE TRIGGER provider_fence_reference_immutable")
+        await conn.execute(statement, (value, command.authorization_id))
+        await conn.execute("ALTER TABLE public.provider_fence_reference_effects ENABLE TRIGGER provider_fence_reference_immutable")
+    result = await provider.reconcile(command, signature)
+    assert result.status == "BLOCK" and result.reason == "PFR_EFFECT_EVIDENCE_MISMATCH"
+    assert result.receipt is None
+    async with epoch_db.connection() as conn:
+        cursor = await conn.execute(
+            """SELECT count(*) FROM public.provider_fence_reference_effects
+               WHERE authorization_id=%s OR (provider_id=%s AND business_event_id=%s)""",
+            (command.authorization_id, command.provider_id, command.business_event_id),
+        )
+        assert await cursor.fetchone() == (1,)
+
+
+@pytest.mark.asyncio
+async def test_reference_reconcile_missing_and_identity_collision(epoch_db):
+    from veritas_os.policy.provider_fence_reference import command_payload
+
+    _, _, _, root, provider, command, issuer = await _anchored_reference_fixture()
+    signature = issuer.sign(command_payload(command))
+    missing = await provider.reconcile(command, signature)
+    assert (missing.status, missing.reason, missing.receipt) == ("UNKNOWN", "PFR_EFFECT_NOT_OBSERVED", None)
+    assert await _reference_rows(epoch_db, root) == []
+    receipt = await provider.execute(command, signature)
+    for collision in (replace(command, authorization_id=str(uuid4())), replace(command, business_event_id=str(uuid4()))):
+        result = await provider.reconcile(collision, issuer.sign(command_payload(collision)))
+        assert (result.status, result.reason, result.receipt) == ("BLOCK", "PFR_EFFECT_EVIDENCE_MISMATCH", None)
+    assert await _reference_rows(epoch_db, root) == [(command.authorization_id, receipt.request_digest)]
+
+
+@pytest.mark.asyncio
+async def test_reference_reconcile_invalid_authority_and_unavailable(epoch_db, monkeypatch):
+    from veritas_os.policy.provider_fence_reference import command_payload
+    from veritas_os.storage import db
+
+    store, rotation, public, root, provider, command, issuer = await _anchored_reference_fixture()
+    signature = issuer.sign(command_payload(command))
+    receipt = await provider.execute(command, signature)
+    invalid = await provider.reconcile(command, bytes(64))
+    assert (invalid.status, invalid.reason) == ("BLOCK", "PFR_SIGNATURE_INVALID")
+    foreign = replace(command, provider_id="foreign-provider")
+    invalid = await provider.reconcile(foreign, issuer.sign(command_payload(foreign)))
+    assert (invalid.status, invalid.reason) == ("BLOCK", "PFR_DEPLOYMENT_MISMATCH")
+    future = replace(command, epoch=2)
+    invalid = await provider.reconcile(future, issuer.sign(command_payload(future)))
+    assert (invalid.status, invalid.reason) == ("BLOCK", "PFR_HISTORICAL_AUTHORITY_MISMATCH")
+    legacy = replace(provider, history_anchor=None, require_authenticated_history=False)
+    unknown = await legacy.reconcile(command, signature)
+    assert (unknown.status, unknown.reason) == ("UNKNOWN", "PFR_HISTORY_ANCHOR_REQUIRED")
+    revoked = replace(root, epoch=2, revoked=True)
+    await apply(store, rotation, public, root, revoked, "REVOKE")
+    invalid = await provider.reconcile(future, issuer.sign(command_payload(future)))
+    assert (invalid.status, invalid.reason) == ("BLOCK", "PFR_HISTORICAL_AUTHORITY_MISMATCH")
+
+    async def unavailable():
+        raise OSError("fixture: database unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "get_pool", unavailable)
+        unknown = await provider.reconcile(command, signature)
+        assert (unknown.status, unknown.reason, unknown.receipt) == ("UNKNOWN", "PFR_RECONCILIATION_UNAVAILABLE", None)
+    assert await _reference_rows(epoch_db, root) == [(command.authorization_id, receipt.request_digest)]
