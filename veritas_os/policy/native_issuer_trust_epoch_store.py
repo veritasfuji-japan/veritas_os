@@ -9,7 +9,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 import re
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
 
 from veritas_os.policy.native_issuer_trust_epoch import (
     IssuerTrustEpoch,
@@ -19,9 +19,6 @@ from veritas_os.policy.native_issuer_trust_epoch import (
 )
 from veritas_os.security.hash import canonical_json_dumps, sha256_hex
 from veritas_os.storage import sandbox_restore
-
-if TYPE_CHECKING:
-    from psycopg import AsyncConnection
 
 
 async def _restore_guard(conn) -> None:
@@ -186,7 +183,7 @@ async def _require_locked_history(
 
 
 async def _read_root_snapshot(
-    conn: AsyncConnection, root_id: str,
+    conn, root_id: str,
 ) -> tuple[IssuerTrustEpoch, list]:
     """Read the current root and ordered history in one statement snapshot."""
     cursor = await conn.execute(
@@ -240,7 +237,7 @@ async def revalidate_recovery_trust_root(
         return RecoveryTrustObservation("BLOCK", "ETR_CHECKPOINT_MISMATCH")
 
     try:
-        from psycopg import Error as PsycopgError
+        from psycopg.errors import Error as PsycopgError
     except ImportError:
         return RecoveryTrustObservation("UNKNOWN", "ETR_STORAGE_UNKNOWN")
 
