@@ -1201,3 +1201,107 @@ async def test_integrated_checkpoint_evidence_absence_and_unavailable(epoch_db, 
         )
     assert (await guarded.reconcile(command, signed)).receipt == receipt
     assert await _reference_rows(epoch_db, root) == [(command.authorization_id, receipt.request_digest)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pending", ["restoring", "on"])
+async def test_reference_recovery_pending_blocks_strict_profile(epoch_db, pending):
+    """Exercise the existing catalog-backed restore guard in the strict profile."""
+    from psycopg import sql
+    from veritas_os.policy.provider_fence_reference import ProviderFenceError, command_payload
+    from veritas_os.storage import sandbox_restore
+
+    store, rotation, public, root, provider, command, issuer = await _anchored_reference_fixture()
+    checkpoint = _checkpoint_fixture(provider.history_anchor)
+    pinned = replace(store, history_checkpoint=checkpoint, require_history_checkpoint=True)
+    guarded = replace(provider, history_checkpoint=checkpoint, require_history_checkpoint=True)
+    signed = issuer.sign(command_payload(command))
+    receipt = await guarded.execute(command, signed)
+    fresh = replace(command, authorization_id=str(uuid4()), business_event_id=str(uuid4()))
+    fresh_signed = issuer.sign(command_payload(fresh))
+    _, _, other_root = genesis()
+    successor = replace(root, epoch=2, revoked=True)
+    async with epoch_db.connection() as control:
+        cursor = await control.execute("SELECT current_database()")
+        database = sql.Identifier((await cursor.fetchone())[0])
+        statement = sql.SQL("ALTER DATABASE {} SET veritas.sandbox_restore_pending TO {}").format(
+            database, sql.Literal(pending),
+        )
+        reset = sql.SQL("ALTER DATABASE {} RESET veritas.sandbox_restore_pending").format(database)
+        try:
+            async with control.transaction():
+                cursor = await control.execute(sandbox_restore.TRY_LOCK_EXCLUSIVE)
+                assert await cursor.fetchone() == (True,)
+                await control.execute(statement)
+            await control.commit()
+            with pytest.raises(IssuerTrustEpochError, match="^ETR_RESTORE_PENDING$"):
+                await pinned.get(root.root_id)
+            with pytest.raises(IssuerTrustEpochError, match="^ETR_RESTORE_PENDING$"):
+                async with pinned.fence(root.root_id):
+                    pytest.fail("pending recovery yielded an execution fence")
+            with pytest.raises(IssuerTrustEpochError, match="^ETR_RESTORE_PENDING$"):
+                await apply(pinned, rotation, public, root, successor, "REVOKE")
+            with pytest.raises(IssuerTrustEpochError, match="^ETR_RESTORE_PENDING$"):
+                await PostgresIssuerTrustEpochStore().bootstrap(other_root)
+            with pytest.raises(ProviderFenceError, match="^PFR_STORAGE_OR_COMMIT_UNKNOWN$"):
+                await guarded.execute(fresh, fresh_signed)
+            observation = await guarded.reconcile(command, signed)
+            assert (observation.status, observation.reason, observation.receipt) == (
+                "UNKNOWN", "PFR_RECONCILIATION_UNAVAILABLE", None,
+            )
+            assert await _reference_rows(epoch_db, root) == [(command.authorization_id, receipt.request_digest)]
+        finally:
+            await control.rollback()
+            async with control.transaction():
+                cursor = await control.execute(sandbox_restore.TRY_LOCK_EXCLUSIVE)
+                assert await cursor.fetchone() == (True,)
+                await control.execute(reset)
+            await control.commit()
+    # Test teardown only: resetting the flag is not a recovery authorization.
+    assert await pinned.get(root.root_id) == root
+    assert (await guarded.reconcile(command, signed)).receipt == receipt
+    assert await _reference_rows(epoch_db, root) == [(command.authorization_id, receipt.request_digest)]
+
+
+@pytest.mark.asyncio
+async def test_reference_recovery_lock_excludes_concurrent_restore(epoch_db):
+    from veritas_os.storage import sandbox_restore
+
+    store, _, _, root, provider, _, _ = await _anchored_reference_fixture()
+    checkpoint = _checkpoint_fixture(provider.history_anchor)
+    pinned = replace(store, history_checkpoint=checkpoint, require_history_checkpoint=True)
+    async with pinned.fence(root.root_id):
+        async with epoch_db.connection() as observer, observer.transaction():
+            cursor = await observer.execute(sandbox_restore.TRY_LOCK_EXCLUSIVE)
+            assert await cursor.fetchone() == (False,)
+    async with epoch_db.connection() as observer, observer.transaction():
+        cursor = await observer.execute(sandbox_restore.TRY_LOCK_EXCLUSIVE)
+        assert await cursor.fetchone() == (True,)
+
+
+@pytest.mark.asyncio
+async def test_reference_recovery_status_unavailable_fails_closed(epoch_db, monkeypatch):
+    from veritas_os.policy.provider_fence_reference import ProviderFenceError, command_payload
+    from veritas_os.storage import sandbox_restore
+
+    store, rotation, public, root, provider, command, issuer = await _anchored_reference_fixture()
+    checkpoint = _checkpoint_fixture(provider.history_anchor)
+    pinned = replace(store, history_checkpoint=checkpoint, require_history_checkpoint=True)
+    guarded = replace(provider, history_checkpoint=checkpoint, require_history_checkpoint=True)
+    signed = issuer.sign(command_payload(command))
+    # Inject an unavailable status query on the real connection, not a false
+    # return from the guard. This does not simulate a full database outage.
+    with monkeypatch.context() as patch:
+        patch.setattr(sandbox_restore, "RECOVERY_PENDING", "SELECT NULL::boolean")
+        with pytest.raises(IssuerTrustEpochError, match="^ETR_RESTORE_PENDING$"):
+            await pinned.get(root.root_id)
+        with pytest.raises(IssuerTrustEpochError, match="^ETR_RESTORE_PENDING$"):
+            await apply(pinned, rotation, public, root, replace(root, epoch=2, revoked=True), "REVOKE")
+        with pytest.raises(ProviderFenceError, match="^PFR_STORAGE_OR_COMMIT_UNKNOWN$"):
+            await guarded.execute(command, signed)
+        result = await guarded.reconcile(command, signed)
+        assert (result.status, result.reason, result.receipt) == (
+            "UNKNOWN", "PFR_RECONCILIATION_UNAVAILABLE", None,
+        )
+    assert await _reference_rows(epoch_db, root) == []
+    assert await pinned.get(root.root_id) == root
