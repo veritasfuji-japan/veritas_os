@@ -18,6 +18,10 @@ from veritas_os.policy import native_issuer_trust_epoch_store as trust_store
 from veritas_os.policy.native_issuer_trust_epoch_store import (
     PostgresIssuerTrustEpochStore, RecoveryTrustObservation, revalidate_recovery_trust_root,
 )
+from veritas_os.policy.recovery_trust_evidence import (
+    RecoveryEvidenceContext, collect_signed_recovery_trust_evidence,
+    verify_signed_recovery_trust_evidence,
+)
 from veritas_os.security.hash import sha256_hex
 from veritas_os.storage import sandbox_restore
 
@@ -1535,3 +1539,95 @@ async def test_recovery_revalidation_preserves_boundary(epoch_db, case):
                 assert await cursor.fetchone() == (True,)
             with pytest.raises(IssuerTrustEpochError, match="^ETR_RESTORE_PENDING$"):
                 await store.get(root.root_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["verified", "revoked", "blocked", "refused"])
+async def test_signed_recovery_evidence_preserves_authority(epoch_db, state):
+    from contextlib import nullcontext
+    from veritas_os.policy.provider_fence_reference import ProviderFenceError, command_payload
+
+    store, rotation, public, root, provider, command, issuer = await _anchored_reference_fixture()
+    anchor = provider.history_anchor
+    checkpoint = _checkpoint_fixture(anchor)
+    signer = Ed25519PrivateKey.generate()
+    key = signer.public_key().public_bytes_raw()
+    if state == "revoked":
+        await apply(store, rotation, public, root, replace(root, epoch=2, revoked=True), "REVOKE")
+    if state == "blocked":
+        checkpoint = replace(checkpoint, history_digest="0" * 64)
+    context = RecoveryEvidenceContext("reference-deployment", os.urandom(32), anchor, checkpoint)
+    expected = {
+        "verified": ("VERIFIED", False),
+        "revoked": ("VERIFIED", True),
+        "blocked": ("BLOCK", None),
+        "refused": ("REFUSED", None),
+    }
+    async with nullcontext() if state == "refused" else _pending_revalidation(epoch_db):
+        evidence = await collect_signed_recovery_trust_evidence(
+            context, signer=signer.sign, evidence_public_key=key,
+        )
+        observation = verify_signed_recovery_trust_evidence(
+            evidence, expected_context=context, evidence_public_key=key,
+        )
+        assert (observation.status, observation.revoked) == expected[state]
+        if state != "refused":
+            signed_command = issuer.sign(command_payload(command))
+            with pytest.raises(ProviderFenceError, match="^PFR_STORAGE_OR_COMMIT_UNKNOWN$"):
+                await provider.execute(command, signed_command)
+            with pytest.raises(IssuerTrustEpochError, match="^ETR_RESTORE_PENDING$"):
+                await store.get(root.root_id)
+        assert await _reference_rows(epoch_db, root) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", [
+    "observation", "signature", "deployment", "challenge", "anchor", "checkpoint", "signer",
+])
+async def test_signed_recovery_evidence_rejects_substitution(epoch_db, target):
+    _, _, _, _, provider, _, _ = await _anchored_reference_fixture()
+    anchor = provider.history_anchor
+    context = RecoveryEvidenceContext(
+        "reference-deployment", os.urandom(32), anchor, _checkpoint_fixture(anchor),
+    )
+    signer = Ed25519PrivateKey.generate()
+    key = signer.public_key().public_bytes_raw()
+    async with _pending_revalidation(epoch_db):
+        evidence = await collect_signed_recovery_trust_evidence(
+            context, signer=signer.sign, evidence_public_key=key,
+        )
+
+    if target == "observation":
+        evidence = replace(evidence, observation=replace(evidence.observation, revoked=True))
+    elif target == "signature":
+        evidence = replace(evidence, signature=bytes([evidence.signature[0] ^ 1]) + evidence.signature[1:])
+    elif target == "deployment":
+        context = replace(context, deployment_id="other-deployment")
+    elif target == "challenge":
+        context = replace(context, challenge=os.urandom(32))
+    elif target == "anchor":
+        context = replace(context, history_anchor=replace(anchor, genesis=replace(anchor.genesis, trust_digest="c" * 64)))
+    elif target == "checkpoint":
+        context = replace(context, history_checkpoint=replace(context.history_checkpoint, epoch=2))
+    else:
+        key = Ed25519PrivateKey.generate().public_key().public_bytes_raw()
+    with pytest.raises(ValueError, match="^ETR_RECOVERY_EVIDENCE_SIGNATURE_INVALID$"):
+        verify_signed_recovery_trust_evidence(evidence, expected_context=context, evidence_public_key=key)
+
+
+@pytest.mark.asyncio
+async def test_signed_recovery_evidence_requires_dedicated_signer(epoch_db):
+    _, rotation, public, _, provider, _, _ = await _anchored_reference_fixture()
+    anchor = provider.history_anchor
+    context = RecoveryEvidenceContext(
+        "reference-deployment", os.urandom(32), anchor, _checkpoint_fixture(anchor),
+    )
+    with pytest.raises(ValueError, match="^ETR_RECOVERY_EVIDENCE_KEY_INVALID$"):
+        await collect_signed_recovery_trust_evidence(
+            context, signer=rotation.sign, evidence_public_key=public,
+        )
+    independent_key = Ed25519PrivateKey.generate().public_key().public_bytes_raw()
+    with pytest.raises(ValueError, match="^ETR_RECOVERY_EVIDENCE_SIGNATURE_INVALID$"):
+        await collect_signed_recovery_trust_evidence(
+            context, signer=rotation.sign, evidence_public_key=independent_key,
+        )
