@@ -1076,13 +1076,17 @@ jobs:
               "test_integrated_checkpoint_effect_lifecycle",
               "test_integrated_checkpoint_session_loss_and_revocation",
               "test_integrated_checkpoint_evidence_absence_and_unavailable",
+              "test_reference_recovery_pending_blocks_strict_profile[restoring]",
+              "test_reference_recovery_pending_blocks_strict_profile[on]",
+              "test_reference_recovery_lock_excludes_concurrent_restore",
+              "test_reference_recovery_status_unavailable_fails_closed",
           }
           names = [c.attrib.get("name") for c in cases]
           if len(names) != len(expected) or set(names) != expected:
               raise SystemExit(f"Issuer trust/provider evidence mismatch: missing={expected - set(names)}, unexpected={set(names) - expected}, count={len(names)}")
           if any(c.find(tag) is not None for c in cases for tag in ("skipped", "failure", "error")):
-              raise SystemExit("All forty-nine issuer trust epoch and reference provider tests must run and pass")
-          print("issuer_trust_epoch_tests=7 reference_provider_tests=2 reference_provider_fault_tests=5 history_integrity_tests=6 authenticated_history_tests=8 reconciliation_tests=11 checkpoint_tests=7 integrated_integrity_tests=3 total=49")
+              raise SystemExit("All fifty-three issuer trust epoch and reference provider tests must run and pass")
+          print("issuer_trust_epoch_tests=7 reference_provider_tests=2 reference_provider_fault_tests=5 history_integrity_tests=6 authenticated_history_tests=8 reconciliation_tests=11 checkpoint_tests=7 integrated_integrity_tests=3 recovery_boundary_tests=4 total=53")
           PYTHON
       - name: Upload issuer trust epoch evidence
         uses: actions/upload-artifact@v4
