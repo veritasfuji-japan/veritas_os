@@ -9,6 +9,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 import re
+from typing import TYPE_CHECKING, Literal
 
 from veritas_os.policy.native_issuer_trust_epoch import (
     IssuerTrustEpoch,
@@ -18,6 +19,9 @@ from veritas_os.policy.native_issuer_trust_epoch import (
 )
 from veritas_os.security.hash import canonical_json_dumps, sha256_hex
 from veritas_os.storage import sandbox_restore
+
+if TYPE_CHECKING:
+    from psycopg import AsyncConnection
 
 
 async def _restore_guard(conn) -> None:
@@ -181,6 +185,88 @@ async def _require_locked_history(
     _require_history_integrity(current, row[0], anchor, checkpoint)
 
 
+async def _read_root_snapshot(
+    conn: AsyncConnection, root_id: str,
+) -> tuple[IssuerTrustEpoch, list]:
+    """Read the current root and ordered history in one statement snapshot."""
+    cursor = await conn.execute(
+        """SELECT root_id, epoch, trust_digest, rotation_key_digest, revoked, issuer_key_fingerprints,
+           (SELECT COALESCE(jsonb_agg(jsonb_build_array(
+               h.epoch, h.previous_digest, h.trust_digest, h.operation,
+               encode(h.signature, 'hex'), h.issuer_key_fingerprints
+           ) ORDER BY h.epoch), '[]'::jsonb)
+           FROM public.issuer_trust_epoch_history AS h
+           WHERE h.root_id = issuer_trust_roots.root_id)
+           FROM public.issuer_trust_roots WHERE root_id = %s""",
+        (root_id,),
+    )
+    row = await cursor.fetchone()
+    if row is None:
+        raise IssuerTrustEpochError("ETR_ROOT_REQUIRED")
+    current = IssuerTrustEpoch(*row[:5], issuer_key_fingerprints=tuple(row[5]))
+    return current, row[6]
+
+
+@dataclass(frozen=True)
+class RecoveryTrustObservation:
+    """Integrity evidence only. Revocation is reported only after verification."""
+
+    status: Literal["VERIFIED", "BLOCK", "REFUSED", "UNKNOWN"]
+    reason: str
+    revoked: bool | None = None
+
+
+async def revalidate_recovery_trust_root(
+    root_id: str,
+    *,
+    history_anchor: IssuerHistoryAnchor | None,
+    history_checkpoint: IssuerHistoryCheckpoint | None,
+) -> RecoveryTrustObservation:
+    """Observe one pending-recovery root against independently provisioned pins.
+
+    The result supplies only integrity evidence. The reader holds the shared
+    restore lock in a read-only transaction and never yields that transaction
+    or exposes an issuer epoch to an execution or recovery consumer.
+    """
+    from veritas_os.storage.db import get_pool
+
+    if type(history_anchor) is not IssuerHistoryAnchor:
+        return RecoveryTrustObservation("REFUSED", "ETR_HISTORY_ANCHOR_REQUIRED")
+    if type(history_checkpoint) is not IssuerHistoryCheckpoint:
+        return RecoveryTrustObservation("REFUSED", "ETR_CHECKPOINT_REQUIRED")
+    if type(root_id) is not str or root_id != history_anchor.genesis.root_id:
+        return RecoveryTrustObservation("BLOCK", "ETR_HISTORY_ANCHOR_MISMATCH")
+    if root_id != history_checkpoint.root_id:
+        return RecoveryTrustObservation("BLOCK", "ETR_CHECKPOINT_MISMATCH")
+
+    try:
+        from psycopg import Error as PsycopgError
+    except ImportError:
+        return RecoveryTrustObservation("UNKNOWN", "ETR_STORAGE_UNKNOWN")
+
+    try:
+        pool = await get_pool()
+        async with pool.connection(timeout=5) as conn, conn.transaction():
+            await conn.execute("SET TRANSACTION READ ONLY")
+            await conn.execute("SET LOCAL statement_timeout = '5s'")
+            await conn.execute(sandbox_restore.LOCK_SHARED)
+            cursor = await conn.execute(sandbox_restore.RECOVERY_PENDING)
+            row = await cursor.fetchone()
+            pending = row[0] if row is not None else None
+            if pending is False:
+                return RecoveryTrustObservation("REFUSED", "ETR_RECOVERY_NOT_PENDING")
+            if pending is not True:
+                return RecoveryTrustObservation("UNKNOWN", "ETR_RECOVERY_STATUS_UNKNOWN")
+            current, history = await _read_root_snapshot(conn, root_id)
+            _require_history_integrity(current, history, history_anchor, history_checkpoint)
+    except IssuerTrustEpochError as exc:
+        return RecoveryTrustObservation("BLOCK", str(exc))
+    except (PsycopgError, OSError, RuntimeError, ValueError):
+        return RecoveryTrustObservation("UNKNOWN", "ETR_STORAGE_UNKNOWN")
+
+    return RecoveryTrustObservation("VERIFIED", "ETR_RECOVERY_INTEGRITY_VERIFIED", current.revoked)
+
+
 @dataclass(frozen=True)
 class PostgresIssuerTrustEpochStore:
     """Serialize updates; an anchored profile never falls back to structural mode."""
@@ -256,22 +342,8 @@ class PostgresIssuerTrustEpochStore:
             pool = await get_pool()
             async with pool.connection() as conn, conn.transaction():
                 await _restore_guard(conn)
-                cursor = await conn.execute(
-                    """SELECT root_id, epoch, trust_digest, rotation_key_digest, revoked, issuer_key_fingerprints,
-                       (SELECT COALESCE(jsonb_agg(jsonb_build_array(
-                           h.epoch, h.previous_digest, h.trust_digest, h.operation,
-                           encode(h.signature, 'hex'), h.issuer_key_fingerprints
-                       ) ORDER BY h.epoch), '[]'::jsonb)
-                       FROM public.issuer_trust_epoch_history AS h
-                       WHERE h.root_id = issuer_trust_roots.root_id)
-                       FROM public.issuer_trust_roots WHERE root_id = %s""",
-                    (root_id,),
-                )
-                row = await cursor.fetchone()
-                if row is None:
-                    raise IssuerTrustEpochError("ETR_ROOT_REQUIRED")
-                current = IssuerTrustEpoch(*row[:5], issuer_key_fingerprints=tuple(row[5]))
-                _require_history_integrity(current, row[6], self.history_anchor, self.history_checkpoint)
+                current, history = await _read_root_snapshot(conn, root_id)
+                _require_history_integrity(current, history, self.history_anchor, self.history_checkpoint)
                 return current
         except IssuerTrustEpochError:
             raise
