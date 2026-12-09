@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from dataclasses import replace
 import os
 from uuid import uuid4
@@ -13,8 +14,12 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from veritas_os.policy.native_issuer_trust_epoch import (
     IssuerTrustEpoch, IssuerTrustEpochError, IssuerTrustTransition, transition_payload,
 )
-from veritas_os.policy.native_issuer_trust_epoch_store import PostgresIssuerTrustEpochStore
+from veritas_os.policy import native_issuer_trust_epoch_store as trust_store
+from veritas_os.policy.native_issuer_trust_epoch_store import (
+    PostgresIssuerTrustEpochStore, RecoveryTrustObservation, revalidate_recovery_trust_root,
+)
 from veritas_os.security.hash import sha256_hex
+from veritas_os.storage import sandbox_restore
 
 pytestmark = [
     pytest.mark.postgresql,
@@ -1305,3 +1310,228 @@ async def test_reference_recovery_status_unavailable_fails_closed(epoch_db, monk
         )
     assert await _reference_rows(epoch_db, root) == []
     assert await pinned.get(root.root_id) == root
+
+
+@asynccontextmanager
+async def _pending_revalidation(pool, value="on"):
+    """Set and clean up the recovery flag only in the disposable test DB."""
+    from psycopg import sql
+
+    async with pool.connection() as control:
+        async with control.transaction():
+            cursor = await control.execute("SELECT current_database()")
+            database = sql.Identifier((await cursor.fetchone())[0])
+            cursor = await control.execute(sandbox_restore.TRY_LOCK_EXCLUSIVE)
+            assert await cursor.fetchone() == (True,)
+            await control.execute(
+                sql.SQL("ALTER DATABASE {} SET veritas.sandbox_restore_pending TO {}").format(
+                    database, sql.Literal(value),
+                ),
+            )
+        try:
+            yield
+        finally:
+            async with control.transaction():
+                cursor = await control.execute(sandbox_restore.TRY_LOCK_EXCLUSIVE)
+                assert await cursor.fetchone() == (True,)
+                await control.execute(
+                    sql.SQL("ALTER DATABASE {} RESET veritas.sandbox_restore_pending").format(database),
+                )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["R01", "R02", "R03", "R04"])
+async def test_recovery_revalidation_accepts_authentic_evidence(epoch_db, case):
+    store, rotation, public, root, provider, _, _ = await _anchored_reference_fixture()
+    anchor = provider.history_anchor
+    checkpoint = _checkpoint_fixture(anchor)
+    if case in ("R02", "R03", "R04"):
+        rotated = replace(root, epoch=2, trust_digest="b" * 64)
+        transition = IssuerTrustTransition(root, rotated, "ROTATE")
+        signature = rotation.sign(transition_payload(transition))
+        await store.apply(root.root_id, transition, signature, rotation_public_key=public)
+        if case == "R03":
+            checkpoint = _checkpoint_fixture(anchor, [(transition, signature)])
+        if case == "R04":
+            await apply(store, rotation, public, rotated, replace(rotated, epoch=3, revoked=True), "REVOKE")
+    async with _pending_revalidation(epoch_db, "restoring" if case == "R01" else "on"):
+        observation = await revalidate_recovery_trust_root(
+            root.root_id, history_anchor=anchor, history_checkpoint=checkpoint,
+        )
+    assert observation == RecoveryTrustObservation(
+        "VERIFIED", "ETR_RECOVERY_INTEGRITY_VERIFIED", revoked=case == "R04",
+    )
+    assert (await store.get(root.root_id)).revoked is (case == "R04")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("case", "reason"), [
+    ("R05", "ETR_HISTORY_ANCHOR_MISMATCH"),
+    ("R06", "ETR_HISTORY_ANCHOR_MISMATCH"),
+    ("R07", "ETR_HISTORY_SIGNATURE_INVALID"),
+    ("R08", "ETR_HISTORY_ANCHOR_MISMATCH"),
+    ("R09", "ETR_HISTORY_INCONSISTENT"),
+    ("R10", "ETR_CHECKPOINT_MISMATCH"),
+    ("R11", "ETR_CHECKPOINT_ROLLBACK"),
+], ids=[f"R{case:02}" for case in range(5, 12)])
+async def test_recovery_revalidation_blocks_inconsistent_evidence(epoch_db, monkeypatch, case, reason):
+    store, rotation, public, root, provider, _, _ = await _anchored_reference_fixture()
+    anchor = provider.history_anchor
+    root_id = root.root_id
+    checkpoint = _checkpoint_fixture(anchor)
+    rotated = replace(root, epoch=2, trust_digest="b" * 64)
+    if case == "R05":
+        root_id = str(uuid4())
+    elif case == "R06":
+        anchor = replace(anchor, genesis=replace(root, trust_digest="c" * 64))
+    elif case == "R08":
+        _, other_public, other_genesis = genesis()
+        anchor = replace(
+            anchor, genesis=replace(root, rotation_key_digest=other_genesis.rotation_key_digest),
+            rotation_public_key=other_public,
+        )
+    elif case == "R10":
+        checkpoint = replace(checkpoint, history_digest="0" * 64)
+    elif case == "R11":
+        transition = IssuerTrustTransition(root, rotated, "ROTATE")
+        checkpoint = _checkpoint_fixture(anchor, [(transition, rotation.sign(transition_payload(transition)))])
+    else:
+        await apply(store, rotation, public, root, rotated)
+        read_snapshot = trust_store._read_root_snapshot
+
+        async def inconsistent_snapshot(conn, requested_root):
+            # Change only the returned fixture snapshot, without writing to the DB.
+            current, history = await read_snapshot(conn, requested_root)
+            if case == "R07":
+                history[1][4] = "0" * 128
+            else:
+                del history[1]
+            return current, history
+
+        monkeypatch.setattr(trust_store, "_read_root_snapshot", inconsistent_snapshot)
+    async with _pending_revalidation(epoch_db):
+        observation = await revalidate_recovery_trust_root(
+            root_id, history_anchor=anchor, history_checkpoint=checkpoint,
+        )
+    assert observation == RecoveryTrustObservation("BLOCK", reason)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["R12", "R13"])
+async def test_recovery_revalidation_refuses_missing_pins(monkeypatch, case):
+    from veritas_os.storage import db
+
+    _, public, root = genesis()
+    anchor = trust_store.IssuerHistoryAnchor(root, public)
+    checkpoint = _checkpoint_fixture(anchor)
+
+    async def unexpected_access():
+        pytest.fail("Missing independent pins must be rejected before DB access")
+
+    monkeypatch.setattr(db, "get_pool", unexpected_access)
+    observation = await revalidate_recovery_trust_root(
+        root.root_id, history_anchor=None if case == "R12" else anchor,
+        history_checkpoint=None if case == "R13" else checkpoint,
+    )
+    reason = "ETR_HISTORY_ANCHOR_REQUIRED" if case == "R12" else "ETR_CHECKPOINT_REQUIRED"
+    assert observation == RecoveryTrustObservation("REFUSED", reason)
+
+
+@pytest.mark.asyncio
+async def test_recovery_revalidation_storage_unavailable_R14(monkeypatch):
+    from psycopg import OperationalError
+    from veritas_os.storage import db
+
+    _, public, root = genesis()
+    anchor = trust_store.IssuerHistoryAnchor(root, public)
+
+    async def unavailable():
+        raise OperationalError("fixture: storage unavailable")
+
+    monkeypatch.setattr(db, "get_pool", unavailable)
+    assert await revalidate_recovery_trust_root(
+        root.root_id, history_anchor=anchor, history_checkpoint=_checkpoint_fixture(anchor),
+    ) == RecoveryTrustObservation("UNKNOWN", "ETR_STORAGE_UNKNOWN")
+
+
+@pytest.mark.asyncio
+async def test_recovery_revalidation_indeterminate_status_R15(epoch_db, monkeypatch):
+    _, _, _, root, provider, _, _ = await _anchored_reference_fixture()
+    anchor = provider.history_anchor
+    monkeypatch.setattr(sandbox_restore, "RECOVERY_PENDING", "SELECT NULL::boolean")
+    assert await revalidate_recovery_trust_root(
+        root.root_id, history_anchor=anchor, history_checkpoint=_checkpoint_fixture(anchor),
+    ) == RecoveryTrustObservation("UNKNOWN", "ETR_RECOVERY_STATUS_UNKNOWN")
+
+
+@pytest.mark.asyncio
+async def test_recovery_revalidation_refuses_outside_pending_R16(epoch_db):
+    _, _, _, root, provider, _, _ = await _anchored_reference_fixture()
+    anchor = provider.history_anchor
+    assert await revalidate_recovery_trust_root(
+        root.root_id, history_anchor=anchor, history_checkpoint=_checkpoint_fixture(anchor),
+    ) == RecoveryTrustObservation("REFUSED", "ETR_RECOVERY_NOT_PENDING")
+
+
+@pytest.mark.asyncio
+async def test_recovery_revalidation_uses_read_only_transaction_R17(epoch_db, monkeypatch):
+    _, _, _, root, provider, _, _ = await _anchored_reference_fixture()
+    anchor = provider.history_anchor
+    read_snapshot = trust_store._read_root_snapshot
+    snapshots = []
+
+    async def check_read_only(conn, root_id):
+        cursor = await conn.execute("SHOW transaction_read_only")
+        assert await cursor.fetchone() == ("on",)
+        # With the read in progress, a separate transaction cannot acquire the restore lock.
+        async with epoch_db.connection() as contender, contender.transaction():
+            cursor = await contender.execute(sandbox_restore.TRY_LOCK_EXCLUSIVE)
+            assert await cursor.fetchone() == (False,)
+        snapshot = await read_snapshot(conn, root_id)
+        snapshots.append(snapshot)
+        return snapshot
+
+    monkeypatch.setattr(trust_store, "_read_root_snapshot", check_read_only)
+    async with _pending_revalidation(epoch_db):
+        assert (await revalidate_recovery_trust_root(
+            root.root_id, history_anchor=anchor, history_checkpoint=_checkpoint_fixture(anchor),
+        )).status == "VERIFIED"
+        async with epoch_db.connection() as conn:
+            assert snapshots == [await read_snapshot(conn, root.root_id)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["R18", "R19", "R20"])
+async def test_recovery_revalidation_preserves_boundary(epoch_db, case):
+    from veritas_os.policy.provider_fence_reference import ProviderFenceError, command_payload
+
+    store, _, _, root, provider, command, issuer = await _anchored_reference_fixture()
+    anchor = provider.history_anchor
+    checkpoint = _checkpoint_fixture(anchor)
+    guarded = replace(provider, history_checkpoint=checkpoint, require_history_checkpoint=True)
+    signed = issuer.sign(command_payload(command))
+    if case == "R19":
+        await guarded.execute(command, signed)
+    before = await _reference_rows(epoch_db, root)
+
+    async with _pending_revalidation(epoch_db):
+        assert (await revalidate_recovery_trust_root(
+            root.root_id, history_anchor=anchor, history_checkpoint=checkpoint,
+        )).status == "VERIFIED"
+
+        if case == "R18":
+            with pytest.raises(ProviderFenceError, match="^PFR_STORAGE_OR_COMMIT_UNKNOWN$"):
+                await guarded.execute(command, signed)
+            assert await _reference_rows(epoch_db, root) == []
+        elif case == "R19":
+            result = await guarded.reconcile(command, signed)
+            assert (result.status, result.reason, result.receipt) == (
+                "UNKNOWN", "PFR_RECONCILIATION_UNAVAILABLE", None,
+            )
+            assert before and await _reference_rows(epoch_db, root) == before
+        else:
+            async with epoch_db.connection() as conn:
+                cursor = await conn.execute(sandbox_restore.RECOVERY_PENDING)
+                assert await cursor.fetchone() == (True,)
+            with pytest.raises(IssuerTrustEpochError, match="^ETR_RESTORE_PENDING$"):
+                await store.get(root.root_id)

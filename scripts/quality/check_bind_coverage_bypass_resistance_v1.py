@@ -723,6 +723,7 @@ DECLARED_REVIEWED_DEPENDENCIES = {
     "math": "stdlib_non_effect",
     "os": "process_launch_capable",
     "pathlib": "local_io_capable",
+    "psycopg.errors": "non_effect_support",  # PostgreSQL exception classes
     "psycopg.types.json": "non_effect_support",
     "pydantic": "non_effect_support",
     "re": "stdlib_non_effect",
