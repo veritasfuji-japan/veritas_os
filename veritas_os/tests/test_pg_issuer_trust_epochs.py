@@ -18,6 +18,9 @@ from veritas_os.policy import native_issuer_trust_epoch_store as trust_store
 from veritas_os.policy.native_issuer_trust_epoch_store import (
     PostgresIssuerTrustEpochStore, RecoveryTrustObservation, revalidate_recovery_trust_root,
 )
+from veritas_os.policy.recovery_release_approval import (
+    recovery_release_approval_payload, verify_recovery_release_approval,
+)
 from veritas_os.policy.recovery_trust_evidence import (
     RecoveryEvidenceContext, collect_signed_recovery_trust_evidence,
     verify_signed_recovery_trust_evidence,
@@ -1630,4 +1633,145 @@ async def test_signed_recovery_evidence_requires_dedicated_signer(epoch_db):
     with pytest.raises(ValueError, match="^ETR_RECOVERY_EVIDENCE_SIGNATURE_INVALID$"):
         await collect_signed_recovery_trust_evidence(
             context, signer=rotation.sign, evidence_public_key=independent_key,
+        )
+
+
+@pytest.mark.asyncio
+async def test_recovery_release_approval_preserves_pending_and_effect_ledger(epoch_db):
+    from veritas_os.policy.provider_fence_reference import ProviderFenceError, command_payload
+
+    store, _, _, root, provider, command, issuer = await _anchored_reference_fixture()
+    signed_command = issuer.sign(command_payload(command))
+    await provider.execute(command, signed_command)
+    rows = await _reference_rows(epoch_db, root)
+    assert len(rows) == 1
+    anchor = provider.history_anchor
+    approval_signer = Ed25519PrivateKey.generate()
+    evidence_signer = Ed25519PrivateKey.generate()
+    scope = {
+        "expected_context": RecoveryEvidenceContext(
+            "reference-deployment", os.urandom(32), anchor, _checkpoint_fixture(anchor),
+        ),
+        "evidence_public_key": evidence_signer.public_key().public_bytes_raw(),
+        "approver_public_key": approval_signer.public_key().public_bytes_raw(),
+        "issued_at": 100,
+        "expires_at": 160,
+    }
+    async with _pending_revalidation(epoch_db):
+        evidence = await collect_signed_recovery_trust_evidence(
+            scope["expected_context"], signer=evidence_signer.sign,
+            evidence_public_key=scope["evidence_public_key"],
+        )
+        approval = approval_signer.sign(recovery_release_approval_payload(evidence, **scope))
+        verify_recovery_release_approval(evidence, approval, now=100, **scope)
+        with pytest.raises(IssuerTrustEpochError, match="^ETR_RESTORE_PENDING$"):
+            await store.get(root.root_id)
+        new_command = replace(command, authorization_id=str(uuid4()), business_event_id=str(uuid4()))
+        with pytest.raises(ProviderFenceError, match="^PFR_STORAGE_OR_COMMIT_UNKNOWN$"):
+            await provider.execute(new_command, issuer.sign(command_payload(new_command)))
+        assert await _reference_rows(epoch_db, root) == rows
+
+
+@pytest_asyncio.fixture
+async def release_approval_inputs(epoch_db):
+    _, _, _, _, provider, _, _ = await _anchored_reference_fixture()
+    anchor = provider.history_anchor
+    context = RecoveryEvidenceContext(
+        "reference-deployment", os.urandom(32), anchor, _checkpoint_fixture(anchor),
+    )
+    evidence_signer = Ed25519PrivateKey.generate()
+    approver = Ed25519PrivateKey.generate()
+    scope = {
+        "expected_context": context,
+        "evidence_public_key": evidence_signer.public_key().public_bytes_raw(),
+        "approver_public_key": approver.public_key().public_bytes_raw(),
+        "issued_at": 100,
+        "expires_at": 160,
+    }
+    async with _pending_revalidation(epoch_db):
+        evidence = await collect_signed_recovery_trust_evidence(
+            context, signer=evidence_signer.sign,
+            evidence_public_key=scope["evidence_public_key"],
+        )
+    return evidence, scope, approver
+
+
+@pytest.mark.parametrize(("fault", "reason"), [
+    ("missing_signature", "ETR_RECOVERY_RELEASE_SIGNATURE_INVALID"),
+    ("evidence_signature_as_approval", "ETR_RECOVERY_RELEASE_SIGNATURE_INVALID"),
+    ("evidence_key_as_approver", "ETR_RECOVERY_RELEASE_APPROVER_KEY_INVALID"),
+    ("rotation_key_as_approver", "ETR_RECOVERY_RELEASE_APPROVER_KEY_INVALID"),
+    ("wrong_approver", "ETR_RECOVERY_RELEASE_SIGNATURE_INVALID"),
+    ("different_challenge", "ETR_RECOVERY_EVIDENCE_SIGNATURE_INVALID"),
+    ("altered_evidence", "ETR_RECOVERY_EVIDENCE_SIGNATURE_INVALID"),
+    ("extended_validity", "ETR_RECOVERY_RELEASE_SIGNATURE_INVALID"),
+    ("invalid_window", "ETR_RECOVERY_RELEASE_WINDOW_INVALID"),
+    ("not_yet_valid", "ETR_RECOVERY_RELEASE_APPROVAL_NOT_CURRENT"),
+    ("expired", "ETR_RECOVERY_RELEASE_APPROVAL_NOT_CURRENT"),
+], ids=[
+    "missing_signature", "evidence_signature_as_approval", "evidence_key_as_approver",
+    "rotation_key_as_approver", "wrong_approver", "different_challenge",
+    "altered_evidence", "extended_validity", "invalid_window", "not_yet_valid", "expired",
+])
+def test_recovery_release_approval_rejects_invalid_inputs(release_approval_inputs, fault, reason):
+    evidence, scope, approver = release_approval_inputs
+    signature = approver.sign(recovery_release_approval_payload(evidence, **scope))
+    context = scope["expected_context"]
+    now = 100
+    if fault == "missing_signature":
+        signature = b""
+    elif fault == "evidence_signature_as_approval":
+        signature = evidence.signature
+    elif fault == "evidence_key_as_approver":
+        scope["approver_public_key"] = scope["evidence_public_key"]
+    elif fault == "rotation_key_as_approver":
+        scope["approver_public_key"] = context.history_anchor.rotation_public_key
+    elif fault == "wrong_approver":
+        scope["approver_public_key"] = Ed25519PrivateKey.generate().public_key().public_bytes_raw()
+    elif fault == "different_challenge":
+        scope["expected_context"] = replace(context, challenge=os.urandom(32))
+    elif fault == "altered_evidence":
+        evidence = replace(evidence, observation=replace(evidence.observation, revoked=True))
+    elif fault == "extended_validity":
+        scope["expires_at"] += 1
+    elif fault == "invalid_window":
+        scope["expires_at"] = scope["issued_at"]
+    elif fault == "not_yet_valid":
+        now = 99
+    elif fault == "expired":
+        now = 160
+    with pytest.raises(ValueError, match=f"^{reason}$"):
+        verify_recovery_release_approval(evidence, signature, now=now, **scope)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["blocked", "refused", "unknown", "revoked"])
+async def test_recovery_release_approval_requires_verified_active_root(epoch_db, monkeypatch, state):
+    from contextlib import nullcontext
+
+    store, rotation, public, root, provider, _, _ = await _anchored_reference_fixture()
+    anchor = provider.history_anchor
+    checkpoint = _checkpoint_fixture(anchor)
+    if state == "blocked":
+        checkpoint = replace(checkpoint, history_digest="0" * 64)
+    elif state == "revoked":
+        await apply(store, rotation, public, root, replace(root, epoch=2, revoked=True), "REVOKE")
+    elif state == "unknown":
+        monkeypatch.setattr(sandbox_restore, "RECOVERY_PENDING", "SELECT NULL::boolean")
+    context = RecoveryEvidenceContext("reference-deployment", os.urandom(32), anchor, checkpoint)
+    signer = Ed25519PrivateKey.generate()
+    evidence_key = signer.public_key().public_bytes_raw()
+    approver_key = Ed25519PrivateKey.generate().public_key().public_bytes_raw()
+    async with nullcontext() if state == "refused" else _pending_revalidation(epoch_db):
+        evidence = await collect_signed_recovery_trust_evidence(
+            context, signer=signer.sign, evidence_public_key=evidence_key,
+        )
+    assert (evidence.observation.status, evidence.observation.revoked) == {
+        "blocked": ("BLOCK", None), "refused": ("REFUSED", None),
+        "unknown": ("UNKNOWN", None), "revoked": ("VERIFIED", True),
+    }[state]
+    with pytest.raises(ValueError, match="^ETR_RECOVERY_RELEASE_EVIDENCE_INELIGIBLE$"):
+        recovery_release_approval_payload(
+            evidence, expected_context=context, evidence_public_key=evidence_key,
+            approver_public_key=approver_key, issued_at=100, expires_at=160,
         )
