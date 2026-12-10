@@ -1101,6 +1101,18 @@ jobs:
               "test_recovery_revalidation_preserves_boundary[R18]",
               "test_recovery_revalidation_preserves_boundary[R19]",
               "test_recovery_revalidation_preserves_boundary[R20]",
+              "test_signed_recovery_evidence_preserves_authority[verified]",
+              "test_signed_recovery_evidence_preserves_authority[revoked]",
+              "test_signed_recovery_evidence_preserves_authority[blocked]",
+              "test_signed_recovery_evidence_preserves_authority[refused]",
+              "test_signed_recovery_evidence_rejects_substitution[observation]",
+              "test_signed_recovery_evidence_rejects_substitution[signature]",
+              "test_signed_recovery_evidence_rejects_substitution[deployment]",
+              "test_signed_recovery_evidence_rejects_substitution[challenge]",
+              "test_signed_recovery_evidence_rejects_substitution[anchor]",
+              "test_signed_recovery_evidence_rejects_substitution[checkpoint]",
+              "test_signed_recovery_evidence_rejects_substitution[signer]",
+              "test_signed_recovery_evidence_requires_dedicated_signer",
           }
           names = [c.attrib.get("name") for c in cases]
           if len(names) != len(expected) or set(names) != expected:
@@ -1110,7 +1122,8 @@ jobs:
           if any(c.find(tag) is not None for c in cases for tag in ("skipped", "failure", "error")):
               raise SystemExit("All issuer trust epoch and reference provider tests must run and pass")
           revalidation = sum(name.startswith("test_recovery_revalidation_") for name in names)
-          print(f"baseline_tests={len(names) - revalidation} recovery_revalidation_tests={revalidation} total={len(names)}")
+          evidence = sum(name.startswith("test_signed_recovery_evidence_") for name in names)
+          print(f"baseline_tests={len(names) - revalidation - evidence} recovery_revalidation_tests={revalidation} signed_recovery_evidence_tests={evidence} total={len(names)}")
           PYTHON
           printf '%s\n' "$GITHUB_SHA" > test-reports/issuer-trust-epochs.commit
       - name: Upload issuer trust epoch evidence
