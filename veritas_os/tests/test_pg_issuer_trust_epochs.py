@@ -25,6 +25,9 @@ from veritas_os.policy.recovery_trust_evidence import (
     RecoveryEvidenceContext, collect_signed_recovery_trust_evidence,
     verify_signed_recovery_trust_evidence,
 )
+from veritas_os.policy.reference_recovery_release import (
+    consume_reference_recovery_release_approval,
+)
 from veritas_os.security.hash import sha256_hex
 from veritas_os.storage import sandbox_restore
 
@@ -1775,3 +1778,130 @@ async def test_recovery_release_approval_requires_verified_active_root(epoch_db,
             evidence, expected_context=context, evidence_public_key=evidence_key,
             approver_public_key=approver_key, issued_at=100, expires_at=160,
         )
+
+
+@pytest_asyncio.fixture
+async def reference_release_attempt(epoch_db):
+    reference = await _anchored_reference_fixture()
+    _, _, _, _, provider, _, _ = reference
+    anchor = provider.history_anchor
+    evidence_signer = Ed25519PrivateKey.generate()
+    approver = Ed25519PrivateKey.generate()
+    scope = {
+        "expected_context": RecoveryEvidenceContext(
+            "reference-deployment", os.urandom(32), anchor, _checkpoint_fixture(anchor),
+        ),
+        "evidence_public_key": evidence_signer.public_key().public_bytes_raw(),
+        "approver_public_key": approver.public_key().public_bytes_raw(),
+        "issued_at": 100,
+        "expires_at": 160,
+    }
+    async with _pending_revalidation(epoch_db):
+        evidence = await collect_signed_recovery_trust_evidence(
+            scope["expected_context"], signer=evidence_signer.sign,
+            evidence_public_key=scope["evidence_public_key"],
+        )
+    payload = recovery_release_approval_payload(evidence, **scope)
+    return reference, evidence, approver, approver.sign(payload), scope
+
+
+async def _reference_release_consumptions(pool, root_id):
+    async with pool.connection() as conn:
+        cursor = await conn.execute(
+            """SELECT deployment_id, challenge_sha256, approval_sha256
+               FROM public.reference_recovery_release_consumptions WHERE root_id = %s""",
+            (root_id,),
+        )
+        return await cursor.fetchall()
+
+
+@pytest.mark.asyncio
+async def test_reference_recovery_release_preserves_fence_and_effect(epoch_db, reference_release_attempt):
+    from veritas_os.policy.provider_fence_reference import ProviderFenceError, command_payload
+
+    reference, evidence, approver, approval, scope = reference_release_attempt
+    _, _, _, root, provider, command, issuer = reference
+    receipt = await provider.execute(command, issuer.sign(command_payload(command)))
+    async with _pending_revalidation(epoch_db):
+        await consume_reference_recovery_release_approval(evidence, approval, clock=lambda: 110, **scope)
+        extended = {**scope, "expires_at": 170}
+        resigned = approver.sign(recovery_release_approval_payload(evidence, **extended))
+        assert resigned != approval
+        with pytest.raises(ValueError, match="^ETR_RECOVERY_RELEASE_APPROVAL_ALREADY_CONSUMED$"):
+            await consume_reference_recovery_release_approval(evidence, resigned, clock=lambda: 110, **extended)
+        assert await _reference_release_consumptions(epoch_db, root.root_id) == [
+            ("reference-deployment", sha256_hex(scope["expected_context"].challenge), sha256_hex(approval)),
+        ]
+        new_command = replace(command, authorization_id=str(uuid4()), business_event_id=str(uuid4()))
+        with pytest.raises(ProviderFenceError, match="^PFR_STORAGE_OR_COMMIT_UNKNOWN$"):
+            await provider.execute(new_command, issuer.sign(command_payload(new_command)))
+        assert await _reference_rows(epoch_db, root) == [(command.authorization_id, receipt.request_digest)]
+
+
+@pytest.mark.asyncio
+async def test_reference_recovery_release_has_one_concurrent_winner(epoch_db, reference_release_attempt):
+    reference, evidence, _, approval, scope = reference_release_attempt
+    root = reference[3]
+    async with _pending_revalidation(epoch_db):
+        results = await asyncio.gather(*[
+            consume_reference_recovery_release_approval(evidence, approval, clock=lambda: 110, **scope)
+            for _ in range(6)
+        ], return_exceptions=True)
+        assert results.count(None) == 1
+        refusals = [result for result in results if result is not None]
+        assert len(refusals) == 5
+        assert all(isinstance(result, ValueError) and str(result) in {
+            "ETR_RECOVERY_RELEASE_LOCK_UNAVAILABLE", "ETR_RECOVERY_RELEASE_APPROVAL_ALREADY_CONSUMED",
+        } for result in refusals)
+        assert len(await _reference_release_consumptions(epoch_db, root.root_id)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["off", "restoring", "revoked", "advanced", "expired", "contended"])
+async def test_reference_recovery_release_rechecks_live_state(epoch_db, reference_release_attempt, state):
+    from contextlib import nullcontext
+
+    reference, evidence, _, approval, scope = reference_release_attempt
+    store, rotation, public, root, _, _, _ = reference
+    if state == "revoked":
+        await apply(store, rotation, public, root, replace(root, epoch=2, revoked=True), "REVOKE")
+    elif state == "advanced":
+        await apply(store, rotation, public, root, replace(root, epoch=2, trust_digest="b" * 64))
+    reasons = {
+        "off": "ETR_RECOVERY_RELEASE_NOT_READY",
+        "restoring": "ETR_RECOVERY_RELEASE_NOT_READY",
+        "revoked": "ETR_RECOVERY_RELEASE_ROOT_NOT_ELIGIBLE",
+        "advanced": "ETR_RECOVERY_RELEASE_ROOT_NOT_ELIGIBLE",
+        "expired": "ETR_RECOVERY_RELEASE_APPROVAL_NOT_CURRENT",
+        "contended": "ETR_RECOVERY_RELEASE_LOCK_UNAVAILABLE",
+    }
+    flag = "restoring" if state == "restoring" else "on"
+    async with nullcontext() if state == "off" else _pending_revalidation(epoch_db, flag):
+        async with epoch_db.connection() as blocker, blocker.transaction():
+            if state == "contended":
+                await blocker.execute(sandbox_restore.LOCK_SHARED)
+            with pytest.raises(ValueError, match=f"^{reasons[state]}$"):
+                await consume_reference_recovery_release_approval(
+                    evidence, approval, clock=lambda: 160 if state == "expired" else 110, **scope,
+                )
+        assert await _reference_release_consumptions(epoch_db, root.root_id) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["UPDATE", "DELETE", "TRUNCATE"])
+async def test_reference_recovery_release_consumptions_are_immutable(epoch_db, reference_release_attempt, operation):
+    from psycopg.errors import InsufficientPrivilege
+
+    reference, evidence, _, approval, scope = reference_release_attempt
+    root = reference[3]
+    statements = {
+        "UPDATE": "UPDATE public.reference_recovery_release_consumptions SET root_id = root_id",
+        "DELETE": "DELETE FROM public.reference_recovery_release_consumptions",
+        "TRUNCATE": "TRUNCATE public.reference_recovery_release_consumptions",
+    }
+    async with _pending_revalidation(epoch_db):
+        await consume_reference_recovery_release_approval(evidence, approval, clock=lambda: 110, **scope)
+        with pytest.raises(InsufficientPrivilege, match="ETR_RECOVERY_RELEASE_CONSUMPTION_IMMUTABLE"):
+            async with epoch_db.connection() as conn, conn.transaction(force_rollback=True):
+                await conn.execute(statements[operation])
+        assert len(await _reference_release_consumptions(epoch_db, root.root_id)) == 1
