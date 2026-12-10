@@ -1113,6 +1113,22 @@ jobs:
               "test_signed_recovery_evidence_rejects_substitution[checkpoint]",
               "test_signed_recovery_evidence_rejects_substitution[signer]",
               "test_signed_recovery_evidence_requires_dedicated_signer",
+              "test_recovery_release_approval_preserves_pending_and_effect_ledger",
+              "test_recovery_release_approval_rejects_invalid_inputs[missing_signature]",
+              "test_recovery_release_approval_rejects_invalid_inputs[evidence_signature_as_approval]",
+              "test_recovery_release_approval_rejects_invalid_inputs[evidence_key_as_approver]",
+              "test_recovery_release_approval_rejects_invalid_inputs[rotation_key_as_approver]",
+              "test_recovery_release_approval_rejects_invalid_inputs[wrong_approver]",
+              "test_recovery_release_approval_rejects_invalid_inputs[different_challenge]",
+              "test_recovery_release_approval_rejects_invalid_inputs[altered_evidence]",
+              "test_recovery_release_approval_rejects_invalid_inputs[extended_validity]",
+              "test_recovery_release_approval_rejects_invalid_inputs[invalid_window]",
+              "test_recovery_release_approval_rejects_invalid_inputs[not_yet_valid]",
+              "test_recovery_release_approval_rejects_invalid_inputs[expired]",
+              "test_recovery_release_approval_requires_verified_active_root[blocked]",
+              "test_recovery_release_approval_requires_verified_active_root[refused]",
+              "test_recovery_release_approval_requires_verified_active_root[unknown]",
+              "test_recovery_release_approval_requires_verified_active_root[revoked]",
           }
           names = [c.attrib.get("name") for c in cases]
           if len(names) != len(expected) or set(names) != expected:
@@ -1123,7 +1139,8 @@ jobs:
               raise SystemExit("All issuer trust epoch and reference provider tests must run and pass")
           revalidation = sum(name.startswith("test_recovery_revalidation_") for name in names)
           evidence = sum(name.startswith("test_signed_recovery_evidence_") for name in names)
-          print(f"baseline_tests={len(names) - revalidation - evidence} recovery_revalidation_tests={revalidation} signed_recovery_evidence_tests={evidence} total={len(names)}")
+          approvals = sum(name.startswith("test_recovery_release_approval_") for name in names)
+          print(f"baseline_tests={len(names) - revalidation - evidence - approvals} recovery_revalidation_tests={revalidation} signed_recovery_evidence_tests={evidence} recovery_release_approval_tests={approvals} total={len(names)}")
           PYTHON
           printf '%s\n' "$GITHUB_SHA" > test-reports/issuer-trust-epochs.commit
       - name: Upload issuer trust epoch evidence
