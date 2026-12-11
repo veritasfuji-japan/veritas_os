@@ -48,15 +48,25 @@ jobs:
       - name: Install rehearsal dependencies
         run: python -m pip install --retries 5 --timeout 60 -r veritas_os/requirements.txt pytest pytest-asyncio httpx
       - name: Start disposable PostgreSQL-backed Keycloak
+        env:
+          POSTGRES_CONTAINER_ID: ${{ job.services.postgres.id }}
         run: |
           set -euo pipefail
+          export KC_DB_PASSWORD="$(openssl rand -hex 32)"
+          echo "::add-mask::$KC_DB_PASSWORD"
+          docker exec -i --env KC_DB_PASSWORD "$POSTGRES_CONTAINER_ID" \
+            psql -X -v ON_ERROR_STOP=1 -U keycloak_fixture -d keycloak_fixture <<'SQL'
+          \getenv fixture_runtime_password KC_DB_PASSWORD
+          CREATE ROLE keycloak_runtime LOGIN PASSWORD :'fixture_runtime_password';
+          GRANT USAGE, CREATE ON SCHEMA public TO keycloak_runtime;
+          SQL
           export KC_BOOTSTRAP_ADMIN_PASSWORD="$(openssl rand -hex 32)"
           echo "::add-mask::$KC_BOOTSTRAP_ADMIN_PASSWORD"
           echo "KC_BOOTSTRAP_ADMIN_PASSWORD=$KC_BOOTSTRAP_ADMIN_PASSWORD" >> "$GITHUB_ENV"
           docker run -d --name etr07-keycloak --network host \
             -e KC_BOOTSTRAP_ADMIN_PASSWORD -e KC_BOOTSTRAP_ADMIN_USERNAME=fixture-admin \
             -e KC_DB=postgres -e 'KC_DB_URL=jdbc:postgresql://127.0.0.1:5432/keycloak_fixture?ApplicationName=etr07-keycloak-fixture' \
-            -e KC_DB_USERNAME=keycloak_fixture -e KC_DB_PASSWORD=keycloak_fixture \
+            -e KC_DB_USERNAME=keycloak_runtime -e KC_DB_PASSWORD \
             quay.io/keycloak/keycloak:26.8.2 start-dev --http-host=127.0.0.1 --http-port=18080
           for attempt in $(seq 1 90); do
             if curl --fail --silent --max-time 2 \
