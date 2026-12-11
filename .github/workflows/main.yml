@@ -1129,6 +1129,17 @@ jobs:
               "test_recovery_release_approval_requires_verified_active_root[refused]",
               "test_recovery_release_approval_requires_verified_active_root[unknown]",
               "test_recovery_release_approval_requires_verified_active_root[revoked]",
+              "test_reference_recovery_release_preserves_fence_and_effect",
+              "test_reference_recovery_release_has_one_concurrent_winner",
+              "test_reference_recovery_release_rechecks_live_state[off]",
+              "test_reference_recovery_release_rechecks_live_state[restoring]",
+              "test_reference_recovery_release_rechecks_live_state[revoked]",
+              "test_reference_recovery_release_rechecks_live_state[advanced]",
+              "test_reference_recovery_release_rechecks_live_state[expired]",
+              "test_reference_recovery_release_rechecks_live_state[contended]",
+              "test_reference_recovery_release_consumptions_are_immutable[UPDATE]",
+              "test_reference_recovery_release_consumptions_are_immutable[DELETE]",
+              "test_reference_recovery_release_consumptions_are_immutable[TRUNCATE]",
           }
           names = [c.attrib.get("name") for c in cases]
           if len(names) != len(expected) or set(names) != expected:
@@ -1140,7 +1151,10 @@ jobs:
           revalidation = sum(name.startswith("test_recovery_revalidation_") for name in names)
           evidence = sum(name.startswith("test_signed_recovery_evidence_") for name in names)
           approvals = sum(name.startswith("test_recovery_release_approval_") for name in names)
-          print(f"baseline_tests={len(names) - revalidation - evidence - approvals} recovery_revalidation_tests={revalidation} signed_recovery_evidence_tests={evidence} recovery_release_approval_tests={approvals} total={len(names)}")
+          lifecycle = sum(name.startswith("test_reference_recovery_release_") for name in names)
+          print(f"baseline_tests={len(names) - revalidation - evidence - approvals - lifecycle} "
+                f"recovery_revalidation_tests={revalidation} signed_recovery_evidence_tests={evidence} "
+                f"recovery_release_approval_tests={approvals} recovery_release_lifecycle_tests={lifecycle} total={len(names)}")
           PYTHON
           printf '%s\n' "$GITHUB_SHA" > test-reports/issuer-trust-epochs.commit
       - name: Upload issuer trust epoch evidence
