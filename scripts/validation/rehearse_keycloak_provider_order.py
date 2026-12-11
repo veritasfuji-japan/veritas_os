@@ -1,6 +1,7 @@
 """Exercise provider-local revocation ordering in a disposable Keycloak database."""
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ from uuid import UUID, uuid4
 import httpx
 import psycopg
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict
 
 from keycloak_rehearsal_native_grant import verify_fixture_grant
@@ -27,10 +29,18 @@ CREATE TABLE etr07_order_fixture (
     role_id varchar(36) NOT NULL,
     revoked boolean NOT NULL DEFAULT false,
     native_required boolean NOT NULL DEFAULT false,
+    provider_verify boolean NOT NULL DEFAULT false,
+    authorization_artifact text,
     operation_id uuid NOT NULL UNIQUE,
     authorization_id text,
     authorization_hash text,
     PRIMARY KEY (user_id, role_id)
+);
+CREATE TABLE etr07_native_provider_pin (
+    operation_id uuid PRIMARY KEY,
+    public_key bytea NOT NULL,
+    endpoint text NOT NULL,
+    reference text NOT NULL
 );
 CREATE TABLE etr07_native_consumption (
     authorization_id text PRIMARY KEY,
@@ -48,6 +58,8 @@ CREATE TABLE etr07_effect_receipt (
 CREATE FUNCTION etr07_check_role_insert() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
     admission etr07_order_fixture%ROWTYPE;
+    pin etr07_native_provider_pin%ROWTYPE;
+    verdict text;
 BEGIN
     SELECT * INTO admission
         FROM etr07_order_fixture
@@ -62,6 +74,20 @@ BEGIN
         IF admission.native_required THEN
             IF admission.authorization_id IS NULL OR admission.authorization_hash IS NULL THEN
                 RAISE EXCEPTION 'ETR07_FIXTURE_NATIVE_REQUIRED' USING ERRCODE = '42501';
+            END IF;
+            IF admission.provider_verify THEN
+                SELECT * INTO pin FROM etr07_native_provider_pin
+                    WHERE operation_id = admission.operation_id FOR SHARE;
+                IF NOT FOUND OR admission.authorization_artifact IS NULL THEN
+                    RAISE EXCEPTION 'ETR07_FIXTURE_PROVIDER_PIN_REQUIRED' USING ERRCODE = '42501';
+                END IF;
+                verdict := etr07_verify_provider_signature(
+                    admission.authorization_artifact, pin.public_key, admission.authorization_id,
+                    admission.authorization_hash, pin.endpoint, pin.reference, clock_timestamp()::text
+                );
+                IF verdict IS DISTINCT FROM 'VERIFIED' THEN
+                    RAISE EXCEPTION 'ETR07_FIXTURE_PROVIDER_%', verdict USING ERRCODE = '42501';
+                END IF;
             END IF;
             INSERT INTO etr07_native_consumption (authorization_id, authorization_hash, operation_id)
                 VALUES (admission.authorization_id, admission.authorization_hash, admission.operation_id)
@@ -91,6 +117,23 @@ $$;
 CREATE TRIGGER etr07_after_role_insert AFTER INSERT ON user_role_mapping
     FOR EACH ROW EXECUTE FUNCTION etr07_record_effect_receipt();
 """
+
+
+def install_provider_verifier(conn: psycopg.Connection) -> None:
+    """Load the reviewed fixture script into the disposable PostgreSQL provider."""
+    source = Path(__file__).with_name("keycloak_provider_native_signature.py").read_text(encoding="utf-8")
+    body = source + """
+return verify_provider_signature(
+    artifact_json, public_key, expected_id, expected_hash, expected_endpoint, expected_reference, provider_now
+)
+"""
+    conn.execute("CREATE EXTENSION plpython3u")
+    conn.execute(sql.SQL("""
+        CREATE FUNCTION etr07_verify_provider_signature(
+            artifact_json text, public_key bytea, expected_id text, expected_hash text,
+            expected_endpoint text, expected_reference text, provider_now text
+        ) RETURNS text LANGUAGE plpython3u STRICT AS {}
+    """).format(sql.Literal(body)))
 
 
 def wait_for_blocker(conn: psycopg.Connection, blocker_pid: int, waiter_pid: int | None = None) -> int:
@@ -221,6 +264,7 @@ def run() -> None:
         client.post(role_path, json={"name": "etr07-role"}).raise_for_status()
         role = client.get(f"{role_path}/etr07-role").raise_for_status().json()
         role_id = role["id"]
+        install_provider_verifier(observer)
         observer.execute(_SCHEMA)
 
         evidence = {}
@@ -228,8 +272,13 @@ def run() -> None:
             "session_loss_before_insert": _BEFORE_INSERT_GATE,
             "session_loss_after_insert": _AFTER_INSERT_GATE,
         }
-        native_cases = ("session_loss_after_insert", "post_commit_response_loss")
-        denial_cases = ("missing_native_admission", "duplicate_native_admission")
+        signature_denials = {
+            "tampered_native_signature": "INVALID_SIGNATURE",
+            "different_signed_target": "BINDING_MISMATCH",
+            "expired_native_signature": "OUTSIDE_WINDOW",
+        }
+        native_cases = ("session_loss_after_insert", "post_commit_response_loss", *signature_denials)
+        denial_cases = ("missing_native_admission", "duplicate_native_admission", *signature_denials)
         committed_authorization: NativeBindAuthorizationArtifact | None = None
         for order in ("revocation_first", "mutation_first", *loss_gates, "post_commit_response_loss", *denial_cases):
             created = client.post(f"{root}/users", json={"username": order, "enabled": True}).raise_for_status()
@@ -248,18 +297,44 @@ def run() -> None:
             if order in native_cases:
                 target = KeycloakRoleGrantTarget(
                     origin="https://keycloak.example.invalid",
-                    realm_name=realm, realm_id=realm_id, user_id=user_id, client_id=client_id,
+                    realm_name=realm, realm_id=realm_id,
+                    user_id=str(uuid4()) if order == "different_signed_target" else user_id,
+                    client_id=client_id,
                     role_id=role_id, role_name=role["name"],
                 )
                 with TemporaryDirectory() as capture:
-                    authorization, binding = verify_fixture_grant(Path(capture), target)
-                assert binding.endpoint_url == target.origin + endpoint
+                    authorization, binding, pinned_key = verify_fixture_grant(Path(capture), target)
+                artifact = authorization.model_dump(mode="json")
+                expected_endpoint = target.origin + endpoint
+                if order == "tampered_native_signature":
+                    signature = artifact["authorization_signature"]
+                    artifact["authorization_signature"] = ("A" if signature[0] != "A" else "B") + signature[1:]
                 observer.execute(
-                    """UPDATE etr07_order_fixture SET authorization_id = %s, authorization_hash = %s
-                       WHERE operation_id = %s""",
-                    (authorization.authorization_id, authorization.authorization_hash, operation_id),
+                    """INSERT INTO etr07_native_provider_pin (operation_id, public_key, endpoint, reference)
+                       VALUES (%s, %s, %s, %s)""",
+                    (operation_id, pinned_key, expected_endpoint, binding.reference),
                 )
-                post_arguments = {"headers": {"Content-Type": "application/json"}, "content": binding.body}
+                artifact_json = json.dumps(artifact)
+                observer.execute(
+                    """UPDATE etr07_order_fixture
+                       SET authorization_id = %s, authorization_hash = %s,
+                           authorization_artifact = %s, provider_verify = true
+                       WHERE operation_id = %s""",
+                    (authorization.authorization_id, authorization.authorization_hash, artifact_json, operation_id),
+                )
+                if order == "expired_native_signature":
+                    valid_until = datetime.fromisoformat(authorization.valid_until)
+                    time.sleep(max(0, (valid_until - datetime.now(UTC)).total_seconds()) + 0.2)
+                if order in signature_denials:
+                    verdict = observer.execute(
+                        """SELECT etr07_verify_provider_signature(%s, %s, %s, %s, %s, %s, clock_timestamp()::text)""",
+                        (artifact_json, pinned_key, authorization.authorization_id, authorization.authorization_hash,
+                         expected_endpoint, binding.reference),
+                    ).fetchone()
+                    assert verdict == (signature_denials[order],)
+                else:
+                    assert binding.endpoint_url == expected_endpoint
+                    post_arguments = {"headers": {"Content-Type": "application/json"}, "content": binding.body}
 
             if order in denial_cases:
                 if order == "duplicate_native_admission":
@@ -280,6 +355,8 @@ def run() -> None:
                     "committed_effect_receipts": 0,
                     "committed_native_consumptions": 0,
                 }
+                if order in signature_denials:
+                    evidence[order]["provider_verdict"] = signature_denials[order]
                 continue
 
             if order == "revocation_first":
@@ -347,6 +424,7 @@ def run() -> None:
                     "receipt_identity_mismatches_rejected": True,
                     "native_target_substitution_rejected_before_send": True,
                     "native_authorization_receipt_match": True,
+                    "provider_signature_verified_before_consumption": True,
                     "committed_native_consumptions": 1,
                     "reconciliation_read_only": True,
                     "role_assignment_requests": attempts,

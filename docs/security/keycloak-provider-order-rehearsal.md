@@ -125,3 +125,26 @@ Signature and endpoint verification still run in the VERITAS rehearsal caller.
 Provider-side signature verification and protection of the admission
 provisioning interface remain separate work. No production credentials or
 Keycloak deployment changes are introduced.
+
+## Provider-side native issuer signature verification (ETR-07I)
+
+Selected fixture admissions now carry the original Native Bind Authorization.
+The disposable PostgreSQL trigger verifies the native v2 Ed25519 signature
+using a separately supplied fixture public-key pin. It compares the signed
+authorization ID, hash, action, endpoint and request reference with the
+fixture's expected values and checks validity against the PostgreSQL clock.
+Verification runs before the consumption insert in the same transaction as
+the Keycloak role mapping and effect receipt.
+
+The live rehearsal adds three denial cases. An altered signature, a valid
+authorization signed for another user, and an authentic authorization past its
+expiry each produce a distinct verifier verdict and zero new consumption,
+mapping and receipt rows. The existing replay case still exercises the
+consumption uniqueness constraint. The successful response-loss case requires
+all three committed rows and continues to reconcile without resending.
+
+The verifier is installed as a PL/Python function only in the disposable
+PostgreSQL instance. The stock Keycloak HTTP endpoint and production deployment
+remain unchanged. The fixture trusts the operator that provisions the public
+key and request pins. Full provider-side reconstruction of VERITAS issuance
+evidence and production protection for pin provisioning remain separate work.
