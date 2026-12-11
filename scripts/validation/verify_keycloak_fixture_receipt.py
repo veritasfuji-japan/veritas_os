@@ -16,12 +16,14 @@ class ReceiptContext(NamedTuple):
     operation_id: str
     user_id: str
     role_id: str
+    authorization_id: str
+    authorization_hash: str
 
 
 def receipt_statement(context: ReceiptContext) -> bytes:
     """Encode the exact verified observation in the fixture signature domain."""
     return json.dumps({
-        "domain": "veritas.keycloak-fixture-effect-receipt/v1",
+        "domain": "veritas.keycloak-fixture-effect-receipt/v2",
         "committed_role_mappings": 1,
         "committed_effect_receipts": 1,
         **context._asdict(),
@@ -55,19 +57,22 @@ def main() -> None:
             continue
         raise AssertionError("offline verifier accepted tampering or a substituted key")
 
-    wrong_operation = expected._replace(operation_id="00000000-0000-0000-0000-000000000000")
-    try:
-        verify_receipt(statement, signature, pinned_key, wrong_operation)
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("offline verifier accepted a mismatched operation")
+    for context in (
+        expected._replace(operation_id="00000000-0000-0000-0000-000000000000"),
+        expected._replace(authorization_hash="0" * 64),
+    ):
+        try:
+            verify_receipt(statement, signature, pinned_key, context)
+        except ValueError:
+            continue
+        raise AssertionError("offline verifier accepted a mismatched operation or authorization")
 
     (directory / "offline-verification.json").write_text(json.dumps({
         "verified": True,
         "tampering_rejected": True,
         "substituted_key_rejected": True,
         "mismatched_operation_rejected": True,
+        "mismatched_authorization_rejected": True,
     }, indent=2) + "\n", encoding="utf-8")
 
 

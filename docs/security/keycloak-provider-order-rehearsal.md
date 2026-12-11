@@ -82,3 +82,21 @@ This demonstrates verification of previously exported evidence while the
 provider database is offline. Both signing and verification happen on the same
 CI runner. Production key custody, independently provisioned pins, cross-host
 storage and receipt export during an outage require separate work.
+
+## Native authorization linkage (ETR-07G)
+
+The response-loss case issues a Native Bind Authorization from synthetic
+authority and human approval fixtures. The existing VERITAS dispatch verifier
+rejects a substituted user and verifies the intended grant before the rehearsal
+sends the bound request body to the fixed loopback Keycloak instance.
+
+The receipt insert copies the verified authorization ID and hash from the
+fixture row in the same transaction as the role grant. The independent
+read-only query checks that pair before export. The signed v2 statement binds
+both values, and offline verification rejects a different authorization hash.
+
+Authorization verification in this step lives in the rehearsal caller. The
+stock Keycloak admin endpoint keeps its existing authentication. The rehearsal
+does not consume VERITAS authorization inside Keycloak or make the fixture
+writer a production authority. Provider-side enforcement and atomic
+single-use consumption remain separate integration work.
