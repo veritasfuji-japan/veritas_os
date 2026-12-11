@@ -1140,6 +1140,13 @@ jobs:
               "test_reference_recovery_release_consumptions_are_immutable[UPDATE]",
               "test_reference_recovery_release_consumptions_are_immutable[DELETE]",
               "test_reference_recovery_release_consumptions_are_immutable[TRUNCATE]",
+              "test_reference_effect_ledger_recovery_observation[match]",
+              "test_reference_effect_ledger_recovery_observation[missing]",
+              "test_reference_effect_ledger_recovery_observation[extra]",
+              "test_reference_effect_ledger_recovery_observation[altered]",
+              "test_reference_effect_ledger_recovery_observation[foreign_scope]",
+              "test_reference_effect_ledger_recovery_observation[not_pending]",
+              "test_reference_effect_ledger_recovery_observation[unavailable]",
           }
           names = [c.attrib.get("name") for c in cases]
           if len(names) != len(expected) or set(names) != expected:
@@ -1152,9 +1159,11 @@ jobs:
           evidence = sum(name.startswith("test_signed_recovery_evidence_") for name in names)
           approvals = sum(name.startswith("test_recovery_release_approval_") for name in names)
           lifecycle = sum(name.startswith("test_reference_recovery_release_") for name in names)
-          print(f"baseline_tests={len(names) - revalidation - evidence - approvals - lifecycle} "
+          ledger = sum(name.startswith("test_reference_effect_ledger_recovery_") for name in names)
+          print(f"baseline_tests={len(names) - revalidation - evidence - approvals - lifecycle - ledger} "
                 f"recovery_revalidation_tests={revalidation} signed_recovery_evidence_tests={evidence} "
-                f"recovery_release_approval_tests={approvals} recovery_release_lifecycle_tests={lifecycle} total={len(names)}")
+                f"recovery_release_approval_tests={approvals} recovery_release_lifecycle_tests={lifecycle} "
+                f"effect_ledger_recovery_tests={ledger} total={len(names)}")
           PYTHON
           printf '%s\n' "$GITHUB_SHA" > test-reports/issuer-trust-epochs.commit
       - name: Upload issuer trust epoch evidence
