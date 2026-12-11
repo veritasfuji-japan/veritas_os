@@ -9,10 +9,12 @@ from uuid import uuid4
 
 import httpx
 import psycopg
+from psycopg.conninfo import conninfo_to_dict
 
 _ORIGIN = "http://127.0.0.1:18080"
-_GATE = 962071
-_SCHEMA = """
+_BEFORE_INSERT_GATE = 962071
+_AFTER_INSERT_GATE = 962072
+_SCHEMA = f"""
 CREATE TABLE etr07_order_fixture (
     user_id varchar(36) NOT NULL,
     role_id varchar(36) NOT NULL,
@@ -32,13 +34,26 @@ BEGIN
             RAISE EXCEPTION 'ETR07_FIXTURE_REVOKED' USING ERRCODE = '42501';
         END IF;
         -- The rehearsal can pause the insert after the row lock is held.
-        PERFORM pg_advisory_xact_lock(962071);
+        PERFORM pg_advisory_xact_lock({_BEFORE_INSERT_GATE});
     END IF;
     RETURN NEW;
 END;
 $$;
 CREATE TRIGGER etr07_role_insert BEFORE INSERT ON user_role_mapping
     FOR EACH ROW EXECUTE FUNCTION etr07_check_role_insert();
+CREATE FUNCTION etr07_pause_after_role_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM etr07_order_fixture
+        WHERE user_id = NEW.user_id AND role_id = NEW.role_id
+    ) THEN
+        PERFORM pg_advisory_xact_lock({_AFTER_INSERT_GATE});
+    END IF;
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER etr07_after_role_insert AFTER INSERT ON user_role_mapping
+    FOR EACH ROW EXECUTE FUNCTION etr07_pause_after_role_insert();
 """
 
 
@@ -61,6 +76,7 @@ def wait_for_blocker(conn: psycopg.Connection, blocker_pid: int, waiter_pid: int
 
 def revoke(conn: psycopg.Connection, user_id: str, role_id: str) -> None:
     """Commit one test revocation using the same row the role trigger locks."""
+    conn.execute("SET LOCAL lock_timeout = '8s'")
     updated = conn.execute(
         "UPDATE etr07_order_fixture SET revoked = true WHERE user_id = %s AND role_id = %s AND NOT revoked",
         (user_id, role_id),
@@ -78,9 +94,28 @@ def mapping_count(conn: psycopg.Connection, user_id: str, role_id: str) -> int:
     ).fetchone()[0]
 
 
+def terminate_fixture_backend(conn: psycopg.Connection, provider_pid: int, blocker_pid: int) -> None:
+    """End only the disposable Keycloak backend observed waiting on the test lock."""
+    result = conn.execute(
+        """SELECT pg_terminate_backend(pid, 5000)
+           FROM pg_stat_activity
+           WHERE pid = %s AND datname = current_database() AND usename = current_user
+             AND application_name = 'etr07-keycloak-fixture'
+             AND %s = ANY(pg_blocking_pids(pid))""",
+        (provider_pid, blocker_pid),
+    ).fetchone()
+    if result != (True,):
+        raise AssertionError("disposable Keycloak backend did not terminate")
+
+
 def run() -> None:
-    """Create isolated roles, exercise both orderings, and emit checked evidence."""
+    """Exercise ordering and session loss on a disposable PostgreSQL database."""
     dsn = os.environ["ETR07_FIXTURE_DSN"]
+    config = conninfo_to_dict(dsn)
+    if (config.get("host"), config.get("dbname"), config.get("user")) != (
+        "127.0.0.1", "keycloak_fixture", "keycloak_fixture",
+    ) or "hostaddr" in config or os.environ.get("PGHOSTADDR"):
+        raise ValueError("rehearsal requires the loopback Keycloak fixture database")
     realm = f"etr07-{uuid4().hex}"
     with (
         httpx.Client(base_url=_ORIGIN, timeout=25, trust_env=False) as client,
@@ -105,7 +140,11 @@ def run() -> None:
         observer.execute(_SCHEMA)
 
         evidence = {}
-        for order in ("revocation_first", "mutation_first"):
+        loss_gates = {
+            "session_loss_before_insert": _BEFORE_INSERT_GATE,
+            "session_loss_after_insert": _AFTER_INSERT_GATE,
+        }
+        for order in ("revocation_first", "mutation_first", *loss_gates):
             created = client.post(f"{root}/users", json={"username": order, "enabled": True}).raise_for_status()
             user_id = created.headers["Location"].rsplit("/", 1)[-1]
             endpoint = f"{root}/users/{user_id}/role-mappings/clients/{client_id}"
@@ -125,8 +164,8 @@ def run() -> None:
                     control.commit()
                 assert 400 <= effect.result(timeout=28).status_code < 600
                 expected = 0
-            else:
-                control.execute("SELECT pg_advisory_xact_lock(%s)", (_GATE,))
+            elif order == "mutation_first":
+                control.execute("SELECT pg_advisory_xact_lock(%s)", (_BEFORE_INSERT_GATE,))
                 effect = pool.submit(client.post, endpoint, json=[role])
                 try:
                     provider_pid = wait_for_blocker(observer, control.info.backend_pid)
@@ -138,12 +177,30 @@ def run() -> None:
                 assert effect.result(timeout=28).status_code == 204
                 revocation.result(timeout=15)
                 expected = 1
+            else:
+                control.execute("SELECT pg_advisory_xact_lock(%s)", (loss_gates[order],))
+                effect = pool.submit(client.post, endpoint, json=[role])
+                try:
+                    blocker_pid = control.info.backend_pid
+                    provider_pid = wait_for_blocker(observer, blocker_pid)
+                    assert mapping_count(observer, user_id, role_id) == 0
+                    terminate_fixture_backend(observer, provider_pid, blocker_pid)
+                    revoke(revoker, user_id, role_id)
+                finally:
+                    control.commit()
+                try:
+                    assert 400 <= effect.result(timeout=28).status_code < 600
+                except httpx.TransportError:
+                    pass
+                expected = 0
             observed = mapping_count(observer, user_id, role_id)
             assert observed == expected
             assert observer.execute(
                 "SELECT revoked FROM etr07_order_fixture WHERE user_id = %s AND role_id = %s", (user_id, role_id),
             ).fetchone() == (True,)
             evidence[order] = {"postgres_lock_observed": True, "committed_role_mappings": observed}
+            if order in loss_gates:
+                evidence[order]["original_backend_terminated"] = True
 
     Path(os.environ["ETR07_EVIDENCE_PATH"]).write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
 

@@ -20,9 +20,18 @@ from an independent database connection.
 | Revocation holds the row first | The mutation waits, then fails after revocation commits. Zero role mappings are committed. |
 | Mutation holds the row first | Revocation waits on the mutation transaction. The mutation response is successful and exactly one role mapping is committed. |
 
-A passing run demonstrates these two orderings for one local user and direct
+## Original database session loss (ETR-07C)
+
+Two additional cases pause the original Keycloak DB session inside the
+`BEFORE INSERT` or `AFTER INSERT` trigger. A separate connection confirms the
+lock wait, terminates that fixture backend, and commits fixture revocation
+before releasing the advisory lock. Both cases require an unsuccessful or
+unavailable HTTP result, a committed revocation and zero durable role mappings.
+The `AFTER INSERT` case exercises rollback of an uncommitted insert.
+
+A passing run demonstrates these orderings and session-loss cases for one local user and direct
 client role per case. The fixture has no Native Bind Authorization, real
 issuer authority, or durable receipt, and it changes no deployable Keycloak
-profile. Session loss, response loss and all other mutation paths require
+profile. Loss during commit, post-commit response loss and all other mutation paths require
 separate validation. Keep [strict provider admission](strict-provider-admission.md)
 closed until its full evidence requirements are met.

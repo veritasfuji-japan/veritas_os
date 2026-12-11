@@ -43,7 +43,7 @@ jobs:
           echo "KC_BOOTSTRAP_ADMIN_PASSWORD=$KC_BOOTSTRAP_ADMIN_PASSWORD" >> "$GITHUB_ENV"
           docker run -d --name etr07-keycloak --network host \
             -e KC_BOOTSTRAP_ADMIN_PASSWORD -e KC_BOOTSTRAP_ADMIN_USERNAME=fixture-admin \
-            -e KC_DB=postgres -e KC_DB_URL=jdbc:postgresql://127.0.0.1:5432/keycloak_fixture \
+            -e KC_DB=postgres -e 'KC_DB_URL=jdbc:postgresql://127.0.0.1:5432/keycloak_fixture?ApplicationName=etr07-keycloak-fixture' \
             -e KC_DB_USERNAME=keycloak_fixture -e KC_DB_PASSWORD=keycloak_fixture \
             quay.io/keycloak/keycloak:26.8.2 start-dev --http-host=127.0.0.1 --http-port=18080
           for attempt in $(seq 1 90); do
