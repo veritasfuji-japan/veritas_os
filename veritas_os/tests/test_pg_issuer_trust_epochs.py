@@ -1905,3 +1905,73 @@ async def test_reference_recovery_release_consumptions_are_immutable(epoch_db, r
             async with epoch_db.connection() as conn, conn.transaction(force_rollback=True):
                 await conn.execute(statements[operation])
         assert len(await _reference_release_consumptions(epoch_db, root.root_id)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["match", "missing", "extra", "altered", "foreign_scope", "not_pending", "unavailable"])
+async def test_reference_effect_ledger_recovery_observation(epoch_db, monkeypatch, case):
+    from veritas_os.policy.provider_fence_reference import ProviderFenceError, command_payload
+    from veritas_os.policy.reference_effect_ledger_recovery import (
+        EffectLedgerObservation,
+        EffectLedgerPin,
+        effect_ledger_digest,
+        observe_recovery_effect_ledger,
+    )
+    from veritas_os.storage import db
+
+    _, _, _, root, provider, command, issuer = await _anchored_reference_fixture()
+    provider = replace(
+        provider, history_checkpoint=_checkpoint_fixture(provider.history_anchor),
+        require_history_checkpoint=True,
+    )
+    signature = issuer.sign(command_payload(command))
+    expected = (
+        command.authorization_id, command.epoch, command.trust_digest,
+        command.business_event_id, command.resource_id, sha256_hex(command_payload(command)),
+    )
+    if case != "missing":
+        await provider.execute(command, signature)
+    expected_rows = [expected]
+    if case == "extra":
+        expected_rows = []
+    if case == "altered":
+        expected_rows = [(*expected[:-1], "c" * 64)]
+    root_id = str(uuid4()) if case == "foreign_scope" else root.root_id
+    pin = EffectLedgerPin(
+        provider.provider_id, root_id, len(expected_rows),
+        effect_ledger_digest(provider.provider_id, root.root_id, expected_rows),
+    )
+    before = await _reference_rows(epoch_db, root)
+    assert await observe_recovery_effect_ledger(None) == EffectLedgerObservation(
+        "REFUSED", "PFR_RECOVERY_LEDGER_PIN_REQUIRED",
+    )
+
+    if case == "not_pending":
+        assert await observe_recovery_effect_ledger(pin) == EffectLedgerObservation(
+            "REFUSED", "PFR_RECOVERY_NOT_PENDING",
+        )
+        return
+
+    async with _pending_revalidation(epoch_db):
+        if case == "unavailable":
+            async def unavailable_pool():
+                raise OSError("fixture: storage unavailable")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(db, "get_pool", unavailable_pool)
+                assert await observe_recovery_effect_ledger(pin) == EffectLedgerObservation(
+                    "UNKNOWN", "PFR_RECOVERY_LEDGER_UNAVAILABLE",
+                )
+        elif case == "match":
+            assert await observe_recovery_effect_ledger(pin) == EffectLedgerObservation(
+                "VERIFIED", "PFR_RECOVERY_LEDGER_MATCH",
+            )
+        else:
+            assert await observe_recovery_effect_ledger(pin) == EffectLedgerObservation(
+                "BLOCK", "PFR_RECOVERY_LEDGER_MISMATCH",
+            )
+        with pytest.raises(ProviderFenceError, match="^PFR_STORAGE_OR_COMMIT_UNKNOWN$"):
+            await provider.execute(command, signature)
+        async with epoch_db.connection() as conn:
+            assert await (await conn.execute(sandbox_restore.RECOVERY_PENDING)).fetchone() == (True,)
+        assert await _reference_rows(epoch_db, root) == before
