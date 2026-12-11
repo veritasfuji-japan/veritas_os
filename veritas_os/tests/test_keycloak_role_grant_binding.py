@@ -202,3 +202,36 @@ async def test_strict_profile_rejected_before_database_or_transport(monkeypatch)
             consumption=None, deployment=strict,
         )
     assert calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entrypoint", ["reserve_keycloak_dispatch", "reserve_and_commit_keycloak_dispatch"])
+async def test_strict_pinned_profile_denied_before_reservation_inputs(monkeypatch, entrypoint):
+    from veritas_os.policy import keycloak_dispatch_reservation as dispatch
+    from veritas_os.storage import db
+
+    deployment = replace(
+        _lab_deployment(),
+        require_proposal_association=True,
+        require_issuance_claim=True,
+        issuer_trust_pin="a" * 64,
+        issuer_trust_root_id="fixture-issuer-root",
+        issuer_trust_epoch=1,
+        require_strict_revocation_order=True,
+    )
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("unsupported provider profile reached authorization or storage checks")
+
+    monkeypatch.setattr(dispatch, "require_pinned_issuer_trust", forbidden)
+    monkeypatch.setattr(dispatch, "require_current_issuer_epoch", forbidden)
+    monkeypatch.setattr(dispatch, "_verify_keycloak_dispatch", forbidden)
+    monkeypatch.setattr(db, "get_pool", forbidden)
+
+    with pytest.raises(KeycloakRoleGrantBindingError, match="^KGR_STRICT_REVOCATION_ORDER_UNAVAILABLE$"):
+        await getattr(dispatch, entrypoint)(
+            target=deployment.target, event_id="strict-event", attempt_id=INPUTS["attempt_id"],
+            deployment_policy_digest=deployment.digest(), authorization=None,
+            source_inputs=None, governance_inputs=None, trust_inputs=None,
+            consumption=None, deployment=deployment,
+        )
