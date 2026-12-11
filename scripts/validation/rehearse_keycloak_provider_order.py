@@ -108,8 +108,37 @@ def terminate_fixture_backend(conn: psycopg.Connection, provider_pid: int, block
         raise AssertionError("disposable Keycloak backend did not terminate")
 
 
+class FixtureResponseLost(httpx.ReadError):
+    """A successful provider response withheld from the rehearsal caller."""
+
+
+def send_with_response_loss(client: httpx.Client, endpoint: str, role: dict) -> int:
+    """Send the real request once and withhold its response at the caller boundary."""
+    sent = 0
+    with httpx.HTTPTransport(retries=0) as wire:
+        def withhold_response(request: httpx.Request) -> httpx.Response:
+            nonlocal sent
+            sent += 1
+            response = wire.handle_request(request)
+            try:
+                if response.status_code != 204:
+                    raise AssertionError("expected the real Keycloak response to be HTTP 204")
+            finally:
+                response.close()
+            raise FixtureResponseLost("fixture withheld the successful response", request=request)
+
+        with httpx.Client(transport=httpx.MockTransport(withhold_response), base_url=_ORIGIN, timeout=25) as caller:
+            try:
+                caller.post(endpoint, headers=client.headers, json=[role])
+            except FixtureResponseLost:
+                if sent != 1:
+                    raise AssertionError("expected exactly one role assignment request") from None
+                return sent
+    raise AssertionError("caller unexpectedly received a response")
+
+
 def run() -> None:
-    """Exercise ordering and session loss on a disposable PostgreSQL database."""
+    """Exercise ordering and response/session loss in the disposable rehearsal."""
     dsn = os.environ["ETR07_FIXTURE_DSN"]
     config = conninfo_to_dict(dsn)
     if (config.get("host"), config.get("dbname"), config.get("user")) != (
@@ -144,7 +173,7 @@ def run() -> None:
             "session_loss_before_insert": _BEFORE_INSERT_GATE,
             "session_loss_after_insert": _AFTER_INSERT_GATE,
         }
-        for order in ("revocation_first", "mutation_first", *loss_gates):
+        for order in ("revocation_first", "mutation_first", *loss_gates, "post_commit_response_loss"):
             created = client.post(f"{root}/users", json={"username": order, "enabled": True}).raise_for_status()
             user_id = created.headers["Location"].rsplit("/", 1)[-1]
             endpoint = f"{root}/users/{user_id}/role-mappings/clients/{client_id}"
@@ -177,6 +206,21 @@ def run() -> None:
                 assert effect.result(timeout=28).status_code == 204
                 revocation.result(timeout=15)
                 expected = 1
+            elif order == "post_commit_response_loss":
+                attempts = send_with_response_loss(client, endpoint, role)
+                revoke(revoker, user_id, role_id)
+                with psycopg.connect(dsn) as reader:
+                    reader.execute("SET TRANSACTION READ ONLY")
+                    assert reader.execute("SHOW transaction_read_only").fetchone() == ("on",)
+                    observed = mapping_count(reader, user_id, role_id)
+                assert observed == 1
+                evidence[order] = {
+                    "initial_observation": "UNKNOWN",
+                    "committed_role_mappings": observed,
+                    "reconciliation_read_only": True,
+                    "role_assignment_requests": attempts,
+                }
+                continue
             else:
                 control.execute("SELECT pg_advisory_xact_lock(%s)", (loss_gates[order],))
                 effect = pool.submit(client.post, endpoint, json=[role])

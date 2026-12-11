@@ -29,9 +29,18 @@ before releasing the advisory lock. Both cases require an unsuccessful or
 unavailable HTTP result, a committed revocation and zero durable role mappings.
 The `AFTER INSERT` case exercises rollback of an uncommitted insert.
 
-A passing run demonstrates these orderings and session-loss cases for one local user and direct
+## Response loss after commit (ETR-07D)
+
+The rehearsal sends one real role assignment request and withholds the
+successful HTTP response at the caller transport boundary. The caller
+observes an error. It does not send another write. After fixture revocation,
+a separate read-only database transaction confirms exactly one committed
+direct mapping. Both the original uncertainty and the number of requests
+are recorded in the evidence.
+
+A passing run demonstrates these orderings and fault cases for one local user and direct
 client role per case. The fixture has no Native Bind Authorization, real
 issuer authority, or durable receipt, and it changes no deployable Keycloak
-profile. Loss during commit, post-commit response loss and all other mutation paths require
-separate validation. Keep [strict provider admission](strict-provider-admission.md)
+profile. Loss of the PostgreSQL commit acknowledgement, wire-level HTTP interruption,
+independently retained receipts, and other mutation paths require separate validation. Keep [strict provider admission](strict-provider-admission.md)
 closed until its full evidence requirements are met.
