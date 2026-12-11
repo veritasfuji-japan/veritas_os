@@ -4,7 +4,6 @@ uvicorn==0.30.3
 h11==0.16.0
 pydantic==2.11.10
 python-dotenv==1.2.2
-orjson==3.11.6
 PyYAML==6.0.3
 jinja2==3.1.6
 jsonschema==4.23.0
