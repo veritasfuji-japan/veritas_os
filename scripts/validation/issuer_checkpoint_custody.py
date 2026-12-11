@@ -122,7 +122,12 @@ def publish_checkpoint(
         deployment_id=deployment_id, custody_public_key=custody_public_key,
     )
     digest = sha256_hex(record)
-    target = directory / f"{digest}.json"
+    _install_record(directory, directory / f"{digest}.json", record)
+    return digest
+
+
+def _install_record(directory: Path, target: Path, record: bytes) -> None:
+    """Install a complete record once and sync its directory."""
     temporary: Path | None = None
     try:
         with NamedTemporaryFile(dir=directory, prefix=".issuer-checkpoint-", delete=False) as stream:
@@ -143,7 +148,6 @@ def publish_checkpoint(
         os.fsync(fd)
     finally:
         os.close(fd)
-    return digest
 
 
 def load_checkpoint(
