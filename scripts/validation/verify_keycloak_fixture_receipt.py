@@ -23,9 +23,10 @@ class ReceiptContext(NamedTuple):
 def receipt_statement(context: ReceiptContext) -> bytes:
     """Encode the exact verified observation in the fixture signature domain."""
     return json.dumps({
-        "domain": "veritas.keycloak-fixture-effect-receipt/v2",
+        "domain": "veritas.keycloak-fixture-effect-receipt/v3",
         "committed_role_mappings": 1,
         "committed_effect_receipts": 1,
+        "committed_native_consumptions": 1,
         **context._asdict(),
     }, sort_keys=True, separators=(",", ":")).encode("utf-8")
 

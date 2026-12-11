@@ -16,6 +16,7 @@ from psycopg.conninfo import conninfo_to_dict
 from keycloak_rehearsal_native_grant import verify_fixture_grant
 from verify_keycloak_fixture_receipt import ReceiptContext, receipt_statement
 from veritas_os.policy.keycloak_role_grant_binding import KeycloakRoleGrantTarget
+from veritas_os.policy.native_bind_authorization import NativeBindAuthorizationArtifact
 
 _ORIGIN = "http://127.0.0.1:18080"
 _BEFORE_INSERT_GATE = 962071
@@ -25,10 +26,16 @@ CREATE TABLE etr07_order_fixture (
     user_id varchar(36) NOT NULL,
     role_id varchar(36) NOT NULL,
     revoked boolean NOT NULL DEFAULT false,
+    native_required boolean NOT NULL DEFAULT false,
     operation_id uuid NOT NULL UNIQUE,
     authorization_id text,
     authorization_hash text,
     PRIMARY KEY (user_id, role_id)
+);
+CREATE TABLE etr07_native_consumption (
+    authorization_id text PRIMARY KEY,
+    authorization_hash text NOT NULL,
+    operation_id uuid NOT NULL UNIQUE
 );
 CREATE TABLE etr07_effect_receipt (
     operation_id uuid PRIMARY KEY,
@@ -40,18 +47,29 @@ CREATE TABLE etr07_effect_receipt (
 );
 CREATE FUNCTION etr07_check_role_insert() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
-    is_revoked boolean;
+    admission etr07_order_fixture%ROWTYPE;
 BEGIN
-    SELECT revoked INTO is_revoked
+    SELECT * INTO admission
         FROM etr07_order_fixture
         WHERE user_id = NEW.user_id AND role_id = NEW.role_id
         FOR SHARE;
     IF FOUND THEN
-        IF is_revoked THEN
+        IF admission.revoked THEN
             RAISE EXCEPTION 'ETR07_FIXTURE_REVOKED' USING ERRCODE = '42501';
         END IF;
         -- The rehearsal can pause the insert after the row lock is held.
         PERFORM pg_advisory_xact_lock({_BEFORE_INSERT_GATE});
+        IF admission.native_required THEN
+            IF admission.authorization_id IS NULL OR admission.authorization_hash IS NULL THEN
+                RAISE EXCEPTION 'ETR07_FIXTURE_NATIVE_REQUIRED' USING ERRCODE = '42501';
+            END IF;
+            INSERT INTO etr07_native_consumption (authorization_id, authorization_hash, operation_id)
+                VALUES (admission.authorization_id, admission.authorization_hash, admission.operation_id)
+                ON CONFLICT DO NOTHING;
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'ETR07_FIXTURE_ALREADY_CONSUMED' USING ERRCODE = '42501';
+            END IF;
+        END IF;
     END IF;
     RETURN NEW;
 END;
@@ -64,7 +82,7 @@ BEGIN
         SELECT operation_id, user_id, role_id, authorization_id, authorization_hash FROM etr07_order_fixture
         WHERE user_id = NEW.user_id AND role_id = NEW.role_id;
     IF FOUND THEN
-        -- Pause only after both rows exist in this uncommitted transaction.
+        -- Pause only after the mapping and receipt exist in this uncommitted transaction.
         PERFORM pg_advisory_xact_lock({_AFTER_INSERT_GATE});
     END IF;
     RETURN NEW;
@@ -119,6 +137,15 @@ def receipt_count(conn: psycopg.Connection, operation_id: UUID, user_id: str, ro
            WHERE operation_id = %s AND user_id = %s AND role_id = %s""",
         (operation_id, user_id, role_id),
     ).fetchone()[0]
+
+
+def read_consumption(conn: psycopg.Connection, operation_id: UUID) -> tuple[str, str] | None:
+    """Read the committed consumption associated with the exact fixture operation."""
+    return conn.execute(
+        """SELECT authorization_id, authorization_hash FROM etr07_native_consumption
+           WHERE operation_id = %s""",
+        (operation_id,),
+    ).fetchone()
 
 
 def terminate_fixture_backend(conn: psycopg.Connection, provider_pid: int, blocker_pid: int) -> None:
@@ -201,17 +228,60 @@ def run() -> None:
             "session_loss_before_insert": _BEFORE_INSERT_GATE,
             "session_loss_after_insert": _AFTER_INSERT_GATE,
         }
-        for order in ("revocation_first", "mutation_first", *loss_gates, "post_commit_response_loss"):
+        native_cases = ("session_loss_after_insert", "post_commit_response_loss")
+        denial_cases = ("missing_native_admission", "duplicate_native_admission")
+        committed_authorization: NativeBindAuthorizationArtifact | None = None
+        for order in ("revocation_first", "mutation_first", *loss_gates, "post_commit_response_loss", *denial_cases):
             created = client.post(f"{root}/users", json={"username": order, "enabled": True}).raise_for_status()
             user_id = created.headers["Location"].rsplit("/", 1)[-1]
             endpoint = f"{root}/users/{user_id}/role-mappings/clients/{client_id}"
             operation_id = uuid4()
             observer.execute(
-                "INSERT INTO etr07_order_fixture (user_id, role_id, operation_id) VALUES (%s, %s, %s)",
-                (user_id, role_id, operation_id),
+                """INSERT INTO etr07_order_fixture (user_id, role_id, operation_id, native_required)
+                   VALUES (%s, %s, %s, %s)""",
+                (user_id, role_id, operation_id, order in (*native_cases, *denial_cases)),
             )
             assert mapping_count(observer, user_id, role_id) == 0
             assert receipt_count(observer, operation_id, user_id, role_id) == 0
+            authorization = None
+            post_arguments = {"json": [role]}
+            if order in native_cases:
+                target = KeycloakRoleGrantTarget(
+                    origin="https://keycloak.example.invalid",
+                    realm_name=realm, realm_id=realm_id, user_id=user_id, client_id=client_id,
+                    role_id=role_id, role_name=role["name"],
+                )
+                with TemporaryDirectory() as capture:
+                    authorization, binding = verify_fixture_grant(Path(capture), target)
+                assert binding.endpoint_url == target.origin + endpoint
+                observer.execute(
+                    """UPDATE etr07_order_fixture SET authorization_id = %s, authorization_hash = %s
+                       WHERE operation_id = %s""",
+                    (authorization.authorization_id, authorization.authorization_hash, operation_id),
+                )
+                post_arguments = {"headers": {"Content-Type": "application/json"}, "content": binding.body}
+
+            if order in denial_cases:
+                if order == "duplicate_native_admission":
+                    assert committed_authorization is not None
+                    # Reintroduce a consumed identity at a different fixture operation.
+                    observer.execute(
+                        """UPDATE etr07_order_fixture SET authorization_id = %s, authorization_hash = %s
+                           WHERE operation_id = %s""",
+                        (committed_authorization.authorization_id, committed_authorization.authorization_hash,
+                         operation_id),
+                    )
+                assert 400 <= client.post(endpoint, json=[role]).status_code < 600
+                assert mapping_count(observer, user_id, role_id) == 0
+                assert receipt_count(observer, operation_id, user_id, role_id) == 0
+                assert read_consumption(observer, operation_id) is None
+                evidence[order] = {
+                    "committed_role_mappings": 0,
+                    "committed_effect_receipts": 0,
+                    "committed_native_consumptions": 0,
+                }
+                continue
+
             if order == "revocation_first":
                 control.execute(
                     "UPDATE etr07_order_fixture SET revoked = true WHERE user_id = %s AND role_id = %s",
@@ -238,19 +308,7 @@ def run() -> None:
                 revocation.result(timeout=15)
                 expected = 1
             elif order == "post_commit_response_loss":
-                target = KeycloakRoleGrantTarget(
-                    origin="https://keycloak.example.invalid",
-                    realm_name=realm, realm_id=realm_id, user_id=user_id, client_id=client_id,
-                    role_id=role_id, role_name=role["name"],
-                )
-                with TemporaryDirectory() as capture:
-                    authorization, binding = verify_fixture_grant(Path(capture), target)
-                assert binding.endpoint_url == target.origin + endpoint
-                observer.execute(
-                    """UPDATE etr07_order_fixture SET authorization_id = %s, authorization_hash = %s
-                       WHERE operation_id = %s""",
-                    (authorization.authorization_id, authorization.authorization_hash, operation_id),
-                )
+                assert authorization is not None
                 attempts = send_with_response_loss(client, endpoint, binding.body)
                 revoke(revoker, user_id, role_id)
                 with psycopg.connect(dsn) as reader:
@@ -264,10 +322,12 @@ def run() -> None:
                         (operation_id, user_id, role_id),
                     ).fetchone()
                     assert receipt_authorization == (authorization.authorization_id, authorization.authorization_hash)
+                    assert read_consumption(reader, operation_id) == receipt_authorization
                     assert receipt_count(reader, uuid4(), user_id, role_id) == 0
                     assert receipt_count(reader, operation_id, str(uuid4()), role_id) == 0
                     assert receipt_count(reader, operation_id, user_id, str(uuid4())) == 0
                 assert observed == receipts == 1
+                committed_authorization = authorization
                 custody = Path(os.environ["ETR07_CUSTODY_DIR"])
                 custody.mkdir()
                 context = ReceiptContext(
@@ -287,18 +347,20 @@ def run() -> None:
                     "receipt_identity_mismatches_rejected": True,
                     "native_target_substitution_rejected_before_send": True,
                     "native_authorization_receipt_match": True,
+                    "committed_native_consumptions": 1,
                     "reconciliation_read_only": True,
                     "role_assignment_requests": attempts,
                 }
                 continue
             else:
                 control.execute("SELECT pg_advisory_xact_lock(%s)", (loss_gates[order],))
-                effect = pool.submit(client.post, endpoint, json=[role])
+                effect = pool.submit(client.post, endpoint, **post_arguments)
                 try:
                     blocker_pid = control.info.backend_pid
                     provider_pid = wait_for_blocker(observer, blocker_pid)
                     assert mapping_count(observer, user_id, role_id) == 0
                     assert receipt_count(observer, operation_id, user_id, role_id) == 0
+                    assert read_consumption(observer, operation_id) is None
                     terminate_fixture_backend(observer, provider_pid, blocker_pid)
                     revoke(revoker, user_id, role_id)
                 finally:
@@ -311,6 +373,7 @@ def run() -> None:
             observed = mapping_count(observer, user_id, role_id)
             receipts = receipt_count(observer, operation_id, user_id, role_id)
             assert observed == receipts == expected
+            assert read_consumption(observer, operation_id) is None
             assert observer.execute(
                 "SELECT revoked FROM etr07_order_fixture WHERE user_id = %s AND role_id = %s", (user_id, role_id),
             ).fetchone() == (True,)
@@ -318,11 +381,13 @@ def run() -> None:
                 "postgres_lock_observed": True,
                 "committed_role_mappings": observed,
                 "committed_effect_receipts": receipts,
+                "committed_native_consumptions": 0,
             }
             if order in loss_gates:
                 evidence[order]["original_backend_terminated"] = True
 
         assert observer.execute("SELECT count(*) FROM etr07_effect_receipt").fetchone() == (2,)
+        assert observer.execute("SELECT count(*) FROM etr07_native_consumption").fetchone() == (1,)
 
     Path(os.environ["ETR07_EVIDENCE_PATH"]).write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
 

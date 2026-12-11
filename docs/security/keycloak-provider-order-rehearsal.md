@@ -100,3 +100,28 @@ stock Keycloak admin endpoint keeps its existing authentication. The rehearsal
 does not consume VERITAS authorization inside Keycloak or make the fixture
 writer a production authority. Provider-side enforcement and atomic
 single-use consumption remain separate integration work.
+
+## Transactional consumption of verified fixture admissions (ETR-07H)
+
+For selected fixture operations, the BEFORE INSERT guard requires a
+pre-verified authorization ID and hash. It inserts a consumption record with
+a unique authorization ID and operation ID in the Keycloak transaction.
+The role mapping and the AFTER INSERT receipt use that same transaction.
+
+| Native fixture case | Required result |
+| --- | --- |
+| Missing admission | 0 consumptions, 0 mappings, 0 receipts |
+| Previously consumed authorization ID on another fixture operation | No new consumption, mapping or receipt |
+| Backend ends after insert and before commit | 0 consumptions, 0 mappings, 0 receipts |
+| Committed grant with response withheld | 1 consumption, 1 mapping, 1 receipt, and no resend |
+
+The replay case deliberately provisions the already-consumed ID on a different
+fixture operation to exercise the uniqueness check at the mutation boundary.
+The post-commit read-only snapshot checks the exact ID and hash across the
+consumption and receipt before exporting the v3 signed observation.
+
+PostgreSQL consumes the fixture admission at the actual mutation boundary.
+Signature and endpoint verification still run in the VERITAS rehearsal caller.
+Provider-side signature verification and protection of the admission
+provisioning interface remain separate work. No production credentials or
+Keycloak deployment changes are introduced.
