@@ -10,6 +10,7 @@
 [![DOI (JP Paper)](https://img.shields.io/badge/DOI%20(JP)-10.5281%2Fzenodo.17838456-0E76A8?logo=doi&logoColor=white)](https://doi.org/10.5281/zenodo.17838456)
 [![DOI (Execution Governance Paper)](https://img.shields.io/badge/DOI%20(Execution%20Governance)-10.5281%2Fzenodo.22844531-0E76A8?logo=doi&logoColor=white)](https://doi.org/10.5281/zenodo.22844531)
 [![Zenodo Record 22844531](https://img.shields.io/badge/Zenodo-22844531-1682D4?logo=zenodo&logoColor=white)](https://zenodo.org/records/22844531)
+[![DOI (Bounded Execution Governance)](https://img.shields.io/badge/DOI%20(Bounded%20Execution%20Governance)-10.5281%2Fzenodo.25096991-0E76A8?logo=doi&logoColor=white)](https://doi.org/10.5281/zenodo.25096991)
 ![Python](https://img.shields.io/badge/python-3.11%2B-blue)
 ![Next.js](https://img.shields.io/badge/Next.js-16-black)
 ![License](https://img.shields.io/badge/license-Multi--license%20(Core%20Proprietary%20%2B%20MIT)-purple)
@@ -27,7 +28,8 @@
 **[Reviewer Entry Point](docs/REVIEWER_ENTRYPOINT.md)** ·
 **[Implementation Matrix](docs/en/validation/current-implementation-matrix.md)** ·
 **[Technical Proof Pack](docs/en/validation/technical-proof-pack.md)** ·
-**[Execution Governance Paper](https://zenodo.org/records/22844531)**
+**[Execution Governance Paper](https://zenodo.org/records/22844531)** ·
+**[Bounded Execution Governance Paper](https://doi.org/10.5281/zenodo.25096991)**
 
 </div>
 
@@ -1059,6 +1061,17 @@ The execution-governance work focuses on:
 - reconciliation-capability gating
 - read-only reconciliation
 - controlled reproducible evidence
+
+
+### Bounded execution governance (third VERITAS OS research paper)
+
+**VERITAS OS: Bounded Execution Governance for AI Agents — An Evidence-Driven Architecture for Authority, External Effects, and Trust-Safe Recovery**
+
+- [DOI: 10.5281/zenodo.25096991](https://doi.org/10.5281/zenodo.25096991) — technical preprint v1.0, 2026-12-12
+- Research baseline: [`ea7fa67116aebd6b38b541a1b37f039230e29648`](https://github.com/veritasfuji-japan/veritas_os/tree/ea7fa67116aebd6b38b541a1b37f039230e29648) (2026-12-11)
+- Bilingual papers, assurance specifications and summaries; G01–G18 scoped properties and falsifiers; 11 original CI evidence archives, selected results from four further archives, and an integrity-verification tool.
+
+Evidence supports bounded local and profile-specific properties, not establishment of every property, an end-to-end composition theorem, universal exactly-once effects, independent experimental replication or production certification. G19 remains future work. Publication does not change Core licensing.
 
 ---
 
