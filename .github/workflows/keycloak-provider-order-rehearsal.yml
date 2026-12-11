@@ -7,6 +7,7 @@ on:
       - 'scripts/validation/rehearse_keycloak_provider_order.py'
       - 'scripts/validation/verify_keycloak_fixture_receipt.py'
       - 'scripts/validation/keycloak_rehearsal_native_grant.py'
+      - 'scripts/validation/keycloak_provider_native_signature.py'
   workflow_dispatch:
 
 permissions:
@@ -32,6 +33,15 @@ jobs:
           - 5432:5432
     steps:
       - uses: actions/checkout@v4
+      - name: Install signature verification support in disposable PostgreSQL
+        env:
+          POSTGRES_CONTAINER_ID: ${{ job.services.postgres.id }}
+        run: |
+          docker exec --user root "$POSTGRES_CONTAINER_ID" sh -ec '
+            apt-get update
+            apt-get install -y --no-install-recommends postgresql-plpython3-16 python3-cryptography
+          '
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'

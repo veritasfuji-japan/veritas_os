@@ -20,7 +20,7 @@ from veritas_os.tests.test_sandbox_action_binding_integration import issue_for_a
 
 def verify_fixture_grant(
     directory: Path, target: KeycloakRoleGrantTarget,
-) -> tuple[NativeBindAuthorizationArtifact, KeycloakRoleGrantBinding]:
+) -> tuple[NativeBindAuthorizationArtifact, KeycloakRoleGrantBinding, bytes]:
     """Verify the exact request and exercise a target substitution before transport."""
     request = {
         "target": target,
@@ -58,4 +58,7 @@ def verify_fixture_grant(
     else:
         raise AssertionError("native binding accepted a substituted user")
 
-    return _verify_keycloak_dispatch(authorization=grant, **request, **inputs)
+    verified, verified_binding = _verify_keycloak_dispatch(authorization=grant, **request, **inputs)
+    issuer = inputs["trust_inputs"].authorization_issuer_signature_verifier
+    pinned_key = issuer.trusted_public_keys[verified.authorization_issuer_signer.key_id]
+    return verified, verified_binding, pinned_key
