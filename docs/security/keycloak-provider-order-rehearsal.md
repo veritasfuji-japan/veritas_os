@@ -38,9 +38,28 @@ a separate read-only database transaction confirms exactly one committed
 direct mapping. Both the original uncertainty and the number of requests
 are recorded in the evidence.
 
-A passing run demonstrates these orderings and fault cases for one local user and direct
-client role per case. The fixture has no Native Bind Authorization, real
-issuer authority, or durable receipt, and it changes no deployable Keycloak
-profile. Loss of the PostgreSQL commit acknowledgement, wire-level HTTP interruption,
-independently retained receipts, and other mutation paths require separate validation. Keep [strict provider admission](strict-provider-admission.md)
+## Atomic effect receipts (ETR-07E)
+
+The disposable trigger records a receipt keyed by fixture operation ID and
+bound to the exact user and role. It writes the receipt inside the same
+PostgreSQL transaction as the Keycloak mapping. The after-insert loss case
+pauses after both writes and requires both to roll back.
+
+| Case | Committed mapping and receipt counts |
+| --- | --- |
+| Revocation first | 0 mappings, 0 receipts |
+| Mutation first | 1 mapping, 1 receipt |
+| Session loss before insert | 0 mappings, 0 receipts |
+| Session loss after insert, before commit | 0 mappings, 0 receipts |
+| Successful response withheld | 1 mapping, 1 receipt, with one write request |
+
+The read-only reconciliation checks both rows in one snapshot. Changing the
+operation ID, user, or role prevents a receipt match. The receipt persists
+after fixture revocation and supplies outcome evidence only.
+
+The trigger and receipt are fixture-specific and share the Keycloak database.
+Native Bind Authorization, independent receipt custody, physical restore,
+loss of the PostgreSQL commit acknowledgement, actual HTTP interruption, and
+other mutation paths require separate validation. No deployable Keycloak
+profile changes. Keep [strict provider admission](strict-provider-admission.md)
 closed until its full evidence requirements are met.

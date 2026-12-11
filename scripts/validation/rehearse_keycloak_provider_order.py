@@ -5,7 +5,7 @@ import json
 import os
 from pathlib import Path
 import time
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import psycopg
@@ -19,7 +19,14 @@ CREATE TABLE etr07_order_fixture (
     user_id varchar(36) NOT NULL,
     role_id varchar(36) NOT NULL,
     revoked boolean NOT NULL DEFAULT false,
+    operation_id uuid NOT NULL UNIQUE,
     PRIMARY KEY (user_id, role_id)
+);
+CREATE TABLE etr07_effect_receipt (
+    operation_id uuid PRIMARY KEY,
+    user_id varchar(36) NOT NULL,
+    role_id varchar(36) NOT NULL,
+    UNIQUE (user_id, role_id)
 );
 CREATE FUNCTION etr07_check_role_insert() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
@@ -41,19 +48,20 @@ END;
 $$;
 CREATE TRIGGER etr07_role_insert BEFORE INSERT ON user_role_mapping
     FOR EACH ROW EXECUTE FUNCTION etr07_check_role_insert();
-CREATE FUNCTION etr07_pause_after_role_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION etr07_record_effect_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-    IF EXISTS (
-        SELECT 1 FROM etr07_order_fixture
-        WHERE user_id = NEW.user_id AND role_id = NEW.role_id
-    ) THEN
+    INSERT INTO etr07_effect_receipt (operation_id, user_id, role_id)
+        SELECT operation_id, user_id, role_id FROM etr07_order_fixture
+        WHERE user_id = NEW.user_id AND role_id = NEW.role_id;
+    IF FOUND THEN
+        -- Pause only after both rows exist in this uncommitted transaction.
         PERFORM pg_advisory_xact_lock({_AFTER_INSERT_GATE});
     END IF;
     RETURN NEW;
 END;
 $$;
 CREATE TRIGGER etr07_after_role_insert AFTER INSERT ON user_role_mapping
-    FOR EACH ROW EXECUTE FUNCTION etr07_pause_after_role_insert();
+    FOR EACH ROW EXECUTE FUNCTION etr07_record_effect_receipt();
 """
 
 
@@ -91,6 +99,15 @@ def mapping_count(conn: psycopg.Connection, user_id: str, role_id: str) -> int:
     return conn.execute(
         "SELECT count(*) FROM user_role_mapping WHERE user_id = %s AND role_id = %s",
         (user_id, role_id),
+    ).fetchone()[0]
+
+
+def receipt_count(conn: psycopg.Connection, operation_id: UUID, user_id: str, role_id: str) -> int:
+    """Observe only receipts bound to this fixture operation and mapping."""
+    return conn.execute(
+        """SELECT count(*) FROM etr07_effect_receipt
+           WHERE operation_id = %s AND user_id = %s AND role_id = %s""",
+        (operation_id, user_id, role_id),
     ).fetchone()[0]
 
 
@@ -177,10 +194,13 @@ def run() -> None:
             created = client.post(f"{root}/users", json={"username": order, "enabled": True}).raise_for_status()
             user_id = created.headers["Location"].rsplit("/", 1)[-1]
             endpoint = f"{root}/users/{user_id}/role-mappings/clients/{client_id}"
+            operation_id = uuid4()
             observer.execute(
-                "INSERT INTO etr07_order_fixture (user_id, role_id) VALUES (%s, %s)", (user_id, role_id),
+                "INSERT INTO etr07_order_fixture (user_id, role_id, operation_id) VALUES (%s, %s, %s)",
+                (user_id, role_id, operation_id),
             )
             assert mapping_count(observer, user_id, role_id) == 0
+            assert receipt_count(observer, operation_id, user_id, role_id) == 0
             if order == "revocation_first":
                 control.execute(
                     "UPDATE etr07_order_fixture SET revoked = true WHERE user_id = %s AND role_id = %s",
@@ -210,13 +230,19 @@ def run() -> None:
                 attempts = send_with_response_loss(client, endpoint, role)
                 revoke(revoker, user_id, role_id)
                 with psycopg.connect(dsn) as reader:
-                    reader.execute("SET TRANSACTION READ ONLY")
+                    reader.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
                     assert reader.execute("SHOW transaction_read_only").fetchone() == ("on",)
                     observed = mapping_count(reader, user_id, role_id)
-                assert observed == 1
+                    receipts = receipt_count(reader, operation_id, user_id, role_id)
+                    assert receipt_count(reader, uuid4(), user_id, role_id) == 0
+                    assert receipt_count(reader, operation_id, str(uuid4()), role_id) == 0
+                    assert receipt_count(reader, operation_id, user_id, str(uuid4())) == 0
+                assert observed == receipts == 1
                 evidence[order] = {
                     "initial_observation": "UNKNOWN",
                     "committed_role_mappings": observed,
+                    "committed_effect_receipts": receipts,
+                    "receipt_identity_mismatches_rejected": True,
                     "reconciliation_read_only": True,
                     "role_assignment_requests": attempts,
                 }
@@ -228,6 +254,7 @@ def run() -> None:
                     blocker_pid = control.info.backend_pid
                     provider_pid = wait_for_blocker(observer, blocker_pid)
                     assert mapping_count(observer, user_id, role_id) == 0
+                    assert receipt_count(observer, operation_id, user_id, role_id) == 0
                     terminate_fixture_backend(observer, provider_pid, blocker_pid)
                     revoke(revoker, user_id, role_id)
                 finally:
@@ -238,13 +265,20 @@ def run() -> None:
                     pass
                 expected = 0
             observed = mapping_count(observer, user_id, role_id)
-            assert observed == expected
+            receipts = receipt_count(observer, operation_id, user_id, role_id)
+            assert observed == receipts == expected
             assert observer.execute(
                 "SELECT revoked FROM etr07_order_fixture WHERE user_id = %s AND role_id = %s", (user_id, role_id),
             ).fetchone() == (True,)
-            evidence[order] = {"postgres_lock_observed": True, "committed_role_mappings": observed}
+            evidence[order] = {
+                "postgres_lock_observed": True,
+                "committed_role_mappings": observed,
+                "committed_effect_receipts": receipts,
+            }
             if order in loss_gates:
                 evidence[order]["original_backend_terminated"] = True
+
+        assert observer.execute("SELECT count(*) FROM etr07_effect_receipt").fetchone() == (2,)
 
     Path(os.environ["ETR07_EVIDENCE_PATH"]).write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
 
