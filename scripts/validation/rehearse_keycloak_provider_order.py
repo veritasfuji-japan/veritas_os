@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import time
+from tempfile import TemporaryDirectory
 from uuid import UUID, uuid4
 
 import httpx
@@ -12,7 +13,9 @@ import psycopg
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from psycopg.conninfo import conninfo_to_dict
 
+from keycloak_rehearsal_native_grant import verify_fixture_grant
 from verify_keycloak_fixture_receipt import ReceiptContext, receipt_statement
+from veritas_os.policy.keycloak_role_grant_binding import KeycloakRoleGrantTarget
 
 _ORIGIN = "http://127.0.0.1:18080"
 _BEFORE_INSERT_GATE = 962071
@@ -23,12 +26,16 @@ CREATE TABLE etr07_order_fixture (
     role_id varchar(36) NOT NULL,
     revoked boolean NOT NULL DEFAULT false,
     operation_id uuid NOT NULL UNIQUE,
+    authorization_id text,
+    authorization_hash text,
     PRIMARY KEY (user_id, role_id)
 );
 CREATE TABLE etr07_effect_receipt (
     operation_id uuid PRIMARY KEY,
     user_id varchar(36) NOT NULL,
     role_id varchar(36) NOT NULL,
+    authorization_id text,
+    authorization_hash text,
     UNIQUE (user_id, role_id)
 );
 CREATE FUNCTION etr07_check_role_insert() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -53,8 +60,8 @@ CREATE TRIGGER etr07_role_insert BEFORE INSERT ON user_role_mapping
     FOR EACH ROW EXECUTE FUNCTION etr07_check_role_insert();
 CREATE FUNCTION etr07_record_effect_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-    INSERT INTO etr07_effect_receipt (operation_id, user_id, role_id)
-        SELECT operation_id, user_id, role_id FROM etr07_order_fixture
+    INSERT INTO etr07_effect_receipt (operation_id, user_id, role_id, authorization_id, authorization_hash)
+        SELECT operation_id, user_id, role_id, authorization_id, authorization_hash FROM etr07_order_fixture
         WHERE user_id = NEW.user_id AND role_id = NEW.role_id;
     IF FOUND THEN
         -- Pause only after both rows exist in this uncommitted transaction.
@@ -132,7 +139,7 @@ class FixtureResponseLost(httpx.ReadError):
     """A successful provider response withheld from the rehearsal caller."""
 
 
-def send_with_response_loss(client: httpx.Client, endpoint: str, role: dict) -> int:
+def send_with_response_loss(client: httpx.Client, endpoint: str, body: bytes) -> int:
     """Send the real request once and withhold its response at the caller boundary."""
     sent = 0
     with httpx.HTTPTransport(retries=0) as wire:
@@ -149,7 +156,7 @@ def send_with_response_loss(client: httpx.Client, endpoint: str, role: dict) -> 
 
         with httpx.Client(transport=httpx.MockTransport(withhold_response), base_url=_ORIGIN, timeout=25) as caller:
             try:
-                caller.post(endpoint, headers=client.headers, json=[role])
+                caller.post(endpoint, headers={**client.headers, "Content-Type": "application/json"}, content=body)
             except FixtureResponseLost:
                 if sent != 1:
                     raise AssertionError("expected exactly one role assignment request") from None
@@ -166,6 +173,7 @@ def run() -> None:
     ) or "hostaddr" in config or os.environ.get("PGHOSTADDR"):
         raise ValueError("rehearsal requires the loopback Keycloak fixture database")
     realm = f"etr07-{uuid4().hex}"
+    realm_id = str(uuid4())
     with (
         httpx.Client(base_url=_ORIGIN, timeout=25, trust_env=False) as client,
         psycopg.connect(dsn, autocommit=True) as observer,
@@ -178,7 +186,7 @@ def run() -> None:
             "password": os.environ["KC_BOOTSTRAP_ADMIN_PASSWORD"],
         }).raise_for_status().json()["access_token"]
         client.headers["Authorization"] = f"Bearer {token}"
-        client.post("/admin/realms", json={"realm": realm, "enabled": True}).raise_for_status()
+        client.post("/admin/realms", json={"id": realm_id, "realm": realm, "enabled": True}).raise_for_status()
         root = f"/admin/realms/{realm}"
         client.post(f"{root}/clients", json={"clientId": "etr07-client", "enabled": True}).raise_for_status()
         client_id = client.get(f"{root}/clients", params={"clientId": "etr07-client"}).raise_for_status().json()[0]["id"]
@@ -230,20 +238,42 @@ def run() -> None:
                 revocation.result(timeout=15)
                 expected = 1
             elif order == "post_commit_response_loss":
-                attempts = send_with_response_loss(client, endpoint, role)
+                target = KeycloakRoleGrantTarget(
+                    origin="https://keycloak.example.invalid",
+                    realm_name=realm, realm_id=realm_id, user_id=user_id, client_id=client_id,
+                    role_id=role_id, role_name=role["name"],
+                )
+                with TemporaryDirectory() as capture:
+                    authorization, binding = verify_fixture_grant(Path(capture), target)
+                assert binding.endpoint_url == target.origin + endpoint
+                observer.execute(
+                    """UPDATE etr07_order_fixture SET authorization_id = %s, authorization_hash = %s
+                       WHERE operation_id = %s""",
+                    (authorization.authorization_id, authorization.authorization_hash, operation_id),
+                )
+                attempts = send_with_response_loss(client, endpoint, binding.body)
                 revoke(revoker, user_id, role_id)
                 with psycopg.connect(dsn) as reader:
                     reader.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
                     assert reader.execute("SHOW transaction_read_only").fetchone() == ("on",)
                     observed = mapping_count(reader, user_id, role_id)
                     receipts = receipt_count(reader, operation_id, user_id, role_id)
+                    receipt_authorization = reader.execute(
+                        """SELECT authorization_id, authorization_hash FROM etr07_effect_receipt
+                           WHERE operation_id = %s AND user_id = %s AND role_id = %s""",
+                        (operation_id, user_id, role_id),
+                    ).fetchone()
+                    assert receipt_authorization == (authorization.authorization_id, authorization.authorization_hash)
                     assert receipt_count(reader, uuid4(), user_id, role_id) == 0
                     assert receipt_count(reader, operation_id, str(uuid4()), role_id) == 0
                     assert receipt_count(reader, operation_id, user_id, str(uuid4())) == 0
                 assert observed == receipts == 1
                 custody = Path(os.environ["ETR07_CUSTODY_DIR"])
                 custody.mkdir()
-                context = ReceiptContext(os.environ["GITHUB_SHA"], str(operation_id), user_id, role_id)
+                context = ReceiptContext(
+                    os.environ["GITHUB_SHA"], str(operation_id), user_id, role_id,
+                    authorization.authorization_id, authorization.authorization_hash,
+                )
                 signing_key = Ed25519PrivateKey.generate()
                 statement = receipt_statement(context)
                 (custody / "receipt.json").write_bytes(statement)
@@ -255,6 +285,8 @@ def run() -> None:
                     "committed_role_mappings": observed,
                     "committed_effect_receipts": receipts,
                     "receipt_identity_mismatches_rejected": True,
+                    "native_target_substitution_rejected_before_send": True,
+                    "native_authorization_receipt_match": True,
                     "reconciliation_read_only": True,
                     "role_assignment_requests": attempts,
                 }
