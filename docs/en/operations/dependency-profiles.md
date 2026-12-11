@@ -33,7 +33,6 @@ keeping full backward compatibility via the `[full]` extra.
 | uvicorn | 0.30.3 | ASGI server |
 | pydantic | 2.8.2 | Data validation / schemas |
 | python-dotenv | 1.2.2 | `.env` file loading |
-| orjson | 3.11.6 | Fast JSON serialization |
 | PyYAML | 6.0.1 | Policy YAML parsing |
 | jinja2 | 3.1.6 | Template support (FastAPI transitive) |
 | openai | 1.51.0 | Primary LLM provider SDK |

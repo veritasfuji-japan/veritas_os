@@ -45,7 +45,6 @@ EXPECTED_CORE = {
     "uvicorn",
     "pydantic",
     "python-dotenv",
-    "orjson",
     "pyyaml",
     "openai",
     "httpx",
