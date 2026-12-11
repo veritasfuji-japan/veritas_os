@@ -9,7 +9,10 @@ from uuid import UUID, uuid4
 
 import httpx
 import psycopg
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from psycopg.conninfo import conninfo_to_dict
+
+from verify_keycloak_fixture_receipt import ReceiptContext, receipt_statement
 
 _ORIGIN = "http://127.0.0.1:18080"
 _BEFORE_INSERT_GATE = 962071
@@ -238,6 +241,15 @@ def run() -> None:
                     assert receipt_count(reader, operation_id, str(uuid4()), role_id) == 0
                     assert receipt_count(reader, operation_id, user_id, str(uuid4())) == 0
                 assert observed == receipts == 1
+                custody = Path(os.environ["ETR07_CUSTODY_DIR"])
+                custody.mkdir()
+                context = ReceiptContext(os.environ["GITHUB_SHA"], str(operation_id), user_id, role_id)
+                signing_key = Ed25519PrivateKey.generate()
+                statement = receipt_statement(context)
+                (custody / "receipt.json").write_bytes(statement)
+                (custody / "receipt.sig").write_bytes(signing_key.sign(statement))
+                (custody / "expected.json").write_text(json.dumps(context._asdict()), encoding="utf-8")
+                (custody / "public-key.bin").write_bytes(signing_key.public_key().public_bytes_raw())
                 evidence[order] = {
                     "initial_observation": "UNKNOWN",
                     "committed_role_mappings": observed,
