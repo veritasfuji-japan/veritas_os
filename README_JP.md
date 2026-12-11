@@ -10,6 +10,7 @@
 [![DOI（日本語論文）](https://img.shields.io/badge/DOI%20(JP)-10.5281%2Fzenodo.17838456-0E76A8?logo=doi&logoColor=white)](https://doi.org/10.5281/zenodo.17838456)
 [![DOI（Execution Governance論文）](https://img.shields.io/badge/DOI%20(Execution%20Governance)-10.5281%2Fzenodo.22844531-0E76A8?logo=doi&logoColor=white)](https://doi.org/10.5281/zenodo.22844531)
 [![Zenodo Record 22844531](https://img.shields.io/badge/Zenodo-22844531-1682D4?logo=zenodo&logoColor=white)](https://zenodo.org/records/22844531)
+[![DOI (Bounded Execution Governance)](https://img.shields.io/badge/DOI%20(Bounded%20Execution%20Governance)-10.5281%2Fzenodo.25096991-0E76A8?logo=doi&logoColor=white)](https://doi.org/10.5281/zenodo.25096991)
 [![Python](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 [![Next.js](https://img.shields.io/badge/Next.js-16-black.svg)](https://nextjs.org/)
 [![License](https://img.shields.io/badge/license-Multi--license%20(Core%20Proprietary%20%2B%20MIT)-purple.svg)](LICENSE)
@@ -26,7 +27,8 @@
 **[Reviewer Entry Point](docs/REVIEWER_ENTRYPOINT.md)** ·
 **[Implementation Matrix](docs/en/validation/current-implementation-matrix.md)** ·
 **[Technical Proof Pack](docs/ja/validation/technical-proof-pack.md)** ·
-**[Execution Governance Paper](https://zenodo.org/records/22844531)**
+**[Execution Governance Paper](https://zenodo.org/records/22844531)** ·
+**[Bounded Execution Governance Paper](https://doi.org/10.5281/zenodo.25096991)**
 
 </div>
 
@@ -1084,6 +1086,17 @@ Execution Governance 論文の主なテーマ:
 - reconciliation-capability gating
 - read-only の Reconciliation
 - controlled reproducible evidence
+
+
+### Bounded execution governance（第3研究論文）
+
+**VERITAS OS: Bounded Execution Governance for AI Agents — An Evidence-Driven Architecture for Authority, External Effects, and Trust-Safe Recovery**
+
+- [DOI: 10.5281/zenodo.25096991](https://doi.org/10.5281/zenodo.25096991) — 技術プレプリント v1.0、2026-12-12
+- 研究基準: [`ea7fa67116aebd6b38b541a1b37f039230e29648`](https://github.com/veritasfuji-japan/veritas_os/tree/ea7fa67116aebd6b38b541a1b37f039230e29648)（2026-12-11）
+- 日英論文・保証仕様書・研究概要、G01–G18 の適用条件と反証条件、CI 原本11件と追加4件の結果抜粋、完全性検証ツールを収録。
+
+検証範囲は報告済みの局所的・プロファイル固有の性質に限られます。18項目すべての保証成立、全体の合成保証、普遍的な exactly-once、独立実験再現、本番認証を主張するものではありません。G19 は将来研究です。論文公開は Core のライセンスを変更しません。
 
 ---
 
