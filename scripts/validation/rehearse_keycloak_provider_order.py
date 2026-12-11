@@ -14,6 +14,7 @@ import psycopg
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict
+from psycopg.errors import InsufficientPrivilege
 
 from keycloak_rehearsal_native_grant import verify_fixture_grant
 from verify_keycloak_fixture_receipt import ReceiptContext, receipt_statement
@@ -55,7 +56,8 @@ CREATE TABLE etr07_effect_receipt (
     authorization_hash text,
     UNIQUE (user_id, role_id)
 );
-CREATE FUNCTION etr07_check_role_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION etr07_check_role_insert() RETURNS trigger LANGUAGE plpgsql
+    SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
     admission etr07_order_fixture%ROWTYPE;
     pin etr07_native_provider_pin%ROWTYPE;
@@ -102,7 +104,8 @@ END;
 $$;
 CREATE TRIGGER etr07_role_insert BEFORE INSERT ON user_role_mapping
     FOR EACH ROW EXECUTE FUNCTION etr07_check_role_insert();
-CREATE FUNCTION etr07_record_effect_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION etr07_record_effect_receipt() RETURNS trigger LANGUAGE plpgsql
+    SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
 BEGIN
     INSERT INTO etr07_effect_receipt (operation_id, user_id, role_id, authorization_id, authorization_hash)
         SELECT operation_id, user_id, role_id, authorization_id, authorization_hash FROM etr07_order_fixture
@@ -116,7 +119,49 @@ END;
 $$;
 CREATE TRIGGER etr07_after_role_insert AFTER INSERT ON user_role_mapping
     FOR EACH ROW EXECUTE FUNCTION etr07_record_effect_receipt();
+-- Prevent the runtime role from altering the trigger on the real mapping table.
+ALTER TABLE public.user_role_mapping OWNER TO keycloak_fixture;
+GRANT SELECT, INSERT, DELETE ON public.user_role_mapping TO keycloak_runtime;
+REVOKE CREATE ON SCHEMA public FROM keycloak_runtime;
+REVOKE ALL ON FUNCTION public.etr07_check_role_insert() FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.etr07_record_effect_receipt() FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.etr07_verify_provider_signature(text, bytea, text, text, text, text, text) FROM PUBLIC;
 """
+
+
+def check_runtime_trust_permissions(
+    conn: psycopg.Connection, operation_id: UUID, user_id: str, role_id: str,
+) -> None:
+    """Prove that the effective Keycloak role cannot mutate its trust configuration."""
+    pin_query = """
+        SELECT public_key, endpoint, reference FROM public.etr07_native_provider_pin WHERE operation_id = %s
+    """
+    pinned = conn.execute(pin_query, (operation_id,)).fetchone()
+    assert pinned is not None
+    cases = (
+        ("UPDATE public.etr07_native_provider_pin SET public_key = %s WHERE operation_id = %s",
+         (bytes(32), operation_id)),
+        ("UPDATE public.etr07_native_provider_pin SET endpoint = %s, reference = %s WHERE operation_id = %s",
+         ("https://untrusted.example.invalid", "untrusted", operation_id)),
+        ("INSERT INTO public.etr07_native_provider_pin (operation_id, public_key, endpoint, reference) "
+         "VALUES (%s, %s, %s, %s)", (uuid4(), *pinned)),
+        ("DELETE FROM public.etr07_native_provider_pin WHERE operation_id = %s", (operation_id,)),
+        ("UPDATE public.etr07_order_fixture SET provider_verify = false WHERE operation_id = %s", (operation_id,)),
+        ("ALTER TABLE public.user_role_mapping DISABLE TRIGGER etr07_role_insert", ()),
+    )
+    for query, arguments in cases:
+        try:
+            with conn.transaction():
+                conn.execute("SET LOCAL ROLE keycloak_runtime")
+                assert conn.execute("SELECT current_user").fetchone() == ("keycloak_runtime",)
+                conn.execute(query, arguments)
+                raise AssertionError("runtime role unexpectedly changed protected provider configuration")
+        except InsufficientPrivilege:
+            continue
+    assert conn.execute(pin_query, (operation_id,)).fetchone() == pinned
+    assert mapping_count(conn, user_id, role_id) == 0
+    assert receipt_count(conn, operation_id, user_id, role_id) == 0
+    assert read_consumption(conn, operation_id) is None
 
 
 def install_provider_verifier(conn: psycopg.Connection) -> None:
@@ -196,7 +241,7 @@ def terminate_fixture_backend(conn: psycopg.Connection, provider_pid: int, block
     result = conn.execute(
         """SELECT pg_terminate_backend(pid, 5000)
            FROM pg_stat_activity
-           WHERE pid = %s AND datname = current_database() AND usename = current_user
+           WHERE pid = %s AND datname = current_database() AND usename = 'keycloak_runtime'
              AND application_name = 'etr07-keycloak-fixture'
              AND %s = ANY(pg_blocking_pids(pid))""",
         (provider_pid, blocker_pid),
@@ -277,8 +322,12 @@ def run() -> None:
             "different_signed_target": "BINDING_MISMATCH",
             "expired_native_signature": "OUTSIDE_WINDOW",
         }
-        native_cases = ("session_loss_after_insert", "post_commit_response_loss", *signature_denials)
-        denial_cases = ("missing_native_admission", "duplicate_native_admission", *signature_denials)
+        native_cases = (
+            "session_loss_after_insert", "post_commit_response_loss", "missing_provider_pin", *signature_denials,
+        )
+        denial_cases = (
+            "missing_native_admission", "duplicate_native_admission", "missing_provider_pin", *signature_denials,
+        )
         committed_authorization: NativeBindAuthorizationArtifact | None = None
         for order in ("revocation_first", "mutation_first", *loss_gates, "post_commit_response_loss", *denial_cases):
             created = client.post(f"{root}/users", json={"username": order, "enabled": True}).raise_for_status()
@@ -309,11 +358,12 @@ def run() -> None:
                 if order == "tampered_native_signature":
                     signature = artifact["authorization_signature"]
                     artifact["authorization_signature"] = ("A" if signature[0] != "A" else "B") + signature[1:]
-                observer.execute(
-                    """INSERT INTO etr07_native_provider_pin (operation_id, public_key, endpoint, reference)
-                       VALUES (%s, %s, %s, %s)""",
-                    (operation_id, pinned_key, expected_endpoint, binding.reference),
-                )
+                if order != "missing_provider_pin":
+                    observer.execute(
+                        """INSERT INTO etr07_native_provider_pin (operation_id, public_key, endpoint, reference)
+                           VALUES (%s, %s, %s, %s)""",
+                        (operation_id, pinned_key, expected_endpoint, binding.reference),
+                    )
                 artifact_json = json.dumps(artifact)
                 observer.execute(
                     """UPDATE etr07_order_fixture
@@ -386,6 +436,7 @@ def run() -> None:
                 expected = 1
             elif order == "post_commit_response_loss":
                 assert authorization is not None
+                check_runtime_trust_permissions(observer, operation_id, user_id, role_id)
                 attempts = send_with_response_loss(client, endpoint, binding.body)
                 revoke(revoker, user_id, role_id)
                 with psycopg.connect(dsn) as reader:
@@ -425,6 +476,7 @@ def run() -> None:
                     "native_target_substitution_rejected_before_send": True,
                     "native_authorization_receipt_match": True,
                     "provider_signature_verified_before_consumption": True,
+                    "runtime_trust_mutations_rejected": True,
                     "committed_native_consumptions": 1,
                     "reconciliation_read_only": True,
                     "role_assignment_requests": attempts,

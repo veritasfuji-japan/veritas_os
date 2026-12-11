@@ -148,3 +148,29 @@ PostgreSQL instance. The stock Keycloak HTTP endpoint and production deployment
 remain unchanged. The fixture trusts the operator that provisions the public
 key and request pins. Full provider-side reconstruction of VERITAS issuance
 evidence and production protection for pin provisioning remain separate work.
+
+## Fixture trust administration boundary (ETR-07J)
+
+The disposable Keycloak process connects as a runtime principal distinct
+from the PostgreSQL fixture owner. The owner installs the provider verifier,
+writes the public-key and request pins, and owns the mapping-table trigger.
+After Keycloak initializes its schema, the fixture transfers ownership of the
+mapping table and revokes runtime schema creation. The runtime keeps the
+mapping data privileges needed by the rehearsal. The trigger runs with
+owner privileges and a fixed search path.
+
+The rehearsal explicitly assumes the runtime role and checks that it cannot
+replace the public key or expected request, insert or delete pins, turn off
+verification for an operation, or disable the mapping trigger. The pinned
+values remain byte-for-byte unchanged and no mapping, consumption or receipt
+is written by these operations.
+
+A separate HTTP case presents an otherwise valid signed authorization without
+the provider pin and requires zero committed rows. The successful signed
+case still commits one consumption, mapping and receipt on the same
+transaction and reconciles without resending.
+
+This rehearsal exercises the privileges on the disposable PostgreSQL fixture.
+It does not provision production signing keys or protect every Keycloak
+administrative path. The fixture owner can still administer trust and schema
+and remains trusted.
