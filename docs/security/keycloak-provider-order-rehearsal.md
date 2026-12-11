@@ -63,3 +63,22 @@ loss of the PostgreSQL commit acknowledgement, actual HTTP interruption, and
 other mutation paths require separate validation. No deployable Keycloak
 profile changes. Keep [strict provider admission](strict-provider-admission.md)
 closed until its full evidence requirements are met.
+
+## Offline receipt verification (ETR-07F)
+
+After observing one matching committed role mapping and receipt in a read-only
+snapshot, the fixture exports a signed statement to a directory outside the
+database. The Ed25519 statement binds the tested commit, operation ID, user and
+role. An ephemeral key signs the fixture observation. Its public key and the
+expected operation context are supplied to the verifier as separate inputs.
+
+CI stops the disposable PostgreSQL container before running the verifier in a
+separate process. The verifier checks the saved signature and exact context.
+It also rejects a modified statement, a substituted public key and a different
+operation ID. The private key is never exported. The archive contains the
+public fixture inputs and the verification result.
+
+This demonstrates verification of previously exported evidence while the
+provider database is offline. Both signing and verification happen on the same
+CI runner. Production key custody, independently provisioned pins, cross-host
+storage and receipt export during an outage require separate work.

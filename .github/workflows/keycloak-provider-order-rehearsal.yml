@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/keycloak-provider-order-rehearsal.yml'
       - 'scripts/validation/rehearse_keycloak_provider_order.py'
+      - 'scripts/validation/verify_keycloak_fixture_receipt.py'
   workflow_dispatch:
 
 permissions:
@@ -34,7 +35,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install rehearsal dependencies
-        run: python -m pip install 'psycopg[binary]==3.2.9' 'httpx==0.28.1'
+        run: python -m pip install 'psycopg[binary]==3.2.9' 'httpx==0.28.1' 'cryptography==50.0.0'
       - name: Start disposable PostgreSQL-backed Keycloak
         run: |
           set -euo pipefail
@@ -58,12 +59,24 @@ jobs:
         env:
           ETR07_FIXTURE_DSN: postgresql://keycloak_fixture:keycloak_fixture@127.0.0.1:5432/keycloak_fixture
           ETR07_EVIDENCE_PATH: ${{ runner.temp }}/keycloak-provider-order.json
+          ETR07_CUSTODY_DIR: ${{ runner.temp }}/keycloak-receipt-custody
         run: python scripts/validation/rehearse_keycloak_provider_order.py
+      - name: Verify exported receipt with the provider database stopped
+        env:
+          POSTGRES_CONTAINER_ID: ${{ job.services.postgres.id }}
+          ETR07_CUSTODY_DIR: ${{ runner.temp }}/keycloak-receipt-custody
+        run: |
+          set -euo pipefail
+          docker stop "$POSTGRES_CONTAINER_ID"
+          test "$(docker inspect --format '{{.State.Running}}' "$POSTGRES_CONTAINER_ID")" = false
+          python scripts/validation/verify_keycloak_fixture_receipt.py
       - name: Show Keycloak diagnostics on failure
         if: failure()
         run: docker logs etr07-keycloak
       - uses: actions/upload-artifact@v4
         with:
           name: keycloak-provider-order-${{ github.sha }}
-          path: ${{ runner.temp }}/keycloak-provider-order.json
+          path: |
+            ${{ runner.temp }}/keycloak-provider-order.json
+            ${{ runner.temp }}/keycloak-receipt-custody/
           if-no-files-found: error
