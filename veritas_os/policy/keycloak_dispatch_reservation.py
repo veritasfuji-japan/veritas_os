@@ -22,6 +22,7 @@ from veritas_os.policy.keycloak_role_grant_binding import (
     KeycloakLabDeployment,
     KeycloakRoleGrantBinding,
     KeycloakRoleGrantTarget,
+    require_supported_revocation_order,
     verify_keycloak_role_grant_binding,
 )
 from veritas_os.policy.live_adapter_bind_authorization_contracts import (
@@ -136,6 +137,7 @@ async def reserve_keycloak_dispatch(
             or deployment.digest() != deployment_policy_digest
         ):
             raise BindEffectStateError("KGR_DEPLOYMENT_MISMATCH")
+        require_supported_revocation_order(deployment)
         if deployment.issuer_trust_pin is not None:
             trust_inputs = require_pinned_issuer_trust(
                 trust_inputs, expected_digest=deployment.issuer_trust_pin,
