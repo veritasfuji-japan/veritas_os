@@ -54,7 +54,7 @@ async def observe_recovery_effect_ledger(pin: EffectLedgerPin | None) -> EffectL
     if type(pin) is not EffectLedgerPin:
         return EffectLedgerObservation("REFUSED", "PFR_RECOVERY_LEDGER_PIN_REQUIRED")
     try:
-        from psycopg import Error
+        from psycopg.errors import Error
     except ImportError:
         return EffectLedgerObservation("UNKNOWN", "PFR_RECOVERY_LEDGER_UNAVAILABLE")
 
