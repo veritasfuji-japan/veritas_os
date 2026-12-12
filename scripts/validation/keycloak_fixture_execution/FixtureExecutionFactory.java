@@ -21,6 +21,7 @@ import org.keycloak.models.KeycloakSessionFactory;
 import org.keycloak.services.managers.AppAuthManager;
 import org.keycloak.services.resource.RealmResourceProvider;
 import org.keycloak.services.resource.RealmResourceProviderFactory;
+import org.keycloak.services.util.MtlsHoKTokenUtil;
 import org.keycloak.Config;
 
 /** Disposable, opt-in endpoint for the signed role-grant rehearsal. */
@@ -96,6 +97,15 @@ public final class FixtureExecutionFactory implements RealmResourceProviderFacto
                 || !caller.client().isServiceAccountsEnabled()
                 || !caller.client().getId().equals(caller.user().getServiceAccountClientLink())) {
                 return rejection(Response.Status.FORBIDDEN);
+            }
+
+            var confirmation = caller.token().getConfirmation();
+            if (confirmation == null || confirmation.getCertThumbprint() == null
+                || !MtlsHoKTokenUtil.verifyTokenBindingWithClientCertificate(
+                    caller.token(), session.getContext().getHttpRequest(), session)) {
+                return Response.status(Response.Status.UNAUTHORIZED)
+                    .header(HttpHeaders.WWW_AUTHENTICATE, "Bearer error=\"invalid_token\"")
+                    .build();
             }
 
             if (body == null) {
