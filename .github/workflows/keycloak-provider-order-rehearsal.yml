@@ -131,6 +131,7 @@ jobs:
           trusted = issue("client-ca", expires=now + day)
           untrusted = issue("other-client-ca", expires=now + day)
           issue("client", ca=trusted, expires=now + day)
+          issue("alternate-client", ca=trusted, expires=now + day)
           issue("expired-client", ca=trusted, expires=now - day)
           issue("untrusted-client", ca=untrusted, expires=now + day)
           PYTHON

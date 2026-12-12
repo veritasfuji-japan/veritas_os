@@ -26,6 +26,7 @@ from verify_keycloak_fixture_receipt import ReceiptContext, receipt_statement
 from veritas_os.policy.keycloak_role_grant_binding import KeycloakRoleGrantTarget
 from veritas_os.policy.native_bind_authorization import NativeBindAuthorizationArtifact
 
+_CERTIFICATE_BOUND_TOKENS = "tls.client.certificate.bound.access.tokens"
 _ORIGIN = "https://keycloak.example.invalid:18443"
 _BEFORE_INSERT_GATE = 962071
 _AFTER_INSERT_GATE = 962072
@@ -380,7 +381,7 @@ def provision_execution_clients(admin: httpx.Client, root: str) -> dict[str, str
             "serviceAccountsEnabled": True,
             "standardFlowEnabled": False,
             "directAccessGrantsEnabled": False,
-            "attributes": {"access.token.lifespan": "12"},
+            "attributes": {"access.token.lifespan": "12", _CERTIFICATE_BOUND_TOKENS: "true"},
         }).raise_for_status()
         client_id = created_client.headers["Location"].rsplit("/", 1)[-1]
         admin.put(f"{root}/clients/{client_id}/optional-client-scopes/{scope_id}").raise_for_status()
@@ -402,6 +403,23 @@ def service_headers(
         "Authorization": f"Bearer {token['access_token']}",
         "Content-Type": "application/json",
     }, token["expires_in"]
+
+
+def unbound_service_headers(
+    admin: httpx.Client, oauth: httpx.Client, root: str, realm: str, client_id: str, secret: str,
+) -> dict[str, str]:
+    """Issue one unbound token for the same service account as a negative control."""
+    clients = admin.get(f"{root}/clients", params={"clientId": client_id}).raise_for_status().json()
+    assert len(clients) == 1 and clients[0]["clientId"] == client_id
+    path = f"{root}/clients/{clients[0]['id']}"
+    attributes = admin.get(path).raise_for_status().json()["attributes"]
+    assert attributes[_CERTIFICATE_BOUND_TOKENS] == "true"
+    admin.put(path, json={"attributes": {**attributes, _CERTIFICATE_BOUND_TOKENS: "false"}}).raise_for_status()
+    try:
+        headers, _ = service_headers(oauth, realm, client_id, secret)
+        return headers
+    finally:
+        admin.put(path, json={"attributes": attributes}).raise_for_status()
 
 
 def admin_auth_hook(oauth: httpx.Client, password: str) -> Callable[[httpx.Request], None]:
@@ -649,7 +667,18 @@ def run() -> None:
                     denied = oauth.post(dedicated, content=signed_body, headers=rejected_headers)
                     assert denied.status_code == 403
                     assert denied.headers["content-type"].split(";", 1)[0] == "text/plain"
+                unbound_headers = unbound_service_headers(client, oauth, root, realm, executor_client, executor_secret)
+                denied = oauth.post(dedicated, headers=unbound_headers, content=signed_body)
+                assert denied.status_code == 401
+                assert denied.headers["www-authenticate"] == 'Bearer error="invalid_token"'
+
+                alternate_tls = ssl.create_default_context(cafile=tls_dir / "ca.pem")
+                alternate_tls.load_cert_chain(tls_dir / "alternate-client.pem", tls_dir / "alternate-client.key")
                 execution_headers, _ = service_headers(oauth, realm, executor_client, executor_secret)
+                with fixture_client(_ORIGIN, alternate_tls) as alternate:
+                    denied = alternate.post(dedicated, headers=execution_headers, content=signed_body)
+                    assert denied.status_code == 401
+                    assert denied.headers["www-authenticate"] == 'Bearer error="invalid_token"'
                 assert oauth.post(dedicated, headers=execution_headers, content=b"").status_code == 400
                 untrusted_artifact = {**artifact, "authorization_signature": "A" * 88}
                 assert 400 <= oauth.post(dedicated, headers=execution_headers, json=untrusted_artifact).status_code < 600
@@ -662,6 +691,8 @@ def run() -> None:
                 assert mapping_count(observer, user_id, role_id) == 0
                 assert receipt_count(observer, operation_id, user_id, role_id) == 0
                 assert read_consumption(observer, operation_id) is None
+                print("Keycloak rejected unbound tokens and certificate mismatches without provider writes")
+                execution_headers, _ = service_headers(oauth, realm, executor_client, executor_secret)
                 attempts = send_with_response_loss(dedicated, signed_body, execution_headers, tls)
                 revoke(revoker, user_id, role_id)
                 with psycopg.connect(dsn) as reader:
@@ -708,6 +739,7 @@ def run() -> None:
                     "missing_operation_authorization_rejected": True,
                     "plaintext_untrusted_ca_and_wrong_hostname_rejected": True,
                     "missing_untrusted_and_expired_client_certificates_rejected": True,
+                    "unbound_token_and_different_trusted_certificate_rejected": True,
                     "committed_native_consumptions": 1,
                     "reconciliation_read_only": True,
                     "role_assignment_requests": attempts,

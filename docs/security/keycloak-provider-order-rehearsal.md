@@ -258,6 +258,25 @@ request and must leave no new consumption, mapping or receipt.
 
 Keycloak still checks the service account and signed operation authorization.
 Approved requests must retain single-use behavior and read-only
-reconciliation after response loss. Production certificate management and
-binding bearer tokens to individual client certificates require separate
+reconciliation after response loss. Client certificate binding for access
+tokens is verified separately below.
+
+## Certificate-bound execution tokens (ETR-07O)
+
+Keycloak issues certificate-bound access tokens to the disposable service
+accounts. After validating the token and checking the service identity, the
+dedicated endpoint requires the signed RFC 8705 certificate thumbprint to
+match the client certificate from the TLS connection. It returns HTTP 401
+with `invalid_token` for missing or mismatched binding, before reading the
+operation body or changing provider state.
+
+The rehearsal uses the approved service and a signed operation to reject
+an unbound token and a bound token presented over a different valid
+certificate from the same fixture CA. Both must leave zero consumptions,
+role mappings and receipts. The request with the matching certificate
+still passes the independent operation authorization and reconciles one
+committed role grant after response loss without retry.
+
+The rehearsal uses direct TLS termination in disposable Keycloak.
+Production certificate lifecycle and proxy deployments require separate
 validation.
