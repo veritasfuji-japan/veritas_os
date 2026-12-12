@@ -240,3 +240,24 @@ The authorized response-loss case still sends one request over verified
 HTTPS and reconciles the durable records without replaying the operation.
 Production mTLS, certificate provisioning and rotation require separate
 validation.
+
+## Mutual TLS transport (ETR-07N)
+
+The disposable Keycloak listener requires a client certificate issued by a
+per-run client CA. The rehearsal still verifies the server's certificate
+and DNS identity using its separate server CA. Readiness, admin, OAuth
+and dedicated execution requests use the approved fixture client certificate.
+The rehearsal renews the admin token before expiry without retrying admin
+requests. The service-account token expiry test still uses real expiry.
+
+With server verification enabled, the rehearsal first completes a TLS
+handshake with the valid client certificate. It then requires Keycloak to
+reject handshakes with no certificate, a certificate from a different CA,
+and an expired certificate from the trusted CA. These cases send no HTTP
+request and must leave no new consumption, mapping or receipt.
+
+Keycloak still checks the service account and signed operation authorization.
+Approved requests must retain single-use behavior and read-only
+reconciliation after response loss. Production certificate management and
+binding bearer tokens to individual client certificates require separate
+validation.
