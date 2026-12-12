@@ -31,6 +31,7 @@ CREATE TABLE etr07_order_fixture (
     revoked boolean NOT NULL DEFAULT false,
     native_required boolean NOT NULL DEFAULT false,
     provider_verify boolean NOT NULL DEFAULT false,
+    dedicated_endpoint_required boolean NOT NULL DEFAULT false,
     authorization_artifact text,
     operation_id uuid NOT NULL UNIQUE,
     authorization_id text,
@@ -62,12 +63,21 @@ DECLARE
     admission etr07_order_fixture%ROWTYPE;
     pin etr07_native_provider_pin%ROWTYPE;
     verdict text;
+    request_artifact text := NULLIF(current_setting('veritas.fixture_native_authorization', true), '');
 BEGIN
     SELECT * INTO admission
         FROM etr07_order_fixture
         WHERE user_id = NEW.user_id AND role_id = NEW.role_id
         FOR SHARE;
+    IF request_artifact IS NOT NULL AND (NOT FOUND OR NOT admission.dedicated_endpoint_required) THEN
+        RAISE EXCEPTION 'ETR07_FIXTURE_DEDICATED_ADMISSION_REQUIRED' USING ERRCODE = '42501';
+    END IF;
     IF FOUND THEN
+        IF admission.dedicated_endpoint_required AND (
+            request_artifact IS NULL OR NOT admission.native_required OR NOT admission.provider_verify
+        ) THEN
+            RAISE EXCEPTION 'ETR07_FIXTURE_DEDICATED_ENDPOINT_REQUIRED' USING ERRCODE = '42501';
+        END IF;
         IF admission.revoked THEN
             RAISE EXCEPTION 'ETR07_FIXTURE_REVOKED' USING ERRCODE = '42501';
         END IF;
@@ -80,11 +90,11 @@ BEGIN
             IF admission.provider_verify THEN
                 SELECT * INTO pin FROM etr07_native_provider_pin
                     WHERE operation_id = admission.operation_id FOR SHARE;
-                IF NOT FOUND OR admission.authorization_artifact IS NULL THEN
+                IF NOT FOUND OR COALESCE(request_artifact, admission.authorization_artifact) IS NULL THEN
                     RAISE EXCEPTION 'ETR07_FIXTURE_PROVIDER_PIN_REQUIRED' USING ERRCODE = '42501';
                 END IF;
                 verdict := etr07_verify_provider_signature(
-                    admission.authorization_artifact, pin.public_key, admission.authorization_id,
+                    COALESCE(request_artifact, admission.authorization_artifact), pin.public_key, admission.authorization_id,
                     admission.authorization_hash, pin.endpoint, pin.reference, clock_timestamp()::text
                 );
                 IF verdict IS DISTINCT FROM 'VERIFIED' THEN
@@ -254,7 +264,7 @@ class FixtureResponseLost(httpx.ReadError):
     """A successful provider response withheld from the rehearsal caller."""
 
 
-def send_with_response_loss(client: httpx.Client, endpoint: str, body: bytes) -> int:
+def send_with_response_loss(endpoint: str, body: bytes, headers: dict[str, str]) -> int:
     """Send the real request once and withhold its response at the caller boundary."""
     sent = 0
     with httpx.HTTPTransport(retries=0) as wire:
@@ -271,7 +281,7 @@ def send_with_response_loss(client: httpx.Client, endpoint: str, body: bytes) ->
 
         with httpx.Client(transport=httpx.MockTransport(withhold_response), base_url=_ORIGIN, timeout=25) as caller:
             try:
-                caller.post(endpoint, headers={**client.headers, "Content-Type": "application/json"}, content=body)
+                caller.post(endpoint, headers=headers, content=body)
             except FixtureResponseLost:
                 if sent != 1:
                     raise AssertionError("expected exactly one role assignment request") from None
@@ -323,16 +333,26 @@ def run() -> None:
             "expired_native_signature": "OUTSIDE_WINDOW",
         }
         native_cases = (
-            "session_loss_after_insert", "post_commit_response_loss", "missing_provider_pin", *signature_denials,
+            "session_loss_after_insert", "dedicated_concurrent", "post_commit_response_loss",
+            "missing_provider_pin", *signature_denials,
         )
         denial_cases = (
             "missing_native_admission", "duplicate_native_admission", "missing_provider_pin", *signature_denials,
         )
+        dedicated_cases = ("dedicated_concurrent", "post_commit_response_loss", "missing_provider_pin", *signature_denials)
+        execution_headers = {
+            "Content-Type": "application/json",
+            "X-Veritas-Fixture-Token": os.environ["ETR07_FIXTURE_EXECUTION_TOKEN"],
+        }
         committed_authorization: NativeBindAuthorizationArtifact | None = None
-        for order in ("revocation_first", "mutation_first", *loss_gates, "post_commit_response_loss", *denial_cases):
+        for order in (
+            "revocation_first", "mutation_first", *loss_gates,
+            "dedicated_concurrent", "post_commit_response_loss", *denial_cases,
+        ):
             created = client.post(f"{root}/users", json={"username": order, "enabled": True}).raise_for_status()
             user_id = created.headers["Location"].rsplit("/", 1)[-1]
             endpoint = f"{root}/users/{user_id}/role-mappings/clients/{client_id}"
+            dedicated = f"/realms/{realm}/veritas-fixture-execution/users/{user_id}/roles/{role_id}"
             operation_id = uuid4()
             observer.execute(
                 """INSERT INTO etr07_order_fixture (user_id, role_id, operation_id, native_required)
@@ -367,10 +387,12 @@ def run() -> None:
                 artifact_json = json.dumps(artifact)
                 observer.execute(
                     """UPDATE etr07_order_fixture
-                       SET authorization_id = %s, authorization_hash = %s,
-                           authorization_artifact = %s, provider_verify = true
+                       SET authorization_id = %s, authorization_hash = %s, authorization_artifact = %s,
+                           provider_verify = true, dedicated_endpoint_required = %s
                        WHERE operation_id = %s""",
-                    (authorization.authorization_id, authorization.authorization_hash, artifact_json, operation_id),
+                    (authorization.authorization_id, authorization.authorization_hash,
+                     None if order in dedicated_cases else artifact_json,
+                     order in dedicated_cases, operation_id),
                 )
                 if order == "expired_native_signature":
                     valid_until = datetime.fromisoformat(authorization.valid_until)
@@ -396,7 +418,11 @@ def run() -> None:
                         (committed_authorization.authorization_id, committed_authorization.authorization_hash,
                          operation_id),
                     )
-                assert 400 <= client.post(endpoint, json=[role]).status_code < 600
+                if order in dedicated_cases:
+                    rejection = client.post(dedicated, headers=execution_headers, content=artifact_json)
+                else:
+                    rejection = client.post(endpoint, json=[role])
+                assert 400 <= rejection.status_code < 600
                 assert mapping_count(observer, user_id, role_id) == 0
                 assert receipt_count(observer, operation_id, user_id, role_id) == 0
                 assert read_consumption(observer, operation_id) is None
@@ -434,10 +460,47 @@ def run() -> None:
                 assert effect.result(timeout=28).status_code == 204
                 revocation.result(timeout=15)
                 expected = 1
+            elif order == "dedicated_concurrent":
+                assert authorization is not None
+                signed_body = authorization.model_dump_json().encode("utf-8")
+                with httpx.Client(base_url=_ORIGIN, headers=execution_headers, timeout=25, trust_env=False) as executor:
+                    first = pool.submit(executor.post, dedicated, content=signed_body)
+                    second = pool.submit(executor.post, dedicated, content=signed_body)
+                    statuses = [first.result(timeout=28).status_code, second.result(timeout=28).status_code]
+                    assert 204 in statuses
+                    assert all(code == 204 or 400 <= code < 600 for code in statuses)
+                    assert executor.post(dedicated, content=signed_body).status_code == 409
+                assert mapping_count(observer, user_id, role_id) == 1
+                assert receipt_count(observer, operation_id, user_id, role_id) == 1
+                assert read_consumption(observer, operation_id) == (
+                    authorization.authorization_id, authorization.authorization_hash,
+                )
+                evidence[order] = {
+                    "concurrent_response_statuses": statuses,
+                    "replay_rejected": True,
+                    "committed_role_mappings": 1,
+                    "committed_effect_receipts": 1,
+                    "committed_native_consumptions": 1,
+                }
+                continue
             elif order == "post_commit_response_loss":
                 assert authorization is not None
                 check_runtime_trust_permissions(observer, operation_id, user_id, role_id)
-                attempts = send_with_response_loss(client, endpoint, binding.body)
+                signed_body = authorization.model_dump_json().encode("utf-8")
+                # A trusted admin request alone cannot update this protected mapping.
+                assert 400 <= client.post(endpoint, content=binding.body, headers={
+                    "Content-Type": "application/json",
+                }).status_code < 600
+                assert client.post(dedicated, content=signed_body, headers={
+                    "Content-Type": "application/json",
+                }).status_code == 403
+                untrusted_artifact = {**artifact, "authorization_signature": "A" * 88}
+                assert 400 <= client.post(dedicated, headers=execution_headers, json=untrusted_artifact).status_code < 600
+                assert mapping_count(observer, user_id, role_id) == 0
+                assert receipt_count(observer, operation_id, user_id, role_id) == 0
+                assert read_consumption(observer, operation_id) is None
+
+                attempts = send_with_response_loss(dedicated, signed_body, execution_headers)
                 revoke(revoker, user_id, role_id)
                 with psycopg.connect(dsn) as reader:
                     reader.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
@@ -477,6 +540,8 @@ def run() -> None:
                     "native_authorization_receipt_match": True,
                     "provider_signature_verified_before_consumption": True,
                     "runtime_trust_mutations_rejected": True,
+                    "dedicated_execution_endpoint_verified": True,
+                    "stock_admin_and_invalid_endpoint_requests_rejected": True,
                     "committed_native_consumptions": 1,
                     "reconciliation_read_only": True,
                     "role_assignment_requests": attempts,
@@ -516,8 +581,8 @@ def run() -> None:
             if order in loss_gates:
                 evidence[order]["original_backend_terminated"] = True
 
-        assert observer.execute("SELECT count(*) FROM etr07_effect_receipt").fetchone() == (2,)
-        assert observer.execute("SELECT count(*) FROM etr07_native_consumption").fetchone() == (1,)
+        assert observer.execute("SELECT count(*) FROM etr07_effect_receipt").fetchone() == (3,)
+        assert observer.execute("SELECT count(*) FROM etr07_native_consumption").fetchone() == (2,)
 
     Path(os.environ["ETR07_EVIDENCE_PATH"]).write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
 

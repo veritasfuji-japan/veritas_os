@@ -8,6 +8,7 @@ on:
       - 'scripts/validation/verify_keycloak_fixture_receipt.py'
       - 'scripts/validation/keycloak_rehearsal_native_grant.py'
       - 'scripts/validation/keycloak_provider_native_signature.py'
+      - 'scripts/validation/keycloak_fixture_execution/**'
   workflow_dispatch:
 
 permissions:
@@ -47,6 +48,12 @@ jobs:
           python-version: '3.12'
       - name: Install rehearsal dependencies
         run: python -m pip install --retries 5 --timeout 60 -r veritas_os/requirements.txt pytest pytest-asyncio httpx
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Build the disposable Keycloak endpoint
+        run: bash scripts/validation/keycloak_fixture_execution/build.sh "$RUNNER_TEMP/etr07-fixture-execution.jar"
       - name: Start disposable PostgreSQL-backed Keycloak
         env:
           POSTGRES_CONTAINER_ID: ${{ job.services.postgres.id }}
@@ -63,7 +70,12 @@ jobs:
           export KC_BOOTSTRAP_ADMIN_PASSWORD="$(openssl rand -hex 32)"
           echo "::add-mask::$KC_BOOTSTRAP_ADMIN_PASSWORD"
           echo "KC_BOOTSTRAP_ADMIN_PASSWORD=$KC_BOOTSTRAP_ADMIN_PASSWORD" >> "$GITHUB_ENV"
+          export ETR07_FIXTURE_EXECUTION_TOKEN="$(openssl rand -hex 32)"
+          echo "::add-mask::$ETR07_FIXTURE_EXECUTION_TOKEN"
+          echo "ETR07_FIXTURE_EXECUTION_TOKEN=$ETR07_FIXTURE_EXECUTION_TOKEN" >> "$GITHUB_ENV"
           docker run -d --name etr07-keycloak --network host \
+            -v "$RUNNER_TEMP/etr07-fixture-execution.jar:/opt/keycloak/providers/etr07-fixture-execution.jar:ro" \
+            -e ETR07_FIXTURE_EXECUTION_TOKEN \
             -e KC_BOOTSTRAP_ADMIN_PASSWORD -e KC_BOOTSTRAP_ADMIN_USERNAME=fixture-admin \
             -e KC_DB=postgres -e 'KC_DB_URL=jdbc:postgresql://127.0.0.1:5432/keycloak_fixture?ApplicationName=etr07-keycloak-fixture' \
             -e KC_DB_USERNAME=keycloak_runtime -e KC_DB_PASSWORD \
