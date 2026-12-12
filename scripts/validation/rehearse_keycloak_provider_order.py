@@ -469,7 +469,9 @@ def run() -> None:
                     statuses = [first.result(timeout=28).status_code, second.result(timeout=28).status_code]
                     assert 204 in statuses
                     assert all(code == 204 or 400 <= code < 600 for code in statuses)
-                    assert executor.post(dedicated, content=signed_body).status_code == 409
+                    replay = executor.post(dedicated, content=signed_body)
+                    assert replay.status_code == 409
+                    assert replay.headers["content-type"].split(";", 1)[0] == "text/plain"
                 assert mapping_count(observer, user_id, role_id) == 1
                 assert receipt_count(observer, operation_id, user_id, role_id) == 1
                 assert read_consumption(observer, operation_id) == (
@@ -491,9 +493,11 @@ def run() -> None:
                 assert 400 <= client.post(endpoint, content=binding.body, headers={
                     "Content-Type": "application/json",
                 }).status_code < 600
-                assert client.post(dedicated, content=signed_body, headers={
+                unauthenticated = client.post(dedicated, content=signed_body, headers={
                     "Content-Type": "application/json",
-                }).status_code == 403
+                })
+                assert unauthenticated.status_code == 403
+                assert unauthenticated.headers["content-type"].split(";", 1)[0] == "text/plain"
                 untrusted_artifact = {**artifact, "authorization_signature": "A" * 88}
                 assert 400 <= client.post(dedicated, headers=execution_headers, json=untrusted_artifact).status_code < 600
                 assert mapping_count(observer, user_id, role_id) == 0

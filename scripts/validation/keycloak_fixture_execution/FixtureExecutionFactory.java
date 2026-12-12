@@ -60,6 +60,13 @@ public final class FixtureExecutionFactory implements RealmResourceProviderFacto
             this.session = session;
         }
 
+        private static Response rejection(Response.Status status) {
+            return Response.status(status)
+                .type(MediaType.TEXT_PLAIN_TYPE)
+                .entity(status.getReasonPhrase())
+                .build();
+        }
+
         @POST
         @Path("users/{userId}/roles/{roleId}")
         @Consumes(MediaType.APPLICATION_JSON)
@@ -72,17 +79,17 @@ public final class FixtureExecutionFactory implements RealmResourceProviderFacto
             var realm = session.getContext().getRealm();
             var secret = System.getenv("ETR07_FIXTURE_EXECUTION_TOKEN");
             if (secret == null || secret.length() < 64 || realm == null || !realm.getName().startsWith("etr07-")) {
-                return Response.status(Response.Status.NOT_FOUND).build();
+                return rejection(Response.Status.NOT_FOUND);
             }
             if (token == null || !MessageDigest.isEqual(
                 secret.getBytes(StandardCharsets.UTF_8), token.getBytes(StandardCharsets.UTF_8)
             )) {
-                return Response.status(Response.Status.FORBIDDEN).build();
+                return rejection(Response.Status.FORBIDDEN);
             }
 
             byte[] artifact = body.readNBytes(MAX_AUTHORIZATION_BYTES + 1);
             if (artifact.length == 0 || artifact.length > MAX_AUTHORIZATION_BYTES) {
-                return Response.status(Response.Status.BAD_REQUEST).build();
+                return rejection(Response.Status.BAD_REQUEST);
             }
 
             var user = session.users().getUserById(realm, userId.toString());
@@ -90,10 +97,10 @@ public final class FixtureExecutionFactory implements RealmResourceProviderFacto
             var client = realm.getClientByClientId("etr07-client");
             if (user == null || role == null || client == null || !role.isClientRole()
                 || !role.getName().equals("etr07-role") || !role.getContainerId().equals(client.getId())) {
-                return Response.status(Response.Status.NOT_FOUND).build();
+                return rejection(Response.Status.NOT_FOUND);
             }
             if (user.hasDirectRole(role)) {
-                return Response.status(Response.Status.CONFLICT).build();
+                return rejection(Response.Status.CONFLICT);
             }
 
             var database = session.getProvider(JpaConnectionProvider.class).getEntityManager();
