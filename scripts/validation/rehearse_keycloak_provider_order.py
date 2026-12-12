@@ -9,6 +9,7 @@ from pathlib import Path
 from secrets import token_hex
 import socket
 import ssl
+import subprocess
 import time
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
@@ -445,6 +446,12 @@ def admin_auth_hook(oauth: httpx.Client, password: str) -> Callable[[httpx.Reque
     return attach_token
 
 
+def publish_fixture_file(source: Path, destination: Path) -> None:
+    staged = destination.with_suffix(".pending")
+    staged.write_bytes(source.read_bytes())
+    staged.replace(destination)
+
+
 def run() -> None:
     """Exercise ordering and response/session loss in the disposable rehearsal."""
     dsn = os.environ["ETR07_FIXTURE_DSN"]
@@ -683,24 +690,33 @@ def run() -> None:
                     assert alternate.post(dedicated, headers=alternate_headers, content=b"").status_code == 400
                     revocation = tls_dir / "revocation"
                     active_crl = revocation / "active.pem"
-                    pending_crl = revocation / "pending.pem"
-                    revoked_crl = (revocation / "revoked.pem").read_bytes()
-                    pending_crl.write_bytes(revoked_crl)
-                    pending_crl.replace(active_crl)
+                    revoked_crl = revocation / "revoked.pem"
+                    approval = tls_dir / "crl-approval"
+                    approved_pin = approval / "approved.txt"
+                    latest_pin = approval / "revoked.txt"
+                    publish_fixture_file(latest_pin, approved_pin)
+                    for substituted in ("old", "same-number"):
+                        publish_fixture_file(revocation / f"{substituted}.pem", active_crl)
+                        denied = alternate.post(dedicated, headers=alternate_headers, content=signed_body)
+                        assert denied.status_code == 503
+                    publish_fixture_file(revoked_crl, active_crl)
                     denied = alternate.post(dedicated, headers=alternate_headers, content=signed_body)
                     assert denied.status_code == 403
 
                 execution_headers, _ = service_headers(oauth, realm, executor_client, executor_secret)
                 try:
+                    approved_pin.unlink()
+                    assert oauth.post(dedicated, headers=execution_headers, content=signed_body).status_code == 503
+                finally:
+                    publish_fixture_file(latest_pin, approved_pin)
+                try:
                     active_crl.unlink()
                     assert oauth.post(dedicated, headers=execution_headers, content=signed_body).status_code == 503
                     for invalid_crl in ("stale", "invalid-signature"):
-                        pending_crl.write_bytes((revocation / f"{invalid_crl}.pem").read_bytes())
-                        pending_crl.replace(active_crl)
+                        publish_fixture_file(revocation / f"{invalid_crl}.pem", active_crl)
                         assert oauth.post(dedicated, headers=execution_headers, content=signed_body).status_code == 503
                 finally:
-                    pending_crl.write_bytes(revoked_crl)
-                    pending_crl.replace(active_crl)
+                    publish_fixture_file(revoked_crl, active_crl)
 
                 assert oauth.post(dedicated, headers=execution_headers, content=b"").status_code == 400
                 untrusted_artifact = {**artifact, "authorization_signature": "A" * 88}
@@ -716,6 +732,7 @@ def run() -> None:
                 assert read_consumption(observer, operation_id) is None
                 print("Keycloak rejected unbound tokens and certificate mismatches without provider writes")
                 print("Keycloak rejected a revoked certificate and missing, stale or invalid CRLs without writes")
+                print("Keycloak rejected the old CRL, same-number substitution and missing approval without writes")
                 execution_headers, _ = service_headers(oauth, realm, executor_client, executor_secret)
                 attempts = send_with_response_loss(dedicated, signed_body, execution_headers, tls)
                 revoke(revoker, user_id, role_id)
@@ -803,6 +820,42 @@ def run() -> None:
             }
             if order in loss_gates:
                 evidence[order]["original_backend_terminated"] = True
+
+        # Restart with only the distributed CRL rolled back. The independent approval persists.
+        publish_fixture_file(revocation / "old.pem", active_crl)
+        try:
+            subprocess.run(["docker", "restart", "etr07-keycloak"], check=True, timeout=60)
+            with fixture_client(_ORIGIN, alternate_tls) as restarted:
+                discovery = f"/realms/{realm}/.well-known/openid-configuration"
+                deadline = time.monotonic() + 90
+                while True:
+                    try:
+                        if restarted.get(discovery, timeout=2).status_code == 200:
+                            break
+                    except httpx.TransportError:
+                        pass
+                    if time.monotonic() >= deadline:
+                        raise AssertionError("Keycloak did not recover after restart")
+                    time.sleep(1)
+                headers, _ = service_headers(restarted, realm, executor_client, executor_secret)
+                assert restarted.post(dedicated, headers=headers, content=b"").status_code == 503
+                publish_fixture_file(revoked_crl, active_crl)
+                assert restarted.post(dedicated, headers=headers, content=b"").status_code == 403
+        finally:
+            publish_fixture_file(revoked_crl, active_crl)
+
+        assert mapping_count(observer, user_id, role_id) == 0
+        assert read_consumption(observer, operation_id) is None
+        assert receipt_count(observer, operation_id, user_id, role_id) == 0
+        evidence["crl_rollback_after_restart"] = {
+            "independent_approval_preserved": True,
+            "rolled_back_crl_rejected": True,
+            "revoked_certificate_still_rejected": True,
+            "committed_role_mappings": 0,
+            "committed_effect_receipts": 0,
+            "committed_native_consumptions": 0,
+        }
+        print("Keycloak rejected the rolled-back CRL after restart without provider writes")
 
         assert observer.execute("SELECT count(*) FROM etr07_effect_receipt").fetchone() == (3,)
         assert observer.execute("SELECT count(*) FROM etr07_native_consumption").fetchone() == (2,)

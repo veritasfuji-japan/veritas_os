@@ -91,6 +91,7 @@ jobs:
             -extfile "$tls_dir/server.ext" -out "$tls_dir/server.pem"
           python - "$tls_dir" <<'PYTHON'
           from datetime import datetime, timedelta, timezone
+          from hashlib import sha256
           from pathlib import Path
           import sys
 
@@ -149,15 +150,24 @@ jobs:
           current = current.last_update(now - timedelta(minutes=1)).next_update(now + day)
           stale = x509.CertificateRevocationListBuilder().issuer_name(issuer)
           stale = stale.last_update(now - 2 * day).next_update(now - day)
-          for name, crl, key in (
-              ("active", current, signing_key),
-              ("revoked", current.add_revoked_certificate(retired), signing_key),
-              ("stale", stale, signing_key),
-              ("invalid-signature", current, untrusted[1]),
+          approval = directory / "crl-approval"
+          approval.mkdir(mode=0o755)
+          for name, number, crl, key in (
+              ("old", 1, current, signing_key),
+              ("revoked", 2, current.add_revoked_certificate(retired), signing_key),
+              ("same-number", 2, current, signing_key),
+              ("stale", 2, stale, signing_key),
+              ("invalid-signature", 2, current, untrusted[1]),
           ):
-              (revocation / f"{name}.pem").write_bytes(
-                  crl.sign(key, hashes.SHA256()).public_bytes(serialization.Encoding.PEM),
-              )
+              signed = crl.add_extension(x509.CRLNumber(number), critical=False).sign(key, hashes.SHA256())
+              pem = signed.public_bytes(serialization.Encoding.PEM)
+              (revocation / f"{name}.pem").write_bytes(pem)
+              if name in {"old", "revoked"}:
+                  digest = sha256(signed.public_bytes(serialization.Encoding.DER)).hexdigest()
+                  (approval / f"{name}.txt").write_text(f"{number} {digest}\n", encoding="ascii")
+              if name == "old":
+                  (revocation / "active.pem").write_bytes(pem)
+                  (approval / "approved.txt").write_bytes((approval / "old.txt").read_bytes())
           PYTHON
           sudo chown 1000:0 "$tls_dir/server.key"
           sudo chmod 600 "$tls_dir/server.key"
@@ -169,6 +179,7 @@ jobs:
           docker run -d --name etr07-keycloak --network host \
             -v "$tls_dir/trust:/opt/keycloak/conf/etr07-trust:ro" \
             -v "$tls_dir/revocation:/opt/keycloak/conf/etr07-revocation:ro" \
+            -v "$tls_dir/crl-approval:/opt/keycloak/conf/etr07-crl-approval:ro" \
             -v "$tls_dir/server.pem:/opt/keycloak/conf/etr07-server.pem:ro" \
             -v "$tls_dir/server.key:/opt/keycloak/conf/etr07-server.key:ro" \
             -v "$RUNNER_TEMP/etr07-fixture-execution.jar:/opt/keycloak/providers/etr07-fixture-execution.jar:ro" \
