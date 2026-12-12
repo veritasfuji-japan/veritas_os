@@ -9,7 +9,7 @@ import sys
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
 
-def serve(directory: Path) -> None:
+def serve(directory: Path, recovery_record: Path) -> None:
     signer = load_pem_private_key((directory / "signing.pem").read_bytes(), password=None)
 
     class ApprovalHandler(BaseHTTPRequestHandler):
@@ -22,6 +22,9 @@ def serve(directory: Path) -> None:
                 head = (directory / "current.txt").read_text(encoding="ascii").strip()
                 if not re.fullmatch(r"[0-9a-f]{64} [1-9][0-9]{0,2} [0-9a-f]{64} [0-9]{1,12}", head):
                     raise ValueError("invalid approval")
+                # Recovery state lives outside the authority backup and has no network write API.
+                if recovery_record.read_text(encoding="ascii").strip() != head.rsplit(" ", 1)[0]:
+                    raise ValueError("approval does not match the recovery record")
             except (OSError, ValueError):
                 self.send_error(503)
                 return
@@ -41,4 +44,4 @@ def serve(directory: Path) -> None:
 
 
 if __name__ == "__main__":
-    serve(Path(sys.argv[1]))
+    serve(Path(sys.argv[1]), Path(sys.argv[2]))

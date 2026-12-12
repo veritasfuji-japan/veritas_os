@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 import json
 import os
@@ -455,9 +455,9 @@ def publish_fixture_file(source: Path, destination: Path) -> None:
 
 
 @contextmanager
-def start_approval_authority(directory: Path):
+def start_approval_authority(directory: Path, recovery_record: Path):
     script = Path(__file__).with_name("rehearse_crl_approval_authority.py")
-    with subprocess.Popen([sys.executable, str(script), str(directory)]) as process:
+    with subprocess.Popen([sys.executable, str(script), str(directory), str(recovery_record)]) as process:
         try:
             deadline = time.monotonic() + 10
             while True:
@@ -487,10 +487,11 @@ def run() -> None:
     realm_id = str(uuid4())
     tls_dir = Path(os.environ["ETR07_TLS_DIR"])
     authority_dir = Path(os.environ["ETR07_CRL_AUTHORITY_DIR"])
+    recovery_record = Path(os.environ["ETR07_CRL_RECOVERY_RECORD"])
     tls = ssl.create_default_context(cafile=tls_dir / "ca.pem")
     tls.load_cert_chain(tls_dir / "client.pem", tls_dir / "client.key")
     with (
-        start_approval_authority(authority_dir) as authority,
+        ExitStack() as authority_processes,
         fixture_client(_ORIGIN, tls) as oauth,
         fixture_client(_ORIGIN, tls, event_hooks={
             "request": [admin_auth_hook(oauth, os.environ["KC_BOOTSTRAP_ADMIN_PASSWORD"])],
@@ -500,6 +501,7 @@ def run() -> None:
         psycopg.connect(dsn) as revoker,
         ThreadPoolExecutor(max_workers=2) as pool,
     ):
+        authority = authority_processes.enter_context(start_approval_authority(authority_dir, recovery_record))
         client.post("/admin/realms", json={"id": realm_id, "realm": realm, "enabled": True}).raise_for_status()
         root = f"/admin/realms/{realm}"
         client.post(f"{root}/clients", json={"clientId": "etr07-client", "enabled": True}).raise_for_status()
@@ -721,10 +723,19 @@ def run() -> None:
                     latest_pin = approval / "revoked.txt"
                     authority_head = authority_dir / "current.txt"
                     next_authority_head = authority_dir / "revoked.txt"
-                    current_scope, current_version, *_ = authority_head.read_text(encoding="ascii").split()
-                    replacement_scope, next_version, *_ = next_authority_head.read_text(encoding="ascii").split()
+                    old_head = authority_head.read_text(encoding="ascii")
+                    current_scope, current_version, current_digest, _ = old_head.split()
+                    replacement_scope, next_version, next_digest, _ = (
+                        next_authority_head.read_text(encoding="ascii").split()
+                    )
+                    assert recovery_record.read_text(encoding="ascii").strip() == (
+                        f"{current_scope} {current_version} {current_digest}"
+                    )
                     assert current_scope == replacement_scope
                     assert int(next_version) == int(current_version) + 1
+                    pending_record = recovery_record.with_suffix(".pending")
+                    pending_record.write_text(f"{replacement_scope} {next_version} {next_digest}\n", encoding="ascii")
+                    pending_record.replace(recovery_record)
                     publish_fixture_file(next_authority_head, authority_head)
                     publish_fixture_file(latest_pin, approved_pin)
                     for substituted in ("old", "same-number"):
@@ -735,7 +746,28 @@ def run() -> None:
                     denied = alternate.post(dedicated, headers=alternate_headers, content=signed_body)
                     assert denied.status_code == 403
 
+                    # Restore the authority's saved revision and matching Keycloak files.
+                    authority.terminate()
+                    authority.wait(timeout=5)
+                    authority_head.write_text(old_head, encoding="ascii")
+                    publish_fixture_file(approval / "old.txt", approved_pin)
+                    publish_fixture_file(revocation / "old.pem", active_crl)
+                    authority = authority_processes.enter_context(start_approval_authority(authority_dir, recovery_record))
+                    try:
+                        alternate_headers, _ = service_headers(alternate, realm, executor_client, executor_secret)
+                        assert alternate.post(dedicated, headers=alternate_headers, content=signed_body).status_code == 503
+                    finally:
+                        publish_fixture_file(next_authority_head, authority_head)
+                        publish_fixture_file(latest_pin, approved_pin)
+                        publish_fixture_file(revoked_crl, active_crl)
+
                 execution_headers, _ = service_headers(oauth, realm, executor_client, executor_secret)
+                saved_record = recovery_record.with_suffix(".saved")
+                recovery_record.replace(saved_record)
+                try:
+                    assert oauth.post(dedicated, headers=execution_headers, content=signed_body).status_code == 503
+                finally:
+                    saved_record.replace(recovery_record)
                 try:
                     publish_fixture_file(authority_dir / "expired.txt", authority_head)
                     assert oauth.post(dedicated, headers=execution_headers, content=signed_body).status_code == 503
@@ -770,6 +802,7 @@ def run() -> None:
                 print("Keycloak rejected unbound tokens and certificate mismatches without provider writes")
                 print("Keycloak rejected a revoked certificate and missing, stale or invalid CRLs without writes")
                 print("Keycloak rejected old and substituted CRLs and missing or expired approvals without writes")
+                print("Keycloak rejected restored authority state and a missing recovery record without writes")
                 execution_headers, _ = service_headers(oauth, realm, executor_client, executor_secret)
                 attempts = send_with_response_loss(dedicated, signed_body, execution_headers, tls)
                 revoke(revoker, user_id, role_id)
@@ -819,6 +852,7 @@ def run() -> None:
                     "missing_untrusted_and_expired_client_certificates_rejected": True,
                     "unbound_token_and_different_trusted_certificate_rejected": True,
                     "revoked_certificate_and_unverifiable_revocation_status_rejected": True,
+                    "restored_authority_and_missing_recovery_record_rejected": True,
                     "committed_native_consumptions": 1,
                     "reconciliation_read_only": True,
                     "role_assignment_requests": attempts,

@@ -91,8 +91,9 @@ jobs:
             -CA "$tls_dir/ca.pem" -CAkey "$tls_dir/ca.key" -CAcreateserial \
             -extfile "$tls_dir/server.ext" -out "$tls_dir/server.pem"
           authority_dir="$RUNNER_TEMP/etr07-crl-authority"
-          install -d -m 700 "$authority_dir"
-          python - "$tls_dir" "$authority_dir" <<'PYTHON'
+          recovery_record="$RUNNER_TEMP/etr07-crl-recovery/approved.txt"
+          install -d -m 700 "$authority_dir" "${recovery_record%/*}"
+          python - "$tls_dir" "$authority_dir" "$recovery_record" <<'PYTHON'
           from datetime import datetime, timedelta, timezone
           from hashlib import sha256
           from pathlib import Path
@@ -188,12 +189,14 @@ jobs:
                   (revocation / "active.pem").write_bytes(pem)
                   (approval / "approved.txt").write_bytes((approval / "old.txt").read_bytes())
                   (authority / "current.txt").write_bytes((authority / "old.txt").read_bytes())
+                  Path(sys.argv[3]).write_text(f"{scope} {number} {digest}\n", encoding="ascii")
           PYTHON
           sudo chown 1000:0 "$tls_dir/server.key"
           sudo chmod 600 "$tls_dir/server.key"
           echo "127.0.0.1 keycloak.example.invalid" | sudo tee -a /etc/hosts > /dev/null
           echo "ETR07_TLS_DIR=$tls_dir" >> "$GITHUB_ENV"
           echo "ETR07_CRL_AUTHORITY_DIR=$authority_dir" >> "$GITHUB_ENV"
+          echo "ETR07_CRL_RECOVERY_RECORD=$recovery_record" >> "$GITHUB_ENV"
           http_port=18080
           install -d -m 755 "$tls_dir/trust"
           cat "$tls_dir/client-ca.pem" "$tls_dir/retiring-client-ca.pem" > "$tls_dir/trust/client-ca.pem"
