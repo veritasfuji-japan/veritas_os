@@ -280,3 +280,21 @@ committed role grant after response loss without retry.
 The rehearsal uses direct TLS termination in disposable Keycloak.
 Production certificate lifecycle and proxy deployments require separate
 validation.
+
+## Client CA rollover rehearsal
+
+The disposable listener starts with both the retiring and replacement client
+CAs in its dedicated trust bundle. The rehearsal verifies that a client
+certificate issued by each CA can reach the OpenID discovery endpoint over
+verified HTTPS. Both client certificates are valid during the test.
+
+CI stops Keycloak, replaces the public trust bundle with the replacement
+CA alone, and starts Keycloak against the same fixture database. The
+replacement client must still reach discovery. The retiring client must
+be rejected at the TLS handshake on a new connection while its certificate
+is still within its validity period. The existing certificate-bound
+authorization and receipt rehearsal then runs with the replacement client.
+
+This tests CA retirement with an explicit restart. Per-certificate
+revocation, uninterrupted rotation, and production custody and deployment
+require separate validation.

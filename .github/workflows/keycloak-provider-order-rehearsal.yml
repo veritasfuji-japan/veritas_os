@@ -130,7 +130,9 @@ jobs:
 
           trusted = issue("client-ca", expires=now + day)
           untrusted = issue("other-client-ca", expires=now + day)
+          retiring = issue("retiring-client-ca", expires=now + day)
           issue("client", ca=trusted, expires=now + day)
+          issue("retiring-client", ca=retiring, expires=now + day)
           issue("alternate-client", ca=trusted, expires=now + day)
           issue("expired-client", ca=trusted, expires=now - day)
           issue("untrusted-client", ca=untrusted, expires=now + day)
@@ -140,8 +142,10 @@ jobs:
           echo "127.0.0.1 keycloak.example.invalid" | sudo tee -a /etc/hosts > /dev/null
           echo "ETR07_TLS_DIR=$tls_dir" >> "$GITHUB_ENV"
           http_port=18080
+          install -d -m 755 "$tls_dir/trust"
+          cat "$tls_dir/client-ca.pem" "$tls_dir/retiring-client-ca.pem" > "$tls_dir/trust/client-ca.pem"
           docker run -d --name etr07-keycloak --network host \
-            -v "$tls_dir/client-ca.pem:/opt/keycloak/conf/etr07-client-ca.pem:ro" \
+            -v "$tls_dir/trust:/opt/keycloak/conf/etr07-trust:ro" \
             -v "$tls_dir/server.pem:/opt/keycloak/conf/etr07-server.pem:ro" \
             -v "$tls_dir/server.key:/opt/keycloak/conf/etr07-server.key:ro" \
             -v "$RUNNER_TEMP/etr07-fixture-execution.jar:/opt/keycloak/providers/etr07-fixture-execution.jar:ro" \
@@ -151,31 +155,66 @@ jobs:
             -e KC_DB_USERNAME=keycloak_runtime -e KC_DB_PASSWORD \
             quay.io/keycloak/keycloak:26.8.2 start --http-enabled=false --http-host=127.0.0.1 \
               --http-port="$http_port" --https-client-auth=required \
-              --https-trust-store-file=/opt/keycloak/conf/etr07-client-ca.pem \
+              --https-trust-store-file=/opt/keycloak/conf/etr07-trust/client-ca.pem \
               --https-port=18443 --hostname=https://keycloak.example.invalid:18443 \
               --https-certificate-file=/opt/keycloak/conf/etr07-server.pem \
               --https-certificate-key-file=/opt/keycloak/conf/etr07-server.key
-          for attempt in $(seq 1 90); do
-            if curl --fail --silent --max-time 2 --noproxy '*' --cacert "$tls_dir/ca.pem" \
-                --cert "$tls_dir/client.pem" --key "$tls_dir/client.key" \
-                https://keycloak.example.invalid:18443/realms/master/.well-known/openid-configuration > /dev/null; then
-              # Probe the configured plaintext port once HTTPS is ready.
-              python - "$http_port" <<'PYTHON'
+          check_https() {
+            local identity="$1"
+            curl --fail --silent --max-time 2 --noproxy '*' --cacert "$tls_dir/ca.pem" \
+              --cert "$tls_dir/$identity.pem" --key "$tls_dir/$identity.key" \
+              https://keycloak.example.invalid:18443/realms/master/.well-known/openid-configuration > /dev/null
+          }
+          wait_for_https() {
+            for attempt in $(seq 1 90); do
+              if check_https client; then
+                return 0
+              fi
+              sleep 2
+            done
+            return 1
+          }
+
+          wait_for_https
+          check_https retiring-client
+          echo "Verified both client CA chains during the trust overlap"
+
+          docker stop etr07-keycloak
+          install -m 644 "$tls_dir/client-ca.pem" "$tls_dir/trust/client-ca.next.pem"
+          mv "$tls_dir/trust/client-ca.next.pem" "$tls_dir/trust/client-ca.pem"
+          docker start etr07-keycloak
+          wait_for_https
+          openssl x509 -in "$tls_dir/retiring-client.pem" -noout -checkend 0
+          python - "$tls_dir" "$http_port" <<'PYTHON'
+          from pathlib import Path
           import socket
+          import ssl
           import sys
 
-          port = int(sys.argv[1])
+          directory = Path(sys.argv[1])
+          context = ssl.create_default_context(cafile=directory / "ca.pem")
+          context.load_cert_chain(directory / "retiring-client.pem", directory / "retiring-client.key")
+          # TLS 1.2 finishes client authentication before returning from wrap_socket.
+          context.minimum_version = context.maximum_version = ssl.TLSVersion.TLSv1_2
+          host = "keycloak.example.invalid"
+          with socket.create_connection((host, 18443), timeout=5) as wire:
+              try:
+                  with context.wrap_socket(wire, server_hostname=host):
+                      raise AssertionError("Keycloak accepted a certificate from the retired client CA")
+              except ssl.SSLError as exc:
+                  assert exc.reason in {
+                      "SSLV3_ALERT_BAD_CERTIFICATE", "SSLV3_ALERT_CERTIFICATE_UNKNOWN",
+                      "SSLV3_ALERT_HANDSHAKE_FAILURE", "TLSV1_ALERT_UNKNOWN_CA",
+                  }, exc
+                  print(f"Keycloak refused the retired client CA on a new TLS connection: {exc.reason}")
+
+          port = int(sys.argv[2])
           try:
               with socket.create_connection(("127.0.0.1", port), timeout=2):
                   raise SystemExit(f"Keycloak plaintext port {port} accepted a TCP connection")
           except ConnectionRefusedError:
               print(f"Verified HTTPS is ready and Keycloak plaintext port {port} refused TCP")
           PYTHON
-              exit 0
-            fi
-            sleep 2
-          done
-          exit 1
       - name: Rehearse role mutation and revocation ordering
         env:
           PYTHONPATH: .
