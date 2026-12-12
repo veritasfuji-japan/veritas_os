@@ -339,3 +339,26 @@ The CI runner provisions both mounts. This tests rollback of the distributed
 CRL while the approved revision remains trusted and persists across a
 Keycloak restart. Production approval custody, distribution, and rollback of
 the approval itself require separate validation.
+
+## Independent CRL approval authority rehearsal
+
+A separate loopback process serves the current CRL approval from a
+fixture directory outside the Keycloak mounts and database. Each response
+signs a fresh Keycloak challenge, the client CA fingerprint, the approved
+CRL number and hash, and the approval expiry. Keycloak verifies the
+response against a separately provisioned Ed25519 public key. The HTTP
+transport carries no credentials, and the execution endpoint requires a
+valid response for each operation.
+
+The fixture publisher advances the independent approval from revision 1
+to 2. The test restores both Keycloak-side files to revision 1 and restarts
+Keycloak while the authority still holds revision 2. Execution must fail
+without writes. An expired approval and an unreachable authority must also
+block execution. The approved revision and an unrevoked certificate still
+permit one execution with read-only reconciliation after response loss.
+
+The authority is read-only over the network. CI controls the publisher,
+authority storage and trust key provisioning. The rehearsal assumes the
+independent authority and its state are outside the rollback being tested.
+Production custody, recovery of the independent authority, and distributed
+publication ordering require separate validation.
