@@ -227,6 +227,9 @@ CI starts the disposable loopback Keycloak over HTTPS at a fixed DNS name
 with a certificate signed by a per-run fixture CA. The rehearsal checks
 that CA and the server's DNS identity for admin, OAuth and dedicated
 execution requests. Requests ignore proxy settings from the environment.
+Keycloak runs in normal server mode with plaintext HTTP disabled. After
+verified HTTPS is ready, CI requires a refused TCP connection on the
+configured plaintext port.
 
 The rehearsal rejects a plaintext origin before dispatch and verifies that
 a missing trusted CA or mismatched server identity stops the TLS handshake

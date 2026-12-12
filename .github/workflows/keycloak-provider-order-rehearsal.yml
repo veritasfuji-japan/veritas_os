@@ -93,6 +93,7 @@ jobs:
           sudo chmod 600 "$tls_dir/server.key"
           echo "127.0.0.1 keycloak.example.invalid" | sudo tee -a /etc/hosts > /dev/null
           echo "ETR07_CA_PATH=$tls_dir/ca.pem" >> "$GITHUB_ENV"
+          http_port=18080
           docker run -d --name etr07-keycloak --network host \
             -v "$tls_dir/server.pem:/opt/keycloak/conf/etr07-server.pem:ro" \
             -v "$tls_dir/server.key:/opt/keycloak/conf/etr07-server.key:ro" \
@@ -101,13 +102,26 @@ jobs:
             -e KC_BOOTSTRAP_ADMIN_PASSWORD -e KC_BOOTSTRAP_ADMIN_USERNAME=fixture-admin \
             -e KC_DB=postgres -e 'KC_DB_URL=jdbc:postgresql://127.0.0.1:5432/keycloak_fixture?ApplicationName=etr07-keycloak-fixture' \
             -e KC_DB_USERNAME=keycloak_runtime -e KC_DB_PASSWORD \
-            quay.io/keycloak/keycloak:26.8.2 start-dev --http-enabled=false --http-host=127.0.0.1 \
+            quay.io/keycloak/keycloak:26.8.2 start --http-enabled=false --http-host=127.0.0.1 \
+              --http-port="$http_port" \
               --https-port=18443 --hostname=https://keycloak.example.invalid:18443 \
               --https-certificate-file=/opt/keycloak/conf/etr07-server.pem \
               --https-certificate-key-file=/opt/keycloak/conf/etr07-server.key
           for attempt in $(seq 1 90); do
             if curl --fail --silent --max-time 2 --noproxy '*' --cacert "$tls_dir/ca.pem" \
                 https://keycloak.example.invalid:18443/realms/master/.well-known/openid-configuration > /dev/null; then
+              # Probe the configured plaintext port once HTTPS is ready.
+              python - "$http_port" <<'PYTHON'
+          import socket
+          import sys
+
+          port = int(sys.argv[1])
+          try:
+              with socket.create_connection(("127.0.0.1", port), timeout=2):
+                  raise SystemExit(f"Keycloak plaintext port {port} accepted a TCP connection")
+          except ConnectionRefusedError:
+              print(f"Verified HTTPS is ready and Keycloak plaintext port {port} refused TCP")
+          PYTHON
               exit 0
             fi
             sleep 2
