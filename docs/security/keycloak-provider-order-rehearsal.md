@@ -362,3 +362,23 @@ authority storage and trust key provisioning. The rehearsal assumes the
 independent authority and its state are outside the rollback being tested.
 Production custody, recovery of the independent authority, and distributed
 publication ordering require separate validation.
+
+## Independent authority restore rehearsal
+
+The read-only approval service checks its active approval against a recovery
+record outside the authority backup. The record binds the client CA
+fingerprint, CRL number and CRL digest. The fixture publisher advances the
+record before activating the new approval. A mismatch, missing record or
+unreadable record stops the authority from issuing a signed response.
+
+CI stops the authority, restores its old publication state and the matching
+Keycloak CRL and local approval, then starts the authority with the same
+signing key. The external recovery record still identifies the latest CRL.
+Requests must fail without writes. The test also removes the recovery record
+while the current approval is active. Once the latest state and record are
+restored, the unrevoked client can complete the existing single-use operation
+and response-loss reconciliation.
+
+CI provisions all fixture paths on one runner. This rehearsal relies on the
+recovery record surviving the tested restore. Production storage protection,
+custody and recovery of that record require separate validation.
