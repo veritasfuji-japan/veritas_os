@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 from secrets import token_hex
+import socket
 import ssl
 import time
 from tempfile import TemporaryDirectory
@@ -271,7 +272,7 @@ def fixture_client(origin: str, tls: ssl.SSLContext, **options) -> httpx.Client:
 
 
 def check_tls_rejections(
-    endpoint: str, body: bytes, headers: dict[str, str], tls: ssl.SSLContext,
+    endpoint: str, body: bytes, headers: dict[str, str], tls: ssl.SSLContext, tls_dir: Path,
 ) -> None:
     """Fail before HTTP dispatch for an untrusted certificate or wrong server name."""
     try:
@@ -280,8 +281,10 @@ def check_tls_rejections(
     except ValueError as exc:
         assert str(exc) == "fixture requires its fixed HTTPS origin"
 
+    system_trust = ssl.create_default_context()
+    system_trust.load_cert_chain(tls_dir / "client.pem", tls_dir / "client.key")
     for origin, verifier, expected_verification in (
-        (_ORIGIN, ssl.create_default_context(), "unable to get local issuer certificate"),
+        (_ORIGIN, system_trust, "unable to get local issuer certificate"),
         (f"https://127.0.0.1:{urlsplit(_ORIGIN).port}", tls, "ip address mismatch"),
     ):
         with httpx.Client(verify=verifier, timeout=5, trust_env=False) as untrusted:
@@ -294,6 +297,29 @@ def check_tls_rejections(
                 assert expected_verification in detail, detail
             else:
                 raise AssertionError("fixture accepted an invalid TLS identity")
+
+
+def check_client_certificate_rejections(tls_dir: Path) -> None:
+    """Check client certificate rejection before sending any HTTP request."""
+    origin = urlsplit(_ORIGIN)
+    for certificate in ("client", None, "untrusted-client", "expired-client"):
+        context = ssl.create_default_context(cafile=tls_dir / "ca.pem")
+        # TLS 1.2 completes client authentication before wrap_socket returns.
+        context.minimum_version = context.maximum_version = ssl.TLSVersion.TLSv1_2
+        if certificate is not None:
+            context.load_cert_chain(tls_dir / f"{certificate}.pem", tls_dir / f"{certificate}.key")
+        with socket.create_connection((origin.hostname, origin.port), timeout=5) as wire:
+            try:
+                with context.wrap_socket(wire, server_hostname=origin.hostname):
+                    assert certificate == "client", f"Keycloak accepted client certificate case {certificate}"
+            except ssl.SSLError as exc:
+                assert certificate != "client", "Keycloak refused the valid client certificate"
+                assert exc.reason in {
+                    "SSLV3_ALERT_BAD_CERTIFICATE", "SSLV3_ALERT_CERTIFICATE_EXPIRED",
+                    "SSLV3_ALERT_CERTIFICATE_UNKNOWN", "SSLV3_ALERT_HANDSHAKE_FAILURE",
+                    "TLSV1_ALERT_UNKNOWN_CA", "TLSV13_ALERT_CERTIFICATE_REQUIRED",
+                }, exc
+                print(f"Keycloak rejected client certificate case {certificate or 'missing'}: {exc.reason}")
 
 
 class FixtureResponseLost(httpx.ReadError):
@@ -387,7 +413,9 @@ def run() -> None:
         raise ValueError("rehearsal requires the loopback Keycloak fixture database")
     realm = f"etr07-{uuid4().hex}"
     realm_id = str(uuid4())
-    tls = ssl.create_default_context(cafile=os.environ["ETR07_CA_PATH"])
+    tls_dir = Path(os.environ["ETR07_TLS_DIR"])
+    tls = ssl.create_default_context(cafile=tls_dir / "ca.pem")
+    tls.load_cert_chain(tls_dir / "client.pem", tls_dir / "client.key")
     with (
         fixture_client(_ORIGIN, tls) as client,
         fixture_client(_ORIGIN, tls) as oauth,
@@ -608,7 +636,8 @@ def run() -> None:
                 assert receipt_count(observer, operation_id, user_id, role_id) == 0
                 assert read_consumption(observer, operation_id) is None
 
-                check_tls_rejections(dedicated, signed_body, execution_headers, tls)
+                check_tls_rejections(dedicated, signed_body, execution_headers, tls, tls_dir)
+                check_client_certificate_rejections(tls_dir)
                 assert mapping_count(observer, user_id, role_id) == 0
                 assert receipt_count(observer, operation_id, user_id, role_id) == 0
                 assert read_consumption(observer, operation_id) is None
@@ -657,6 +686,7 @@ def run() -> None:
                     "other_service_wrong_audience_and_expired_tokens_rejected": True,
                     "missing_operation_authorization_rejected": True,
                     "plaintext_untrusted_ca_and_wrong_hostname_rejected": True,
+                    "missing_untrusted_and_expired_client_certificates_rejected": True,
                     "committed_native_consumptions": 1,
                     "reconciliation_read_only": True,
                     "role_assignment_requests": attempts,
