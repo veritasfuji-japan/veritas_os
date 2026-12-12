@@ -2,14 +2,21 @@ package org.veritas.rehearsal;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.security.GeneralSecurityException;
+import java.security.KeyFactory;
 import java.security.MessageDigest;
+import java.security.Signature;
 import java.security.cert.CRLException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509CRL;
 import java.security.cert.X509Certificate;
+import java.security.spec.X509EncodedKeySpec;
+import java.time.Instant;
+import java.util.Base64;
 import java.util.Date;
 import java.util.HexFormat;
 import java.util.UUID;
@@ -111,11 +118,16 @@ public final class FixtureExecutionFactory implements RealmResourceProviderFacto
             clientCertificate.verify(issuer.getPublicKey());
             crl.verify(issuer.getPublicKey());
             var approved = java.nio.file.Path.of("/opt/keycloak/conf/etr07-crl-approval/approved.txt");
-            verifyApprovedCrl(crl, Files.readString(approved, StandardCharsets.US_ASCII));
+            String pin = crlPin(crl);
+            if (!pin.equals(Files.readString(approved, StandardCharsets.US_ASCII).strip())) {
+                throw new CRLException("Client certificate revocation list does not match the local approval");
+            }
+            verifyIndependentApproval(pin, issuer,
+                java.nio.file.Path.of("/opt/keycloak/conf/etr07-authority-verifier/verify.der"));
             return crl.getRevokedCertificate(clientCertificate.getSerialNumber()) != null;
         }
 
-        private static void verifyApprovedCrl(X509CRL crl, String approved) throws GeneralSecurityException {
+        private static String crlPin(X509CRL crl) throws GeneralSecurityException {
             // This fixture issues CRL numbers 1 through 127. Require a canonical DER INTEGER in the extension.
             byte[] number = crl.getExtensionValue("2.5.29.20");
             if (number == null || number.length != 5 || number[0] != 0x04 || number[1] != 3
@@ -123,9 +135,48 @@ public final class FixtureExecutionFactory implements RealmResourceProviderFacto
                 throw new CRLException("Unsupported fixture CRL number");
             }
             byte[] digest = MessageDigest.getInstance("SHA-256").digest(crl.getEncoded());
-            String pin = number[4] + " " + HexFormat.of().formatHex(digest);
-            if (!pin.equals(approved.strip())) {
-                throw new CRLException("Client certificate revocation list does not match the approved version");
+            return number[4] + " " + HexFormat.of().formatHex(digest);
+        }
+
+        private static void verifyIndependentApproval(String pin, X509Certificate issuer, java.nio.file.Path publicKeyPath)
+            throws GeneralSecurityException, IOException {
+            String nonce = UUID.randomUUID().toString();
+            var url = URI.create("http://127.0.0.1:18444/approval/" + nonce).toURL();
+            var connection = (HttpURLConnection) url.openConnection(java.net.Proxy.NO_PROXY);
+            connection.setConnectTimeout(1500);
+            connection.setReadTimeout(1500);
+            connection.setInstanceFollowRedirects(false);
+            String response;
+            try {
+                if (connection.getResponseCode() != HttpURLConnection.HTTP_OK) {
+                    throw new IOException("Independent CRL approval unavailable");
+                }
+                try (var input = connection.getInputStream()) {
+                    response = new String(input.readNBytes(1025), StandardCharsets.US_ASCII);
+                }
+            } finally {
+                connection.disconnect();
+            }
+            byte[] scopeDigest = MessageDigest.getInstance("SHA-256").digest(issuer.getEncoded());
+            String prefix = "veritas.fixture-crl-approval/v1 " + nonce + " "
+                + HexFormat.of().formatHex(scopeDigest) + " " + pin + " ";
+            String[] parts = response.split("\n", -1);
+            if (response.length() > 1024 || parts.length != 2 || !parts[0].startsWith(prefix)
+                || !parts[0].substring(prefix.length()).matches("[0-9]{1,12}")
+                || Long.parseLong(parts[0].substring(prefix.length())) <= Instant.now().getEpochSecond()) {
+                throw new CRLException("Independent CRL approval mismatch or expiry");
+            }
+            var key = KeyFactory.getInstance("Ed25519").generatePublic(
+                new X509EncodedKeySpec(Files.readAllBytes(publicKeyPath)));
+            var signature = Signature.getInstance("Ed25519");
+            signature.initVerify(key);
+            signature.update(parts[0].getBytes(StandardCharsets.US_ASCII));
+            try {
+                if (!signature.verify(Base64.getDecoder().decode(parts[1]))) {
+                    throw new CRLException("Invalid independent CRL approval signature");
+                }
+            } catch (IllegalArgumentException e) {
+                throw new CRLException("Malformed independent CRL approval signature", e);
             }
         }
 

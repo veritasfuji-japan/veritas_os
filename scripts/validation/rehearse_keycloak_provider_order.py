@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import UTC, datetime
 import json
 import os
@@ -10,6 +11,7 @@ from secrets import token_hex
 import socket
 import ssl
 import subprocess
+import sys
 import time
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
@@ -452,6 +454,27 @@ def publish_fixture_file(source: Path, destination: Path) -> None:
     staged.replace(destination)
 
 
+@contextmanager
+def start_approval_authority(directory: Path):
+    script = Path(__file__).with_name("rehearse_crl_approval_authority.py")
+    with subprocess.Popen([sys.executable, str(script), str(directory)]) as process:
+        try:
+            deadline = time.monotonic() + 10
+            while True:
+                if process.poll() is not None or time.monotonic() >= deadline:
+                    raise AssertionError("Independent CRL approval authority did not start")
+                try:
+                    with socket.create_connection(("127.0.0.1", 18444), timeout=0.25):
+                        break
+                except ConnectionRefusedError:
+                    time.sleep(0.1)
+            yield process
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=5)
+
+
 def run() -> None:
     """Exercise ordering and response/session loss in the disposable rehearsal."""
     dsn = os.environ["ETR07_FIXTURE_DSN"]
@@ -463,9 +486,11 @@ def run() -> None:
     realm = f"etr07-{uuid4().hex}"
     realm_id = str(uuid4())
     tls_dir = Path(os.environ["ETR07_TLS_DIR"])
+    authority_dir = Path(os.environ["ETR07_CRL_AUTHORITY_DIR"])
     tls = ssl.create_default_context(cafile=tls_dir / "ca.pem")
     tls.load_cert_chain(tls_dir / "client.pem", tls_dir / "client.key")
     with (
+        start_approval_authority(authority_dir) as authority,
         fixture_client(_ORIGIN, tls) as oauth,
         fixture_client(_ORIGIN, tls, event_hooks={
             "request": [admin_auth_hook(oauth, os.environ["KC_BOOTSTRAP_ADMIN_PASSWORD"])],
@@ -694,6 +719,13 @@ def run() -> None:
                     approval = tls_dir / "crl-approval"
                     approved_pin = approval / "approved.txt"
                     latest_pin = approval / "revoked.txt"
+                    authority_head = authority_dir / "current.txt"
+                    next_authority_head = authority_dir / "revoked.txt"
+                    current_scope, current_version, *_ = authority_head.read_text(encoding="ascii").split()
+                    replacement_scope, next_version, *_ = next_authority_head.read_text(encoding="ascii").split()
+                    assert current_scope == replacement_scope
+                    assert int(next_version) == int(current_version) + 1
+                    publish_fixture_file(next_authority_head, authority_head)
                     publish_fixture_file(latest_pin, approved_pin)
                     for substituted in ("old", "same-number"):
                         publish_fixture_file(revocation / f"{substituted}.pem", active_crl)
@@ -704,6 +736,11 @@ def run() -> None:
                     assert denied.status_code == 403
 
                 execution_headers, _ = service_headers(oauth, realm, executor_client, executor_secret)
+                try:
+                    publish_fixture_file(authority_dir / "expired.txt", authority_head)
+                    assert oauth.post(dedicated, headers=execution_headers, content=signed_body).status_code == 503
+                finally:
+                    publish_fixture_file(next_authority_head, authority_head)
                 try:
                     approved_pin.unlink()
                     assert oauth.post(dedicated, headers=execution_headers, content=signed_body).status_code == 503
@@ -732,7 +769,7 @@ def run() -> None:
                 assert read_consumption(observer, operation_id) is None
                 print("Keycloak rejected unbound tokens and certificate mismatches without provider writes")
                 print("Keycloak rejected a revoked certificate and missing, stale or invalid CRLs without writes")
-                print("Keycloak rejected the old CRL, same-number substitution and missing approval without writes")
+                print("Keycloak rejected old and substituted CRLs and missing or expired approvals without writes")
                 execution_headers, _ = service_headers(oauth, realm, executor_client, executor_secret)
                 attempts = send_with_response_loss(dedicated, signed_body, execution_headers, tls)
                 revoke(revoker, user_id, role_id)
@@ -821,8 +858,9 @@ def run() -> None:
             if order in loss_gates:
                 evidence[order]["original_backend_terminated"] = True
 
-        # Restart with only the distributed CRL rolled back. The independent approval persists.
+        # Restore both Keycloak-side files. The separate approval authority stays current.
         publish_fixture_file(revocation / "old.pem", active_crl)
+        publish_fixture_file(approval / "old.txt", approved_pin)
         try:
             subprocess.run(["docker", "restart", "etr07-keycloak"], check=True, timeout=60)
             with fixture_client(_ORIGIN, alternate_tls) as restarted:
@@ -839,23 +877,34 @@ def run() -> None:
                     time.sleep(1)
                 headers, _ = service_headers(restarted, realm, executor_client, executor_secret)
                 assert restarted.post(dedicated, headers=headers, content=b"").status_code == 503
+                publish_fixture_file(latest_pin, approved_pin)
                 publish_fixture_file(revoked_crl, active_crl)
                 assert restarted.post(dedicated, headers=headers, content=b"").status_code == 403
         finally:
+            publish_fixture_file(latest_pin, approved_pin)
             publish_fixture_file(revoked_crl, active_crl)
+
+        authority.terminate()
+        authority.wait(timeout=5)
+        with fixture_client(_ORIGIN, tls) as disconnected:
+            headers, _ = service_headers(disconnected, realm, executor_client, executor_secret)
+            assert disconnected.post(dedicated, headers=headers, content=b"").status_code == 503
 
         assert mapping_count(observer, user_id, role_id) == 0
         assert read_consumption(observer, operation_id) is None
         assert receipt_count(observer, operation_id, user_id, role_id) == 0
         evidence["crl_rollback_after_restart"] = {
             "independent_approval_preserved": True,
+            "local_crl_and_approval_rolled_back_together": True,
+            "authority_outage_rejected": True,
             "rolled_back_crl_rejected": True,
             "revoked_certificate_still_rejected": True,
             "committed_role_mappings": 0,
             "committed_effect_receipts": 0,
             "committed_native_consumptions": 0,
         }
-        print("Keycloak rejected the rolled-back CRL after restart without provider writes")
+        print("Keycloak rejected joint CRL and local approval rollback after restart without writes")
+        print("Keycloak rejected execution when the independent approval authority stopped")
 
         assert observer.execute("SELECT count(*) FROM etr07_effect_receipt").fetchone() == (3,)
         assert observer.execute("SELECT count(*) FROM etr07_native_consumption").fetchone() == (2,)

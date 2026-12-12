@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/keycloak-provider-order-rehearsal.yml'
       - 'scripts/validation/rehearse_keycloak_provider_order.py'
+      - 'scripts/validation/rehearse_crl_approval_authority.py'
       - 'scripts/validation/verify_keycloak_fixture_receipt.py'
       - 'scripts/validation/keycloak_rehearsal_native_grant.py'
       - 'scripts/validation/keycloak_provider_native_signature.py'
@@ -89,7 +90,9 @@ jobs:
           openssl x509 -req -days 1 -in "$tls_dir/server.csr" \
             -CA "$tls_dir/ca.pem" -CAkey "$tls_dir/ca.key" -CAcreateserial \
             -extfile "$tls_dir/server.ext" -out "$tls_dir/server.pem"
-          python - "$tls_dir" <<'PYTHON'
+          authority_dir="$RUNNER_TEMP/etr07-crl-authority"
+          install -d -m 700 "$authority_dir"
+          python - "$tls_dir" "$authority_dir" <<'PYTHON'
           from datetime import datetime, timedelta, timezone
           from hashlib import sha256
           from pathlib import Path
@@ -97,7 +100,7 @@ jobs:
 
           from cryptography import x509
           from cryptography.hazmat.primitives import hashes, serialization
-          from cryptography.hazmat.primitives.asymmetric import rsa
+          from cryptography.hazmat.primitives.asymmetric import ed25519, rsa
           from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
           directory = Path(sys.argv[1])
@@ -152,6 +155,19 @@ jobs:
           stale = stale.last_update(now - 2 * day).next_update(now - day)
           approval = directory / "crl-approval"
           approval.mkdir(mode=0o755)
+          authority = Path(sys.argv[2])
+          verifier = directory / "authority-verifier"
+          verifier.mkdir(mode=0o755)
+          signing = ed25519.Ed25519PrivateKey.generate()
+          (authority / "signing.pem").write_bytes(signing.private_bytes(
+              serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption(),
+          ))
+          (verifier / "verify.der").write_bytes(signing.public_key().public_bytes(
+              serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo,
+          ))
+          scope_certificate = x509.load_pem_x509_certificate((directory / "client-ca.pem").read_bytes())
+          scope = sha256(scope_certificate.public_bytes(serialization.Encoding.DER)).hexdigest()
+          deadline = int((now + timedelta(minutes=25)).timestamp())
           for name, number, crl, key in (
               ("old", 1, current, signing_key),
               ("revoked", 2, current.add_revoked_certificate(retired), signing_key),
@@ -165,14 +181,19 @@ jobs:
               if name in {"old", "revoked"}:
                   digest = sha256(signed.public_bytes(serialization.Encoding.DER)).hexdigest()
                   (approval / f"{name}.txt").write_text(f"{number} {digest}\n", encoding="ascii")
+                  (authority / f"{name}.txt").write_text(f"{scope} {number} {digest} {deadline}\n", encoding="ascii")
+                  if name == "revoked":
+                      (authority / "expired.txt").write_text(f"{scope} {number} {digest} 0\n", encoding="ascii")
               if name == "old":
                   (revocation / "active.pem").write_bytes(pem)
                   (approval / "approved.txt").write_bytes((approval / "old.txt").read_bytes())
+                  (authority / "current.txt").write_bytes((authority / "old.txt").read_bytes())
           PYTHON
           sudo chown 1000:0 "$tls_dir/server.key"
           sudo chmod 600 "$tls_dir/server.key"
           echo "127.0.0.1 keycloak.example.invalid" | sudo tee -a /etc/hosts > /dev/null
           echo "ETR07_TLS_DIR=$tls_dir" >> "$GITHUB_ENV"
+          echo "ETR07_CRL_AUTHORITY_DIR=$authority_dir" >> "$GITHUB_ENV"
           http_port=18080
           install -d -m 755 "$tls_dir/trust"
           cat "$tls_dir/client-ca.pem" "$tls_dir/retiring-client-ca.pem" > "$tls_dir/trust/client-ca.pem"
@@ -180,6 +201,7 @@ jobs:
             -v "$tls_dir/trust:/opt/keycloak/conf/etr07-trust:ro" \
             -v "$tls_dir/revocation:/opt/keycloak/conf/etr07-revocation:ro" \
             -v "$tls_dir/crl-approval:/opt/keycloak/conf/etr07-crl-approval:ro" \
+            -v "$tls_dir/authority-verifier:/opt/keycloak/conf/etr07-authority-verifier:ro" \
             -v "$tls_dir/server.pem:/opt/keycloak/conf/etr07-server.pem:ro" \
             -v "$tls_dir/server.key:/opt/keycloak/conf/etr07-server.key:ro" \
             -v "$RUNNER_TEMP/etr07-fixture-execution.jar:/opt/keycloak/providers/etr07-fixture-execution.jar:ro" \
