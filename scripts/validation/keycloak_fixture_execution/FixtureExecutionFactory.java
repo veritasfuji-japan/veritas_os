@@ -5,11 +5,13 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
 import java.security.cert.CRLException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509CRL;
 import java.security.cert.X509Certificate;
 import java.util.Date;
+import java.util.HexFormat;
 import java.util.UUID;
 
 import jakarta.ws.rs.Consumes;
@@ -108,7 +110,23 @@ public final class FixtureExecutionFactory implements RealmResourceProviderFacto
             issuer.checkValidity(now);
             clientCertificate.verify(issuer.getPublicKey());
             crl.verify(issuer.getPublicKey());
+            var approved = java.nio.file.Path.of("/opt/keycloak/conf/etr07-crl-approval/approved.txt");
+            verifyApprovedCrl(crl, Files.readString(approved, StandardCharsets.US_ASCII));
             return crl.getRevokedCertificate(clientCertificate.getSerialNumber()) != null;
+        }
+
+        private static void verifyApprovedCrl(X509CRL crl, String approved) throws GeneralSecurityException {
+            // This fixture issues CRL numbers 1 through 127. Require a canonical DER INTEGER in the extension.
+            byte[] number = crl.getExtensionValue("2.5.29.20");
+            if (number == null || number.length != 5 || number[0] != 0x04 || number[1] != 3
+                || number[2] != 0x02 || number[3] != 1 || number[4] <= 0) {
+                throw new CRLException("Unsupported fixture CRL number");
+            }
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(crl.getEncoded());
+            String pin = number[4] + " " + HexFormat.of().formatHex(digest);
+            if (!pin.equals(approved.strip())) {
+                throw new CRLException("Client certificate revocation list does not match the approved version");
+            }
         }
 
         @POST

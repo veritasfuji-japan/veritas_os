@@ -318,3 +318,24 @@ This is a provider-side check on the dedicated fixture route. CI controls
 the local, read-only public CRL mount and its publication. Production CRL
 distribution, rollback protection, and enforcement on other routes
 require separate validation.
+
+## CRL rollback rehearsal
+
+The dedicated route requires the CRL number and SHA-256 of its DER encoding
+to match the exact approved revision held in a separate read-only mount.
+The fixture publication step advances that approval independently of the
+distributed CRL file. During a mismatch or unavailable approval, execution
+fails closed. The fixture uses direct CRLs with canonical one-byte numbers.
+
+The rehearsal advances approval from revision 1 to revision 2, then tests
+an older, still-current CRL and a different signed CRL with the same number.
+Both are rejected before any write. The approved CRL still blocks the
+revoked certificate and admits the existing single-use request with the
+unrevoked certificate. Keycloak is then restarted with the old CRL in place.
+The persisted approval still blocks the rollback, and replacing the old CRL
+with the approved one restores the revoked-certificate denial.
+
+The CI runner provisions both mounts. This tests rollback of the distributed
+CRL while the approved revision remains trusted and persists across a
+Keycloak restart. Production approval custody, distribution, and rollback of
+the approval itself require separate validation.
