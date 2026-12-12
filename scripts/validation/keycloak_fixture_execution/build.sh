@@ -7,7 +7,7 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/deps" "$work/classes" "$(dirname "$output")"
 maven=https://repo.maven.apache.org/maven2
-for artifact in keycloak-core keycloak-server-spi keycloak-server-spi-private keycloak-model-jpa; do
+for artifact in keycloak-core keycloak-server-spi keycloak-server-spi-private keycloak-model-jpa keycloak-services; do
     curl -fsS --retry 3 --max-time 60 \
         "$maven/org/keycloak/$artifact/26.8.2/$artifact-26.8.2.jar" -o "$work/deps/$artifact.jar"
 done
