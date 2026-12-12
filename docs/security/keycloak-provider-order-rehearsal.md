@@ -174,3 +174,27 @@ This rehearsal exercises the privileges on the disposable PostgreSQL fixture.
 It does not provision production signing keys or protect every Keycloak
 administrative path. The fixture owner can still administer trust and schema
 and remains trusted.
+
+## Dedicated Keycloak execution endpoint (ETR-07K)
+
+The rehearsal installs a realm resource provider in the disposable Keycloak
+container. The resource requires a CI-generated fixture credential, a fixture
+realm and the exact fixture client role. It accepts the original signed native
+authorization and hands it to the database trigger through a transaction-local
+setting on Keycloak's JPA connection. The trigger checks the independently
+provisioned admission pins before creating the consumption and receipt.
+
+For a mapping marked as dedicated, the stock admin role-grant endpoint has no
+transaction-local authorization and is denied even with the fixture admin
+credential. A dedicated request without the fixture token is rejected. The
+dedicated endpoint also exercises missing pins, modified signatures, wrong
+signed targets and expiry with zero new durable records. An authorized request
+with a withheld response still produces one consumption, one mapping and
+one receipt, verified without retry. Separate concurrent calls with the same
+authorization must leave exactly one of each durable record. A follow-up
+replay is refused. The existing database replay rehearsal remains in place.
+
+The extension is loaded only by the disposable rehearsal and depends on
+the trusted Keycloak process and fixture database. The transaction-local
+setting is internal to that fixture. Production caller authentication,
+and coverage of all role mutation paths require separate validation.
