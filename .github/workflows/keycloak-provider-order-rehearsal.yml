@@ -70,16 +70,44 @@ jobs:
           export KC_BOOTSTRAP_ADMIN_PASSWORD="$(openssl rand -hex 32)"
           echo "::add-mask::$KC_BOOTSTRAP_ADMIN_PASSWORD"
           echo "KC_BOOTSTRAP_ADMIN_PASSWORD=$KC_BOOTSTRAP_ADMIN_PASSWORD" >> "$GITHUB_ENV"
+          tls_dir="$RUNNER_TEMP/etr07-keycloak-tls"
+          install -d -m 700 "$tls_dir"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+            -subj /CN=ETR07-Fixture-CA \
+            -addext basicConstraints=critical,CA:TRUE \
+            -addext keyUsage=critical,keyCertSign,cRLSign \
+            -keyout "$tls_dir/ca.key" -out "$tls_dir/ca.pem"
+          openssl req -new -newkey rsa:2048 -nodes \
+            -subj /CN=keycloak.example.invalid \
+            -keyout "$tls_dir/server.key" -out "$tls_dir/server.csr"
+          cat > "$tls_dir/server.ext" <<'EXT'
+          subjectAltName=DNS:keycloak.example.invalid
+          basicConstraints=critical,CA:FALSE
+          keyUsage=critical,digitalSignature,keyEncipherment
+          extendedKeyUsage=serverAuth
+          EXT
+          openssl x509 -req -days 1 -in "$tls_dir/server.csr" \
+            -CA "$tls_dir/ca.pem" -CAkey "$tls_dir/ca.key" -CAcreateserial \
+            -extfile "$tls_dir/server.ext" -out "$tls_dir/server.pem"
+          sudo chown 1000:0 "$tls_dir/server.key"
+          sudo chmod 600 "$tls_dir/server.key"
+          echo "127.0.0.1 keycloak.example.invalid" | sudo tee -a /etc/hosts > /dev/null
+          echo "ETR07_CA_PATH=$tls_dir/ca.pem" >> "$GITHUB_ENV"
           docker run -d --name etr07-keycloak --network host \
+            -v "$tls_dir/server.pem:/opt/keycloak/conf/etr07-server.pem:ro" \
+            -v "$tls_dir/server.key:/opt/keycloak/conf/etr07-server.key:ro" \
             -v "$RUNNER_TEMP/etr07-fixture-execution.jar:/opt/keycloak/providers/etr07-fixture-execution.jar:ro" \
             -e ETR07_FIXTURE_EXECUTION_ENABLED=1 \
             -e KC_BOOTSTRAP_ADMIN_PASSWORD -e KC_BOOTSTRAP_ADMIN_USERNAME=fixture-admin \
             -e KC_DB=postgres -e 'KC_DB_URL=jdbc:postgresql://127.0.0.1:5432/keycloak_fixture?ApplicationName=etr07-keycloak-fixture' \
             -e KC_DB_USERNAME=keycloak_runtime -e KC_DB_PASSWORD \
-            quay.io/keycloak/keycloak:26.8.2 start-dev --http-host=127.0.0.1 --http-port=18080
+            quay.io/keycloak/keycloak:26.8.2 start-dev --http-enabled=false --http-host=127.0.0.1 \
+              --https-port=18443 --hostname=https://keycloak.example.invalid:18443 \
+              --https-certificate-file=/opt/keycloak/conf/etr07-server.pem \
+              --https-certificate-key-file=/opt/keycloak/conf/etr07-server.key
           for attempt in $(seq 1 90); do
-            if curl --fail --silent --max-time 2 \
-                http://127.0.0.1:18080/realms/master/.well-known/openid-configuration > /dev/null; then
+            if curl --fail --silent --max-time 2 --noproxy '*' --cacert "$tls_dir/ca.pem" \
+                https://keycloak.example.invalid:18443/realms/master/.well-known/openid-configuration > /dev/null; then
               exit 0
             fi
             sleep 2
