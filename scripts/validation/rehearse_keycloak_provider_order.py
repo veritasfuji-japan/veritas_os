@@ -1,5 +1,6 @@
 """Exercise provider-local revocation ordering in a disposable Keycloak database."""
 
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 import json
@@ -403,6 +404,29 @@ def service_headers(
     }, token["expires_in"]
 
 
+def admin_auth_hook(oauth: httpx.Client, password: str) -> Callable[[httpx.Request], None]:
+    """Refresh the fixture admin token before dispatching a request."""
+    authorization = ""
+    refresh_at = 0.0
+
+    def attach_token(request: httpx.Request) -> None:
+        nonlocal authorization, refresh_at
+        now = time.monotonic()
+        if not authorization or now >= refresh_at:
+            token = oauth.post("/realms/master/protocol/openid-connect/token", data={
+                "grant_type": "password", "client_id": "admin-cli", "username": "fixture-admin",
+                "password": password,
+            }).raise_for_status().json()
+            lifetime = token["expires_in"]
+            if lifetime <= 0:
+                raise ValueError("Keycloak issued an expired fixture admin token")
+            authorization = f"Bearer {token['access_token']}"
+            refresh_at = now + lifetime - min(10, lifetime / 2)
+        request.headers["Authorization"] = authorization
+
+    return attach_token
+
+
 def run() -> None:
     """Exercise ordering and response/session loss in the disposable rehearsal."""
     dsn = os.environ["ETR07_FIXTURE_DSN"]
@@ -417,18 +441,15 @@ def run() -> None:
     tls = ssl.create_default_context(cafile=tls_dir / "ca.pem")
     tls.load_cert_chain(tls_dir / "client.pem", tls_dir / "client.key")
     with (
-        fixture_client(_ORIGIN, tls) as client,
         fixture_client(_ORIGIN, tls) as oauth,
+        fixture_client(_ORIGIN, tls, event_hooks={
+            "request": [admin_auth_hook(oauth, os.environ["KC_BOOTSTRAP_ADMIN_PASSWORD"])],
+        }) as client,
         psycopg.connect(dsn, autocommit=True) as observer,
         psycopg.connect(dsn) as control,
         psycopg.connect(dsn) as revoker,
         ThreadPoolExecutor(max_workers=2) as pool,
     ):
-        token = client.post("/realms/master/protocol/openid-connect/token", data={
-            "grant_type": "password", "client_id": "admin-cli", "username": "fixture-admin",
-            "password": os.environ["KC_BOOTSTRAP_ADMIN_PASSWORD"],
-        }).raise_for_status().json()["access_token"]
-        client.headers["Authorization"] = f"Bearer {token}"
         client.post("/admin/realms", json={"id": realm_id, "realm": realm, "enabled": True}).raise_for_status()
         root = f"/admin/realms/{realm}"
         client.post(f"{root}/clients", json={"clientId": "etr07-client", "enabled": True}).raise_for_status()

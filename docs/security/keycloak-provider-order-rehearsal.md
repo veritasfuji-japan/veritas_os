@@ -247,6 +247,8 @@ The disposable Keycloak listener requires a client certificate issued by a
 per-run client CA. The rehearsal still verifies the server's certificate
 and DNS identity using its separate server CA. Readiness, admin, OAuth
 and dedicated execution requests use the approved fixture client certificate.
+The rehearsal renews the admin token before expiry without retrying admin
+requests. The service-account token expiry test still uses real expiry.
 
 With server verification enabled, the rehearsal first completes a TLS
 handshake with the valid client certificate. It then requires Keycloak to
