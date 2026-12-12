@@ -6,8 +6,10 @@ import json
 import os
 from pathlib import Path
 from secrets import token_hex
+import ssl
 import time
 from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 import httpx
@@ -22,7 +24,7 @@ from verify_keycloak_fixture_receipt import ReceiptContext, receipt_statement
 from veritas_os.policy.keycloak_role_grant_binding import KeycloakRoleGrantTarget
 from veritas_os.policy.native_bind_authorization import NativeBindAuthorizationArtifact
 
-_ORIGIN = "http://127.0.0.1:18080"
+_ORIGIN = "https://keycloak.example.invalid:18443"
 _BEFORE_INSERT_GATE = 962071
 _AFTER_INSERT_GATE = 962072
 _SCHEMA = f"""
@@ -261,14 +263,49 @@ def terminate_fixture_backend(conn: psycopg.Connection, provider_pid: int, block
         raise AssertionError("disposable Keycloak backend did not terminate")
 
 
+def fixture_client(origin: str, tls: ssl.SSLContext, **options) -> httpx.Client:
+    """Use the pinned fixture origin and verify its certificate before dispatch."""
+    if origin != _ORIGIN:
+        raise ValueError("fixture requires its fixed HTTPS origin")
+    return httpx.Client(base_url=origin, verify=tls, timeout=25, trust_env=False, **options)
+
+
+def check_tls_rejections(
+    endpoint: str, body: bytes, headers: dict[str, str], tls: ssl.SSLContext,
+) -> None:
+    """Fail before HTTP dispatch for an untrusted certificate or wrong server name."""
+    try:
+        with fixture_client(_ORIGIN.replace("https://", "http://", 1), tls):
+            raise AssertionError("plaintext fixture client was created")
+    except ValueError as exc:
+        assert str(exc) == "fixture requires its fixed HTTPS origin"
+
+    for origin, verifier, expected_verification in (
+        (_ORIGIN, ssl.create_default_context(), "unable to get local issuer certificate"),
+        (f"https://127.0.0.1:{urlsplit(_ORIGIN).port}", tls, "ip address mismatch"),
+    ):
+        with httpx.Client(verify=verifier, timeout=5, trust_env=False) as untrusted:
+            try:
+                untrusted.post(origin + endpoint, content=body, headers=headers)
+            except httpx.ConnectError as exc:
+                # HTTPX may preserve the OpenSSL reason only in its error message.
+                detail = str(exc).lower()
+                assert "certificate_verify_failed" in detail, detail
+                assert expected_verification in detail, detail
+            else:
+                raise AssertionError("fixture accepted an invalid TLS identity")
+
+
 class FixtureResponseLost(httpx.ReadError):
     """A successful provider response withheld from the rehearsal caller."""
 
 
-def send_with_response_loss(endpoint: str, body: bytes, headers: dict[str, str]) -> int:
+def send_with_response_loss(
+    endpoint: str, body: bytes, headers: dict[str, str], tls: ssl.SSLContext,
+) -> int:
     """Send the real request once and withhold its response at the caller boundary."""
     sent = 0
-    with httpx.HTTPTransport(retries=0) as wire:
+    with httpx.HTTPTransport(verify=tls, retries=0, trust_env=False) as wire:
         def withhold_response(request: httpx.Request) -> httpx.Response:
             nonlocal sent
             sent += 1
@@ -280,7 +317,7 @@ def send_with_response_loss(endpoint: str, body: bytes, headers: dict[str, str])
                 response.close()
             raise FixtureResponseLost("fixture withheld the successful response", request=request)
 
-        with httpx.Client(transport=httpx.MockTransport(withhold_response), base_url=_ORIGIN, timeout=25) as caller:
+        with fixture_client(_ORIGIN, tls, transport=httpx.MockTransport(withhold_response)) as caller:
             try:
                 caller.post(endpoint, headers=headers, content=body)
             except FixtureResponseLost:
@@ -350,9 +387,10 @@ def run() -> None:
         raise ValueError("rehearsal requires the loopback Keycloak fixture database")
     realm = f"etr07-{uuid4().hex}"
     realm_id = str(uuid4())
+    tls = ssl.create_default_context(cafile=os.environ["ETR07_CA_PATH"])
     with (
-        httpx.Client(base_url=_ORIGIN, timeout=25, trust_env=False) as client,
-        httpx.Client(base_url=_ORIGIN, timeout=25, trust_env=False) as oauth,
+        fixture_client(_ORIGIN, tls) as client,
+        fixture_client(_ORIGIN, tls) as oauth,
         psycopg.connect(dsn, autocommit=True) as observer,
         psycopg.connect(dsn) as control,
         psycopg.connect(dsn) as revoker,
@@ -521,7 +559,7 @@ def run() -> None:
                 assert authorization is not None
                 signed_body = authorization.model_dump_json().encode("utf-8")
                 execution_headers, _ = service_headers(oauth, realm, executor_client, executor_secret)
-                with httpx.Client(base_url=_ORIGIN, headers=execution_headers, timeout=25, trust_env=False) as executor:
+                with fixture_client(_ORIGIN, tls, headers=execution_headers) as executor:
                     first = pool.submit(executor.post, dedicated, content=signed_body)
                     second = pool.submit(executor.post, dedicated, content=signed_body)
                     statuses = [first.result(timeout=28).status_code, second.result(timeout=28).status_code]
@@ -570,7 +608,11 @@ def run() -> None:
                 assert receipt_count(observer, operation_id, user_id, role_id) == 0
                 assert read_consumption(observer, operation_id) is None
 
-                attempts = send_with_response_loss(dedicated, signed_body, execution_headers)
+                check_tls_rejections(dedicated, signed_body, execution_headers, tls)
+                assert mapping_count(observer, user_id, role_id) == 0
+                assert receipt_count(observer, operation_id, user_id, role_id) == 0
+                assert read_consumption(observer, operation_id) is None
+                attempts = send_with_response_loss(dedicated, signed_body, execution_headers, tls)
                 revoke(revoker, user_id, role_id)
                 with psycopg.connect(dsn) as reader:
                     reader.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
@@ -614,6 +656,7 @@ def run() -> None:
                     "stock_admin_and_invalid_endpoint_requests_rejected": True,
                     "other_service_wrong_audience_and_expired_tokens_rejected": True,
                     "missing_operation_authorization_rejected": True,
+                    "plaintext_untrusted_ca_and_wrong_hostname_rejected": True,
                     "committed_native_consumptions": 1,
                     "reconciliation_read_only": True,
                     "role_assignment_requests": attempts,

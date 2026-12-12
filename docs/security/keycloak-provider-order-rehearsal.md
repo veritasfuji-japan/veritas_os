@@ -220,3 +220,23 @@ continue to exercise the approved service credential.
 Client configuration, secrets and HTTP traffic are confined to the disposable
 loopback rehearsal. Production transport, credential provisioning and
 rotation, and other deployment paths remain outside this scope.
+
+## Verified HTTPS transport (ETR-07M)
+
+CI starts the disposable loopback Keycloak over HTTPS at a fixed DNS name
+with a certificate signed by a per-run fixture CA. The rehearsal checks
+that CA and the server's DNS identity for admin, OAuth and dedicated
+execution requests. Requests ignore proxy settings from the environment.
+Keycloak runs in normal server mode with plaintext HTTP disabled. After
+verified HTTPS is ready, CI requires a refused TCP connection on the
+configured plaintext port.
+
+The rehearsal rejects a plaintext origin before dispatch and verifies that
+a missing trusted CA or mismatched server identity stops the TLS handshake
+before HTTP credentials or the signed operation are sent. Those checks
+must leave zero new consumptions, role mappings and receipts.
+
+The authorized response-loss case still sends one request over verified
+HTTPS and reconciles the durable records without replaying the operation.
+Production mTLS, certificate provisioning and rotation require separate
+validation.
