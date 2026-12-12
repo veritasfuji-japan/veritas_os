@@ -198,3 +198,25 @@ The extension is loaded only by the disposable rehearsal and depends on
 the trusted Keycloak process and fixture database. The transaction-local
 setting is internal to that fixture. Production caller authentication,
 and coverage of all role mutation paths require separate validation.
+
+## Dedicated endpoint service identity (ETR-07L)
+
+The fixture endpoint uses Keycloak's bearer-token authenticator in the target
+realm and requires the `etr07-execution` audience. It also pins the calling
+client to `etr07-executor` and requires the subject to be that client's
+service account. The fixture resource is explicitly enabled in rehearsal CI.
+The Native Bind Authorization still supplies the separate, operation-specific
+permission inside the provider transaction.
+
+The rehearsal obtains short-lived client-credentials tokens from real
+Keycloak. With a valid native authorization, missing caller credentials,
+a different service with the correct audience, the correct service without
+the audience, and an expired token must each receive HTTP 403. The approved
+service also tests a missing or invalid operation authorization. No
+consumption, mapping or receipt may be written until both checks pass.
+Concurrent and replay checks and read-only response-loss reconciliation
+continue to exercise the approved service credential.
+
+Client configuration, secrets and HTTP traffic are confined to the disposable
+loopback rehearsal. Production transport, credential provisioning and
+rotation, and other deployment paths remain outside this scope.

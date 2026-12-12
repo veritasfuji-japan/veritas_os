@@ -70,12 +70,9 @@ jobs:
           export KC_BOOTSTRAP_ADMIN_PASSWORD="$(openssl rand -hex 32)"
           echo "::add-mask::$KC_BOOTSTRAP_ADMIN_PASSWORD"
           echo "KC_BOOTSTRAP_ADMIN_PASSWORD=$KC_BOOTSTRAP_ADMIN_PASSWORD" >> "$GITHUB_ENV"
-          export ETR07_FIXTURE_EXECUTION_TOKEN="$(openssl rand -hex 32)"
-          echo "::add-mask::$ETR07_FIXTURE_EXECUTION_TOKEN"
-          echo "ETR07_FIXTURE_EXECUTION_TOKEN=$ETR07_FIXTURE_EXECUTION_TOKEN" >> "$GITHUB_ENV"
           docker run -d --name etr07-keycloak --network host \
             -v "$RUNNER_TEMP/etr07-fixture-execution.jar:/opt/keycloak/providers/etr07-fixture-execution.jar:ro" \
-            -e ETR07_FIXTURE_EXECUTION_TOKEN \
+            -e ETR07_FIXTURE_EXECUTION_ENABLED=1 \
             -e KC_BOOTSTRAP_ADMIN_PASSWORD -e KC_BOOTSTRAP_ADMIN_USERNAME=fixture-admin \
             -e KC_DB=postgres -e 'KC_DB_URL=jdbc:postgresql://127.0.0.1:5432/keycloak_fixture?ApplicationName=etr07-keycloak-fixture' \
             -e KC_DB_USERNAME=keycloak_runtime -e KC_DB_PASSWORD \

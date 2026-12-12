@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 import json
 import os
 from pathlib import Path
+from secrets import token_hex
 import time
 from tempfile import TemporaryDirectory
 from uuid import UUID, uuid4
@@ -289,6 +290,56 @@ def send_with_response_loss(endpoint: str, body: bytes, headers: dict[str, str])
     raise AssertionError("caller unexpectedly received a response")
 
 
+def provision_execution_clients(admin: httpx.Client, root: str) -> dict[str, str]:
+    """Create confidential fixture callers with an optional execution audience."""
+    created_scope = admin.post(f"{root}/client-scopes", json={
+        "name": "etr07-execution-audience",
+        "protocol": "openid-connect",
+        "protocolMappers": [{
+            "name": "execution audience",
+            "protocol": "openid-connect",
+            "protocolMapper": "oidc-audience-mapper",
+            "config": {"included.custom.audience": "etr07-execution", "access.token.claim": "true"},
+        }],
+    }).raise_for_status()
+    scope_id = created_scope.headers["Location"].rsplit("/", 1)[-1]
+    credentials = {}
+    for name in ("etr07-executor", "etr07-other-executor"):
+        secret = token_hex(32)
+        created_client = admin.post(f"{root}/clients", json={
+            "clientId": name,
+            "protocol": "openid-connect",
+            "enabled": True,
+            "publicClient": False,
+            "secret": secret,
+            "clientAuthenticatorType": "client-secret",
+            "serviceAccountsEnabled": True,
+            "standardFlowEnabled": False,
+            "directAccessGrantsEnabled": False,
+            "attributes": {"access.token.lifespan": "12"},
+        }).raise_for_status()
+        client_id = created_client.headers["Location"].rsplit("/", 1)[-1]
+        admin.put(f"{root}/clients/{client_id}/optional-client-scopes/{scope_id}").raise_for_status()
+        credentials[name] = secret
+    return credentials
+
+
+def service_headers(
+    client: httpx.Client, realm: str, client_id: str, secret: str, *, correct_audience: bool = True,
+) -> tuple[dict[str, str], int]:
+    """Obtain a real service-account token without carrying the fixture admin credential."""
+    data = {"grant_type": "client_credentials", "client_id": client_id, "client_secret": secret}
+    if correct_audience:
+        data["scope"] = "etr07-execution-audience"
+    token = client.post(
+        f"/realms/{realm}/protocol/openid-connect/token", data=data,
+    ).raise_for_status().json()
+    return {
+        "Authorization": f"Bearer {token['access_token']}",
+        "Content-Type": "application/json",
+    }, token["expires_in"]
+
+
 def run() -> None:
     """Exercise ordering and response/session loss in the disposable rehearsal."""
     dsn = os.environ["ETR07_FIXTURE_DSN"]
@@ -301,6 +352,7 @@ def run() -> None:
     realm_id = str(uuid4())
     with (
         httpx.Client(base_url=_ORIGIN, timeout=25, trust_env=False) as client,
+        httpx.Client(base_url=_ORIGIN, timeout=25, trust_env=False) as oauth,
         psycopg.connect(dsn, autocommit=True) as observer,
         psycopg.connect(dsn) as control,
         psycopg.connect(dsn) as revoker,
@@ -319,6 +371,12 @@ def run() -> None:
         client.post(role_path, json={"name": "etr07-role"}).raise_for_status()
         role = client.get(f"{role_path}/etr07-role").raise_for_status().json()
         role_id = role["id"]
+        credentials = provision_execution_clients(client, root)
+        executor_client = "etr07-executor"
+        executor_secret = credentials[executor_client]
+        expired_headers, expires_in = service_headers(oauth, realm, executor_client, executor_secret)
+        assert 0 < expires_in <= 12
+        expiry_check_at = time.monotonic() + expires_in + 2
         install_provider_verifier(observer)
         observer.execute(_SCHEMA)
 
@@ -340,10 +398,6 @@ def run() -> None:
             "missing_native_admission", "duplicate_native_admission", "missing_provider_pin", *signature_denials,
         )
         dedicated_cases = ("dedicated_concurrent", "post_commit_response_loss", "missing_provider_pin", *signature_denials)
-        execution_headers = {
-            "Content-Type": "application/json",
-            "X-Veritas-Fixture-Token": os.environ["ETR07_FIXTURE_EXECUTION_TOKEN"],
-        }
         committed_authorization: NativeBindAuthorizationArtifact | None = None
         for order in (
             "revocation_first", "mutation_first", *loss_gates,
@@ -361,6 +415,8 @@ def run() -> None:
             )
             assert mapping_count(observer, user_id, role_id) == 0
             assert receipt_count(observer, operation_id, user_id, role_id) == 0
+            if order == "post_commit_response_loss":
+                time.sleep(max(0, expiry_check_at - time.monotonic()))
             authorization = None
             post_arguments = {"json": [role]}
             if order in native_cases:
@@ -419,7 +475,8 @@ def run() -> None:
                          operation_id),
                     )
                 if order in dedicated_cases:
-                    rejection = client.post(dedicated, headers=execution_headers, content=artifact_json)
+                    execution_headers, _ = service_headers(oauth, realm, executor_client, executor_secret)
+                    rejection = oauth.post(dedicated, headers=execution_headers, content=artifact_json)
                 else:
                     rejection = client.post(endpoint, json=[role])
                 assert 400 <= rejection.status_code < 600
@@ -463,6 +520,7 @@ def run() -> None:
             elif order == "dedicated_concurrent":
                 assert authorization is not None
                 signed_body = authorization.model_dump_json().encode("utf-8")
+                execution_headers, _ = service_headers(oauth, realm, executor_client, executor_secret)
                 with httpx.Client(base_url=_ORIGIN, headers=execution_headers, timeout=25, trust_env=False) as executor:
                     first = pool.submit(executor.post, dedicated, content=signed_body)
                     second = pool.submit(executor.post, dedicated, content=signed_body)
@@ -493,13 +551,21 @@ def run() -> None:
                 assert 400 <= client.post(endpoint, content=binding.body, headers={
                     "Content-Type": "application/json",
                 }).status_code < 600
-                unauthenticated = client.post(dedicated, content=signed_body, headers={
-                    "Content-Type": "application/json",
-                })
-                assert unauthenticated.status_code == 403
-                assert unauthenticated.headers["content-type"].split(";", 1)[0] == "text/plain"
+                other = "etr07-other-executor"
+                other_headers, _ = service_headers(oauth, realm, other, credentials[other])
+                wrong_audience_headers, _ = service_headers(
+                    oauth, realm, executor_client, executor_secret, correct_audience=False,
+                )
+                for rejected_headers in (
+                    {"Content-Type": "application/json"}, other_headers, wrong_audience_headers, expired_headers,
+                ):
+                    denied = oauth.post(dedicated, content=signed_body, headers=rejected_headers)
+                    assert denied.status_code == 403
+                    assert denied.headers["content-type"].split(";", 1)[0] == "text/plain"
+                execution_headers, _ = service_headers(oauth, realm, executor_client, executor_secret)
+                assert oauth.post(dedicated, headers=execution_headers, content=b"").status_code == 400
                 untrusted_artifact = {**artifact, "authorization_signature": "A" * 88}
-                assert 400 <= client.post(dedicated, headers=execution_headers, json=untrusted_artifact).status_code < 600
+                assert 400 <= oauth.post(dedicated, headers=execution_headers, json=untrusted_artifact).status_code < 600
                 assert mapping_count(observer, user_id, role_id) == 0
                 assert receipt_count(observer, operation_id, user_id, role_id) == 0
                 assert read_consumption(observer, operation_id) is None
@@ -546,6 +612,8 @@ def run() -> None:
                     "runtime_trust_mutations_rejected": True,
                     "dedicated_execution_endpoint_verified": True,
                     "stock_admin_and_invalid_endpoint_requests_rejected": True,
+                    "other_service_wrong_audience_and_expired_tokens_rejected": True,
+                    "missing_operation_authorization_rejected": True,
                     "committed_native_consumptions": 1,
                     "reconciliation_read_only": True,
                     "role_assignment_requests": attempts,

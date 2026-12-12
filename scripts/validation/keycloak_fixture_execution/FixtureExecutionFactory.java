@@ -3,7 +3,6 @@ package org.veritas.rehearsal;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.util.UUID;
 
 import jakarta.ws.rs.Consumes;
@@ -11,6 +10,7 @@ import jakarta.ws.rs.HeaderParam;
 import jakarta.ws.rs.POST;
 import jakarta.ws.rs.Path;
 import jakarta.ws.rs.PathParam;
+import jakarta.ws.rs.core.HttpHeaders;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.ext.Provider;
@@ -18,6 +18,7 @@ import jakarta.ws.rs.ext.Provider;
 import org.keycloak.connections.jpa.JpaConnectionProvider;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.KeycloakSessionFactory;
+import org.keycloak.services.managers.AppAuthManager;
 import org.keycloak.services.resource.RealmResourceProvider;
 import org.keycloak.services.resource.RealmResourceProviderFactory;
 import org.keycloak.Config;
@@ -54,6 +55,8 @@ public final class FixtureExecutionFactory implements RealmResourceProviderFacto
     @Provider
     public static final class FixtureExecutionResource {
         private static final int MAX_AUTHORIZATION_BYTES = 262_144;
+        private static final String CALLER_CLIENT = "etr07-executor";
+        private static final String EXECUTION_AUDIENCE = "etr07-execution";
         private final KeycloakSession session;
 
         public FixtureExecutionResource(KeycloakSession session) {
@@ -71,22 +74,33 @@ public final class FixtureExecutionFactory implements RealmResourceProviderFacto
         @Path("users/{userId}/roles/{roleId}")
         @Consumes(MediaType.APPLICATION_JSON)
         public Response grant(
-            @HeaderParam("X-Veritas-Fixture-Token") String token,
+            @HeaderParam(HttpHeaders.AUTHORIZATION) String authorizationHeader,
             @PathParam("userId") UUID userId,
             @PathParam("roleId") UUID roleId,
             InputStream body
         ) throws IOException {
             var realm = session.getContext().getRealm();
-            var secret = System.getenv("ETR07_FIXTURE_EXECUTION_TOKEN");
-            if (secret == null || secret.length() < 64 || realm == null || !realm.getName().startsWith("etr07-")) {
+            if (!"1".equals(System.getenv("ETR07_FIXTURE_EXECUTION_ENABLED"))
+                || realm == null || !realm.getName().startsWith("etr07-")) {
                 return rejection(Response.Status.NOT_FOUND);
             }
-            if (token == null || !MessageDigest.isEqual(
-                secret.getBytes(StandardCharsets.UTF_8), token.getBytes(StandardCharsets.UTF_8)
-            )) {
+            if (authorizationHeader == null || !authorizationHeader.startsWith("Bearer ")
+                || authorizationHeader.length() <= 7 || authorizationHeader.length() > 16_384) {
+                return rejection(Response.Status.FORBIDDEN);
+            }
+            var caller = new AppAuthManager.BearerTokenAuthenticator(session)
+                .setAudience(EXECUTION_AUDIENCE)
+                .setTokenString(authorizationHeader.substring(7))
+                .authenticate();
+            if (caller == null || caller.client() == null || !CALLER_CLIENT.equals(caller.client().getClientId())
+                || !caller.client().isServiceAccountsEnabled()
+                || !caller.client().getId().equals(caller.user().getServiceAccountClientLink())) {
                 return rejection(Response.Status.FORBIDDEN);
             }
 
+            if (body == null) {
+                return rejection(Response.Status.BAD_REQUEST);
+            }
             byte[] artifact = body.readNBytes(MAX_AUTHORIZATION_BYTES + 1);
             if (artifact.length == 0 || artifact.length > MAX_AUTHORIZATION_BYTES) {
                 return rejection(Response.Status.BAD_REQUEST);
