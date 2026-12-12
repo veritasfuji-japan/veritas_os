@@ -136,6 +136,28 @@ jobs:
           issue("alternate-client", ca=trusted, expires=now + day)
           issue("expired-client", ca=trusted, expires=now - day)
           issue("untrusted-client", ca=untrusted, expires=now + day)
+
+          revocation = directory / "revocation"
+          revocation.mkdir(mode=0o755)
+          alternate = x509.load_pem_x509_certificate((directory / "alternate-client.pem").read_bytes())
+          retired = (
+              x509.RevokedCertificateBuilder().serial_number(alternate.serial_number)
+              .revocation_date(now - timedelta(minutes=1)).build()
+          )
+          issuer, signing_key = trusted
+          current = x509.CertificateRevocationListBuilder().issuer_name(issuer)
+          current = current.last_update(now - timedelta(minutes=1)).next_update(now + day)
+          stale = x509.CertificateRevocationListBuilder().issuer_name(issuer)
+          stale = stale.last_update(now - 2 * day).next_update(now - day)
+          for name, crl, key in (
+              ("active", current, signing_key),
+              ("revoked", current.add_revoked_certificate(retired), signing_key),
+              ("stale", stale, signing_key),
+              ("invalid-signature", current, untrusted[1]),
+          ):
+              (revocation / f"{name}.pem").write_bytes(
+                  crl.sign(key, hashes.SHA256()).public_bytes(serialization.Encoding.PEM),
+              )
           PYTHON
           sudo chown 1000:0 "$tls_dir/server.key"
           sudo chmod 600 "$tls_dir/server.key"
@@ -146,6 +168,7 @@ jobs:
           cat "$tls_dir/client-ca.pem" "$tls_dir/retiring-client-ca.pem" > "$tls_dir/trust/client-ca.pem"
           docker run -d --name etr07-keycloak --network host \
             -v "$tls_dir/trust:/opt/keycloak/conf/etr07-trust:ro" \
+            -v "$tls_dir/revocation:/opt/keycloak/conf/etr07-revocation:ro" \
             -v "$tls_dir/server.pem:/opt/keycloak/conf/etr07-server.pem:ro" \
             -v "$tls_dir/server.key:/opt/keycloak/conf/etr07-server.key:ro" \
             -v "$RUNNER_TEMP/etr07-fixture-execution.jar:/opt/keycloak/providers/etr07-fixture-execution.jar:ro" \
