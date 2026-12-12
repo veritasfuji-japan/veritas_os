@@ -679,6 +679,29 @@ def run() -> None:
                     denied = alternate.post(dedicated, headers=execution_headers, content=signed_body)
                     assert denied.status_code == 401
                     assert denied.headers["www-authenticate"] == 'Bearer error="invalid_token"'
+                    alternate_headers, _ = service_headers(alternate, realm, executor_client, executor_secret)
+                    assert alternate.post(dedicated, headers=alternate_headers, content=b"").status_code == 400
+                    revocation = tls_dir / "revocation"
+                    active_crl = revocation / "active.pem"
+                    pending_crl = revocation / "pending.pem"
+                    revoked_crl = (revocation / "revoked.pem").read_bytes()
+                    pending_crl.write_bytes(revoked_crl)
+                    pending_crl.replace(active_crl)
+                    denied = alternate.post(dedicated, headers=alternate_headers, content=signed_body)
+                    assert denied.status_code == 403
+
+                execution_headers, _ = service_headers(oauth, realm, executor_client, executor_secret)
+                try:
+                    active_crl.unlink()
+                    assert oauth.post(dedicated, headers=execution_headers, content=signed_body).status_code == 503
+                    for invalid_crl in ("stale", "invalid-signature"):
+                        pending_crl.write_bytes((revocation / f"{invalid_crl}.pem").read_bytes())
+                        pending_crl.replace(active_crl)
+                        assert oauth.post(dedicated, headers=execution_headers, content=signed_body).status_code == 503
+                finally:
+                    pending_crl.write_bytes(revoked_crl)
+                    pending_crl.replace(active_crl)
+
                 assert oauth.post(dedicated, headers=execution_headers, content=b"").status_code == 400
                 untrusted_artifact = {**artifact, "authorization_signature": "A" * 88}
                 assert 400 <= oauth.post(dedicated, headers=execution_headers, json=untrusted_artifact).status_code < 600
@@ -692,6 +715,7 @@ def run() -> None:
                 assert receipt_count(observer, operation_id, user_id, role_id) == 0
                 assert read_consumption(observer, operation_id) is None
                 print("Keycloak rejected unbound tokens and certificate mismatches without provider writes")
+                print("Keycloak rejected a revoked certificate and missing, stale or invalid CRLs without writes")
                 execution_headers, _ = service_headers(oauth, realm, executor_client, executor_secret)
                 attempts = send_with_response_loss(dedicated, signed_body, execution_headers, tls)
                 revoke(revoker, user_id, role_id)
@@ -740,6 +764,7 @@ def run() -> None:
                     "plaintext_untrusted_ca_and_wrong_hostname_rejected": True,
                     "missing_untrusted_and_expired_client_certificates_rejected": True,
                     "unbound_token_and_different_trusted_certificate_rejected": True,
+                    "revoked_certificate_and_unverifiable_revocation_status_rejected": True,
                     "committed_native_consumptions": 1,
                     "reconciliation_read_only": True,
                     "role_assignment_requests": attempts,

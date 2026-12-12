@@ -298,3 +298,23 @@ authorization and receipt rehearsal then runs with the replacement client.
 This tests CA retirement with an explicit restart. Per-certificate
 revocation, uninterrupted rotation, and production custody and deployment
 require separate validation.
+
+## Client certificate revocation rehearsal
+
+The dedicated fixture execution endpoint reads a current, signed CRL for
+the active client CA before reading the operation body. It verifies the
+client issuer, CRL issuer, signature and validity window. A listed client
+certificate is refused even when its certificate-bound token remains valid.
+An unavailable, stale or improperly signed CRL makes execution unavailable.
+
+The rehearsal obtains a bound token for a second certificate issued by
+the same CA, then publishes a CRL that revokes only that certificate.
+The original token must be rejected before any consumption, role mapping
+or receipt is written. With the same CRL in place, a request using the
+unrevoked certificate still completes once and reconciles after response
+loss without retry.
+
+This is a provider-side check on the dedicated fixture route. CI controls
+the local, read-only public CRL mount and its publication. Production CRL
+distribution, rollback protection, and enforcement on other routes
+require separate validation.

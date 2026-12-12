@@ -3,6 +3,13 @@ package org.veritas.rehearsal;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.security.GeneralSecurityException;
+import java.security.cert.CRLException;
+import java.security.cert.CertificateFactory;
+import java.security.cert.X509CRL;
+import java.security.cert.X509Certificate;
+import java.util.Date;
 import java.util.UUID;
 
 import jakarta.ws.rs.Consumes;
@@ -22,6 +29,7 @@ import org.keycloak.services.managers.AppAuthManager;
 import org.keycloak.services.resource.RealmResourceProvider;
 import org.keycloak.services.resource.RealmResourceProviderFactory;
 import org.keycloak.services.util.MtlsHoKTokenUtil;
+import org.keycloak.services.x509.X509ClientCertificateLookup;
 import org.keycloak.Config;
 
 /** Disposable, opt-in endpoint for the signed role-grant rehearsal. */
@@ -71,6 +79,38 @@ public final class FixtureExecutionFactory implements RealmResourceProviderFacto
                 .build();
         }
 
+        private boolean clientCertificateRevoked() throws GeneralSecurityException, IOException {
+            var request = session.getContext().getHttpRequest();
+            var lookup = session.getProvider(X509ClientCertificateLookup.class);
+            var chain = lookup == null ? null : lookup.getCertificateChain(request);
+            if (chain == null || chain.length == 0) {
+                throw new CRLException("Client certificate unavailable");
+            }
+
+            var certificates = CertificateFactory.getInstance("X.509");
+            X509Certificate issuer;
+            try (var input = Files.newInputStream(java.nio.file.Path.of("/opt/keycloak/conf/etr07-trust/client-ca.pem"))) {
+                issuer = (X509Certificate) certificates.generateCertificate(input);
+            }
+            X509CRL crl;
+            try (var input = Files.newInputStream(java.nio.file.Path.of("/opt/keycloak/conf/etr07-revocation/active.pem"))) {
+                crl = (X509CRL) certificates.generateCRL(input);
+            }
+
+            var now = new Date();
+            var clientCertificate = chain[0];
+            if (!issuer.getSubjectX500Principal().equals(clientCertificate.getIssuerX500Principal())
+                || !issuer.getSubjectX500Principal().equals(crl.getIssuerX500Principal())
+                || crl.hasUnsupportedCriticalExtension() || crl.getThisUpdate().after(now)
+                || crl.getNextUpdate() == null || !now.before(crl.getNextUpdate())) {
+                throw new CRLException("Invalid or stale client certificate revocation list");
+            }
+            issuer.checkValidity(now);
+            clientCertificate.verify(issuer.getPublicKey());
+            crl.verify(issuer.getPublicKey());
+            return crl.getRevokedCertificate(clientCertificate.getSerialNumber()) != null;
+        }
+
         @POST
         @Path("users/{userId}/roles/{roleId}")
         @Consumes(MediaType.APPLICATION_JSON)
@@ -106,6 +146,14 @@ public final class FixtureExecutionFactory implements RealmResourceProviderFacto
                 return Response.status(Response.Status.UNAUTHORIZED)
                     .header(HttpHeaders.WWW_AUTHENTICATE, "Bearer error=\"invalid_token\"")
                     .build();
+            }
+
+            try {
+                if (clientCertificateRevoked()) {
+                    return rejection(Response.Status.FORBIDDEN);
+                }
+            } catch (GeneralSecurityException | IOException e) {
+                return rejection(Response.Status.SERVICE_UNAVAILABLE);
             }
 
             if (body == null) {
