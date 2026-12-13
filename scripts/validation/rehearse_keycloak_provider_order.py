@@ -1079,11 +1079,38 @@ def run() -> None:
                     finally:
                         unavailable_record.rename(record_path)
                     assert not journal.exists()
+                    with psycopg.connect(store_dsn) as store:
+                        assert store.execute(
+                            "SELECT 1 FROM fixture_dispatch_reservation WHERE realm = %s AND operation_id = %s",
+                            (realm, str(operation_id)),
+                        ).fetchone() is None
+                    # The denial suite can outlast the first grant. No caller reserved
+                    # or sent this operation, so stage a fresh fixture grant before sending.
+                    with TemporaryDirectory() as capture:
+                        authorization, binding, pinned_key = verify_fixture_grant(Path(capture), target)
+                    assert binding.endpoint_url == expected_endpoint
+                    with observer.transaction():
+                        observer.execute(
+                            """UPDATE etr07_native_provider_pin SET public_key = %s, reference = %s
+                               WHERE operation_id = %s""",
+                            (pinned_key, binding.reference, operation_id),
+                        )
+                        observer.execute(
+                            """UPDATE etr07_order_fixture SET authorization_id = %s, authorization_hash = %s
+                               WHERE operation_id = %s""",
+                            (authorization.authorization_id, authorization.authorization_hash, operation_id),
+                        )
+                    dispatch.update(
+                        authorization_id=authorization.authorization_id,
+                        authorization_hash=authorization.authorization_hash,
+                        body=authorization.model_dump_json(),
+                    )
                     dispatch["headers"], _ = service_headers(oauth, realm, executor_client, executor_secret)
                     repeated = json.dumps(dispatch) + "\n"
-                    assert run_reserved_caller(command, repeated) == [
+                    outcome = run_reserved_caller(command, repeated)
+                    assert outcome == [
                         {"dispatches": 1, "observation": "SENT"}, {"http_status": 204},
-                    ]
+                    ], outcome
                     assert run_reserved_caller(command, repeated) == [{"dispatches": 0, "observation": "VERIFIED"}]
 
                 assert mapping_count(observer, user_id, role_id) == 1
