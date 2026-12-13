@@ -742,8 +742,8 @@ def run() -> None:
                         wire.shutdown(socket.SHUT_RDWR)
                         try:
                             response = effect.result(timeout=12)
-                        except (RemoteDisconnected, ConnectionResetError, ssl.SSLEOFError):
-                            pass
+                        except (RemoteDisconnected, BrokenPipeError, ConnectionResetError, ssl.SSLEOFError) as exc:
+                            print(f"{order}: response read failed after socket shutdown ({type(exc).__name__})")
                         else:
                             response.close()
                             raise AssertionError(f"{order}: caller received HTTP {response.status}")
