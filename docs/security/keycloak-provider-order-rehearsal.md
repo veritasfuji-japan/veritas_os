@@ -508,3 +508,26 @@ This exercises logical table restore with quiesced callers and separate
 fixture storage. Production custody of the recovery record, physical
 PostgreSQL restoration, restore with in-flight callers, rollback of both stores
 and integration with production recovery approval remain outside this rehearsal.
+
+### Signed recovery release
+
+The disposable controller pins a dedicated Ed25519 approval public key in the
+independent recovery record before the rehearsal. Entering recovery increments a
+generation in that record. The release statement binds a versioned purpose,
+the fixture realm and reservation service, the recovery generation, the digest
+of every exact reservation, and an expiry. Release compares the restored table
+with the independent record and verifies the approval under lock. The same
+SQLite transaction clears the pending state, consuming the release for that
+generation.
+
+The rehearsal supplies absent, expired, wrong-store, wrong-snapshot and
+untrusted-signer approvals. It also reuses a consumed approval while the gate
+is open and in a later generation over the same snapshot. Rejected approvals
+leave pending recovery closed to new sends. A valid current approval allows the
+existing execution path to proceed, including its per-operation signed
+authorization checks.
+
+The test controller holds the fixture approver's private key and coordinates
+recovery. The release verifier uses only the pinned public key. Custody in a
+separate production service, production recovery policy, and rollback of the
+independent recovery record are outside this rehearsal.

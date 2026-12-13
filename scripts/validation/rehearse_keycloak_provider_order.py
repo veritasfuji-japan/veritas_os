@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 from http.client import HTTPSConnection, RemoteDisconnected
 import json
@@ -29,7 +30,13 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.errors import InsufficientPrivilege
 
 from keycloak_rehearsal_native_grant import verify_fixture_grant
-from rehearse_keycloak_reservation_recovery import initialize, mark_pending, release_recovery
+from rehearse_keycloak_reservation_recovery import (
+    ReleaseApproval,
+    ReleaseRequest,
+    initialize,
+    mark_pending,
+    release_recovery,
+)
 from verify_keycloak_fixture_receipt import ReceiptContext, receipt_statement
 from veritas_os.policy.keycloak_role_grant_binding import KeycloakRoleGrantTarget
 from veritas_os.policy.native_bind_authorization import NativeBindAuthorizationArtifact
@@ -617,7 +624,8 @@ def run() -> None:
         store_dsn = os.environ["ETR07_SHARED_RESERVATION_DSN"]
         store_container = os.environ["ETR07_RESERVATION_CONTAINER_ID"]
         record_path = Path(os.environ["ETR07_RESERVATION_RECOVERY_RECORD"])
-        initialize(record_path)
+        recovery_approver = Ed25519PrivateKey.generate()
+        initialize(record_path, f"{realm}/{store_container}", recovery_approver.public_key().public_bytes_raw())
         dedicated_success_cases = (
             "dedicated_concurrent", "post_commit_response_loss", *proxy_loss_cases, *caller_restart_cases,
             shared_reservation_case, shared_restore_case,
@@ -1022,9 +1030,13 @@ def run() -> None:
                     dispatch["headers"], _ = service_headers(oauth, realm, executor_client, executor_secret)
                     repeated = json.dumps(dispatch) + "\n"
                     assert run_reserved_caller(command, repeated) == blocked
-                    mark_pending(record_path)
-                    released_with_old_store = release_recovery(store_dsn, record_path)
-                    assert not released_with_old_store
+                    def approve(request: ReleaseRequest, *, lifetime: int = 120) -> ReleaseApproval:
+                        expires_at = int(time.time()) + lifetime
+                        return ReleaseApproval(expires_at, recovery_approver.sign(request.signing_payload(expires_at)))
+
+                    request = mark_pending(record_path)
+                    valid_approval = approve(request)
+                    assert not release_recovery(store_dsn, record_path, valid_approval)
 
                     restore_reservations(store_container, latest_reservations)
                     assert run_reserved_caller(command, repeated) == blocked
@@ -1035,8 +1047,30 @@ def run() -> None:
                     with psycopg.connect(store_dsn) as store:
                         assert store.execute("SELECT count(*) FROM fixture_dispatch_reservation").fetchone() == (1,)
 
-                    released_with_matching_store = release_recovery(store_dsn, record_path)
-                    assert released_with_matching_store
+                    denied_approvals = {
+                        "absent": None,
+                        "expired": approve(request, lifetime=-1),
+                        "other_scope": approve(replace(request, scope="different-reservation-store")),
+                        "other_snapshot": approve(replace(request, snapshot_digest="0" * 64)),
+                        "untrusted_signer": replace(valid_approval, signature=Ed25519PrivateKey.generate().sign(
+                            request.signing_payload(valid_approval.expires_at),
+                        )),
+                    }
+                    for invalid in denied_approvals.values():
+                        assert not release_recovery(store_dsn, record_path, invalid)
+                        assert run_reserved_caller(command, repeated) == blocked
+                    assert release_recovery(store_dsn, record_path, valid_approval)
+                    assert not release_recovery(store_dsn, record_path, valid_approval)
+
+                    next_request = mark_pending(record_path)
+                    assert next_request.snapshot_digest == request.snapshot_digest
+                    assert next_request.generation == request.generation + 1
+                    assert not release_recovery(store_dsn, record_path, valid_approval)
+                    assert run_reserved_caller(command, repeated) == blocked
+                    assert mapping_count(observer, user_id, role_id) == 0
+                    assert receipt_count(observer, operation_id, user_id, role_id) == 0
+                    assert read_consumption(observer, operation_id) is None
+                    assert release_recovery(store_dsn, record_path, approve(next_request))
                     unavailable_record = record_path.with_suffix(".unavailable")
                     record_path.rename(unavailable_record)
                     try:
@@ -1045,11 +1079,38 @@ def run() -> None:
                     finally:
                         unavailable_record.rename(record_path)
                     assert not journal.exists()
+                    with psycopg.connect(store_dsn) as store:
+                        assert store.execute(
+                            "SELECT 1 FROM fixture_dispatch_reservation WHERE realm = %s AND operation_id = %s",
+                            (realm, str(operation_id)),
+                        ).fetchone() is None
+                    # The denial suite can outlast the first grant. No caller reserved
+                    # or sent this operation, so stage a fresh fixture grant before sending.
+                    with TemporaryDirectory() as capture:
+                        authorization, binding, pinned_key = verify_fixture_grant(Path(capture), target)
+                    assert binding.endpoint_url == expected_endpoint
+                    with observer.transaction():
+                        observer.execute(
+                            """UPDATE etr07_native_provider_pin SET public_key = %s, reference = %s
+                               WHERE operation_id = %s""",
+                            (pinned_key, binding.reference, operation_id),
+                        )
+                        observer.execute(
+                            """UPDATE etr07_order_fixture SET authorization_id = %s, authorization_hash = %s
+                               WHERE operation_id = %s""",
+                            (authorization.authorization_id, authorization.authorization_hash, operation_id),
+                        )
+                    dispatch.update(
+                        authorization_id=authorization.authorization_id,
+                        authorization_hash=authorization.authorization_hash,
+                        body=authorization.model_dump_json(),
+                    )
                     dispatch["headers"], _ = service_headers(oauth, realm, executor_client, executor_secret)
                     repeated = json.dumps(dispatch) + "\n"
-                    assert run_reserved_caller(command, repeated) == [
+                    outcome = run_reserved_caller(command, repeated)
+                    assert outcome == [
                         {"dispatches": 1, "observation": "SENT"}, {"http_status": 204},
-                    ]
+                    ], outcome
                     assert run_reserved_caller(command, repeated) == [{"dispatches": 0, "observation": "VERIFIED"}]
 
                 assert mapping_count(observer, user_id, role_id) == 1
@@ -1063,6 +1124,8 @@ def run() -> None:
                     "dispatches_with_missing_recovery_record": 0,
                     "dispatches_after_current_store_restore_before_release": 0,
                     "explicit_release_after_matching_restore": True,
+                    "rejected_release_approvals": [*denied_approvals, "consumed", "previous_generation"],
+                    "dispatches_with_invalid_release_approval": 0,
                     "fresh_dispatches_after_release": 1,
                     "repeat_dispatches_after_release": 0,
                     "reconciliation": "VERIFIED",
@@ -1071,6 +1134,7 @@ def run() -> None:
                     "committed_native_consumptions": 1,
                 }
                 print("Shared reservation restore: zero resends after rollback, zero new sends before release, one fresh send after release")
+                print("Signed recovery release: absent, expired, wrong scope, wrong snapshot, untrusted signer and reused approvals rejected")
                 continue
             elif order == "dedicated_concurrent":
                 assert authorization is not None

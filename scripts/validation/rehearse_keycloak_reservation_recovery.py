@@ -2,10 +2,47 @@
 
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from hashlib import sha256
+import json
 from pathlib import Path
 import sqlite3
+from time import time
 
 import psycopg
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+
+@dataclass(frozen=True)
+class ReleaseRequest:
+    """Exact recovery target to which the fixture approver binds its signature."""
+
+    scope: str
+    generation: int
+    snapshot_digest: str
+
+    def signing_payload(self, expires_at: int) -> bytes:
+        """Encode a release statement in a distinct signature domain."""
+        return json.dumps([
+            "etr07-reservation-recovery-release/v1",
+            self.scope, self.generation, self.snapshot_digest, expires_at,
+        ], separators=(",", ":")).encode("utf-8")
+
+
+@dataclass(frozen=True)
+class ReleaseApproval:
+    """A signature and its signed expiry."""
+
+    expires_at: int
+    signature: bytes
+
+
+def snapshot_digest(record: sqlite3.Connection) -> str:
+    """Hash all exact reservation identities in deterministic order."""
+    rows = sorted(record.execute("SELECT * FROM reservation").fetchall())
+    return sha256(json.dumps(rows, separators=(",", ":")).encode("utf-8")).hexdigest()
+
 
 
 @contextmanager
@@ -17,13 +54,21 @@ def recovery_record(path: Path) -> Iterator[sqlite3.Connection]:
         yield record
 
 
-def initialize(path: Path) -> None:
+def initialize(path: Path, scope: str, approver_key: bytes) -> None:
     """Provision an empty record once for a new disposable rehearsal."""
     with path.open("xb"):
         pass
     with recovery_record(path) as record:
-        record.execute("CREATE TABLE recovery (id INTEGER PRIMARY KEY CHECK (id = 1), pending INTEGER NOT NULL)")
-        record.execute("INSERT INTO recovery VALUES (1, 0)")
+        record.execute("""
+            CREATE TABLE recovery (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                pending INTEGER NOT NULL,
+                generation INTEGER NOT NULL,
+                scope TEXT NOT NULL,
+                approver_key BLOB NOT NULL
+            )
+        """)
+        record.execute("INSERT INTO recovery VALUES (1, 0, 0, ?, ?)", (scope, approver_key))
         record.execute("""
             CREATE TABLE reservation (
                 realm TEXT NOT NULL,
@@ -72,17 +117,36 @@ def reserve_dispatch(dsn: str, path: Path, realm: str, identity: tuple[str, ...]
     return True
 
 
-def mark_pending(path: Path) -> None:
-    """Close the rehearsal gate before the controller restores a quiesced store."""
+def mark_pending(path: Path) -> ReleaseRequest:
+    """Close the gate and issue the exact challenge for a new recovery generation."""
     with recovery_record(path) as record:
-        changed = record.execute("UPDATE recovery SET pending = 1 WHERE id = 1 AND pending = 0").rowcount
-        if changed != 1:
+        updated = record.execute("""
+            UPDATE recovery SET pending = 1, generation = generation + 1
+            WHERE id = 1 AND pending = 0 RETURNING scope, generation
+        """).fetchone()
+        if updated is None:
             raise RuntimeError("expected an open fixture recovery gate")
+        return ReleaseRequest(*updated, snapshot_digest(record))
 
 
-def release_recovery(dsn: str, path: Path) -> bool:
-    """Explicitly release this rehearsal's gate after exact snapshot comparison."""
+def release_recovery(dsn: str, path: Path, approval: ReleaseApproval | None) -> bool:
+    """Release once using the pinned approver and the current recovery challenge."""
+    if approval is None:
+        return False
     with recovery_record(path) as record, psycopg.connect(dsn, connect_timeout=2) as store:
-        if not matching_reservations(record, store):
+        state = record.execute("SELECT scope, generation, approver_key FROM recovery WHERE id = 1 AND pending = 1").fetchone()
+        if state is None or not matching_reservations(record, store):
             return False
-        return record.execute("UPDATE recovery SET pending = 0 WHERE id = 1 AND pending = 1").rowcount == 1
+        scope, generation, approver_key = state
+        request = ReleaseRequest(scope, generation, snapshot_digest(record))
+        try:
+            Ed25519PublicKey.from_public_bytes(approver_key).verify(
+                approval.signature, request.signing_payload(approval.expires_at),
+            )
+        except (InvalidSignature, ValueError):
+            return False
+        if approval.expires_at <= time():
+            return False
+        return record.execute(
+            "UPDATE recovery SET pending = 0 WHERE id = 1 AND pending = 1 AND generation = ?", (generation,),
+        ).rowcount == 1
