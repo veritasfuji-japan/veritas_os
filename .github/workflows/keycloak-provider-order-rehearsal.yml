@@ -7,6 +7,7 @@ on:
       - 'scripts/validation/rehearse_keycloak_provider_order.py'
       - 'scripts/validation/rehearse_keycloak_crash_caller.py'
       - 'scripts/validation/rehearse_keycloak_reservation_recovery.py'
+      - 'scripts/validation/rehearse_keycloak_recovery_approver.py'
       - 'scripts/validation/rehearse_crl_approval_authority.py'
       - 'scripts/validation/verify_keycloak_fixture_receipt.py'
       - 'scripts/validation/keycloak_rehearsal_native_grant.py'
