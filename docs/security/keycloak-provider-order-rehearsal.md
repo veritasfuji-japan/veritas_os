@@ -527,7 +527,18 @@ leave pending recovery closed to new sends. A valid current approval allows the
 existing execution path to proceed, including its per-operation signed
 authorization checks.
 
-The test controller holds the fixture approver's private key and coordinates
-recovery. The release verifier uses only the pinned public key. Custody in a
-separate production service, production recovery policy, and rollback of the
-independent recovery record are outside this rehearsal.
+A separate fixture approver process generates and holds the private key. At
+provisioning, the test harness supplies an allowlist for the expected snapshot
+in the two rehearsal recovery generations. The controller receives the public
+key for pinning and requests approvals over a private Unix socket. The issuer
+rejects other scopes, snapshots, or generations. Fixed negative samples emitted
+at provisioning preserve the signature verifier's rejection coverage.
+
+The rehearsal pauses the issuer before requesting the second approval. The
+request times out and the pending gate blocks new sends. After the issuer
+resumes, a current approval clears that gate and the existing per-operation
+authorization permits one fresh dispatch. The issuer and controller share the
+runner identity. This tests process separation and expiry and signature
+enforcement in the fixture. Separate production custody, host privilege
+separation, and rollback of the independent recovery record remain outside
+the rehearsal.

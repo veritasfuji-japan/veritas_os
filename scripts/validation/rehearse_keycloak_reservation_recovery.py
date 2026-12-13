@@ -38,10 +38,10 @@ class ReleaseApproval:
     signature: bytes
 
 
-def snapshot_digest(record: sqlite3.Connection) -> str:
+def snapshot_digest(rows: list[tuple[str, ...]]) -> str:
     """Hash all exact reservation identities in deterministic order."""
-    rows = sorted(record.execute("SELECT * FROM reservation").fetchall())
-    return sha256(json.dumps(rows, separators=(",", ":")).encode("utf-8")).hexdigest()
+    canonical = json.dumps(sorted(rows), separators=(",", ":")).encode("utf-8")
+    return sha256(canonical).hexdigest()
 
 
 
@@ -126,7 +126,7 @@ def mark_pending(path: Path) -> ReleaseRequest:
         """).fetchone()
         if updated is None:
             raise RuntimeError("expected an open fixture recovery gate")
-        return ReleaseRequest(*updated, snapshot_digest(record))
+        return ReleaseRequest(*updated, snapshot_digest(record.execute("SELECT * FROM reservation").fetchall()))
 
 
 def release_recovery(dsn: str, path: Path, approval: ReleaseApproval | None) -> bool:
@@ -138,7 +138,7 @@ def release_recovery(dsn: str, path: Path, approval: ReleaseApproval | None) -> 
         if state is None or not matching_reservations(record, store):
             return False
         scope, generation, approver_key = state
-        request = ReleaseRequest(scope, generation, snapshot_digest(record))
+        request = ReleaseRequest(scope, generation, snapshot_digest(record.execute("SELECT * FROM reservation").fetchall()))
         try:
             Ed25519PublicKey.from_public_bytes(approver_key).verify(
                 approval.signature, request.signing_payload(approval.expires_at),

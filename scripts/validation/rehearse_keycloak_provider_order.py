@@ -30,12 +30,12 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.errors import InsufficientPrivilege
 
 from keycloak_rehearsal_native_grant import verify_fixture_grant
+from rehearse_keycloak_recovery_approver import request_approval, start_approver
 from rehearse_keycloak_reservation_recovery import (
-    ReleaseApproval,
-    ReleaseRequest,
     initialize,
     mark_pending,
     release_recovery,
+    snapshot_digest,
 )
 from verify_keycloak_fixture_receipt import ReceiptContext, receipt_statement
 from veritas_os.policy.keycloak_role_grant_binding import KeycloakRoleGrantTarget
@@ -624,8 +624,6 @@ def run() -> None:
         store_dsn = os.environ["ETR07_SHARED_RESERVATION_DSN"]
         store_container = os.environ["ETR07_RESERVATION_CONTAINER_ID"]
         record_path = Path(os.environ["ETR07_RESERVATION_RECOVERY_RECORD"])
-        recovery_approver = Ed25519PrivateKey.generate()
-        initialize(record_path, f"{realm}/{store_container}", recovery_approver.public_key().public_bytes_raw())
         dedicated_success_cases = (
             "dedicated_concurrent", "post_commit_response_loss", *proxy_loss_cases, *caller_restart_cases,
             shared_reservation_case, shared_restore_case,
@@ -897,6 +895,17 @@ def run() -> None:
                     "authorization_id": authorization.authorization_id, "authorization_hash": authorization.authorization_hash,
                     "body": artifact_json, "headers": execution_headers,
                 }
+                issuer_directory = Path(authority_processes.enter_context(TemporaryDirectory()))
+                issuer_address = issuer_directory / "approver.sock"
+                expected_snapshot = snapshot_digest([(
+                    realm, str(operation_id), user_id, role_id,
+                    authorization.authorization_id, authorization.authorization_hash,
+                )])
+                scope = f"{realm}/{store_container}"
+                issuer, approver_public_key, invalid_samples = authority_processes.enter_context(
+                    start_approver(issuer_address, scope, expected_snapshot),
+                )
+                initialize(record_path, scope, approver_public_key)
                 with TemporaryDirectory() as caller_state:
                     directory = Path(caller_state)
                     script = Path(__file__).with_name("rehearse_keycloak_crash_caller.py")
@@ -1030,12 +1039,12 @@ def run() -> None:
                     dispatch["headers"], _ = service_headers(oauth, realm, executor_client, executor_secret)
                     repeated = json.dumps(dispatch) + "\n"
                     assert run_reserved_caller(command, repeated) == blocked
-                    def approve(request: ReleaseRequest, *, lifetime: int = 120) -> ReleaseApproval:
-                        expires_at = int(time.time()) + lifetime
-                        return ReleaseApproval(expires_at, recovery_approver.sign(request.signing_payload(expires_at)))
-
                     request = mark_pending(record_path)
-                    valid_approval = approve(request)
+                    assert request_approval(issuer_address, replace(request, scope="different-store")) is None
+                    assert request_approval(issuer_address, replace(request, snapshot_digest="0" * 64)) is None
+                    assert request_approval(issuer_address, replace(request, generation=3)) is None
+                    valid_approval = request_approval(issuer_address, request)
+                    assert valid_approval is not None
                     assert not release_recovery(store_dsn, record_path, valid_approval)
 
                     restore_reservations(store_container, latest_reservations)
@@ -1047,11 +1056,10 @@ def run() -> None:
                     with psycopg.connect(store_dsn) as store:
                         assert store.execute("SELECT count(*) FROM fixture_dispatch_reservation").fetchone() == (1,)
 
+                    assert all(invalid_samples[name].expires_at > time.time() for name in ("other_scope", "other_snapshot"))
                     denied_approvals = {
                         "absent": None,
-                        "expired": approve(request, lifetime=-1),
-                        "other_scope": approve(replace(request, scope="different-reservation-store")),
-                        "other_snapshot": approve(replace(request, snapshot_digest="0" * 64)),
+                        **invalid_samples,
                         "untrusted_signer": replace(valid_approval, signature=Ed25519PrivateKey.generate().sign(
                             request.signing_payload(valid_approval.expires_at),
                         )),
@@ -1070,7 +1078,19 @@ def run() -> None:
                     assert mapping_count(observer, user_id, role_id) == 0
                     assert receipt_count(observer, operation_id, user_id, role_id) == 0
                     assert read_consumption(observer, operation_id) is None
-                    assert release_recovery(store_dsn, record_path, approve(next_request))
+                    issuer.send_signal(signal.SIGSTOP)
+                    try:
+                        os.waitpid(issuer.pid, os.WUNTRACED)
+                        unavailable_approval = request_approval(issuer_address, next_request)
+                        assert unavailable_approval is None
+                        assert not release_recovery(store_dsn, record_path, unavailable_approval)
+                        assert run_reserved_caller(command, repeated) == blocked
+                        assert not journal.exists()
+                    finally:
+                        issuer.send_signal(signal.SIGCONT)
+                    next_approval = request_approval(issuer_address, next_request)
+                    assert next_approval is not None
+                    assert release_recovery(store_dsn, record_path, next_approval)
                     unavailable_record = record_path.with_suffix(".unavailable")
                     record_path.rename(unavailable_record)
                     try:
@@ -1126,6 +1146,9 @@ def run() -> None:
                     "explicit_release_after_matching_restore": True,
                     "rejected_release_approvals": [*denied_approvals, "consumed", "previous_generation"],
                     "dispatches_with_invalid_release_approval": 0,
+                    "approval_issuer_process_isolated": True,
+                    "unapproved_requests_refused_by_issuer": ["scope", "snapshot", "generation"],
+                    "dispatches_with_approval_issuer_stopped": 0,
                     "fresh_dispatches_after_release": 1,
                     "repeat_dispatches_after_release": 0,
                     "reconciliation": "VERIFIED",
@@ -1134,6 +1157,7 @@ def run() -> None:
                     "committed_native_consumptions": 1,
                 }
                 print("Shared reservation restore: zero resends after rollback, zero new sends before release, one fresh send after release")
+                print("Isolated recovery approver: unapproved requests refused, issuer outage blocked sending")
                 print("Signed recovery release: absent, expired, wrong scope, wrong snapshot, untrusted signer and reused approvals rejected")
                 continue
             elif order == "dedicated_concurrent":
