@@ -4,6 +4,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
+from http.client import HTTPSConnection, RemoteDisconnected
 import json
 import os
 from pathlib import Path
@@ -489,6 +490,22 @@ def wait_for_discovery(client: httpx.Client, realm: str) -> None:
     raise AssertionError("Keycloak did not become available through the proxy")
 
 
+@contextmanager
+def block_proxy_response(wire: socket.socket):
+    """Drop only return packets for the fixture's established proxy connection."""
+    client_ip, client_port = wire.getsockname()
+    proxy_ip, proxy_port = wire.getpeername()
+    rule = [
+        "-p", "tcp", "-s", proxy_ip, "--sport", str(proxy_port),
+        "-d", client_ip, "--dport", str(client_port), "-j", "DROP",
+    ]
+    subprocess.run(["sudo", "iptables", "-w", "5", "-I", "OUTPUT", "1", *rule], check=True, timeout=8)
+    try:
+        yield
+    finally:
+        subprocess.run(["sudo", "iptables", "-w", "5", "-D", "OUTPUT", *rule], check=True, timeout=8)
+
+
 def reconcile_proxy_effect(
     reader: psycopg.Connection, operation_id: UUID, user_id: str, role_id: str,
     authorization: NativeBindAuthorizationArtifact,
@@ -699,19 +716,19 @@ def run() -> None:
                 assert authorization is not None
                 commit_before_cut = order == "proxy_loss_after_commit"
                 execution_headers, _ = service_headers(oauth, realm, executor_client, executor_secret)
-                attempted = []
-                with fixture_client(
-                    _ORIGIN, tls, transport=httpx.HTTPTransport(verify=tls, retries=0, trust_env=False),
-                    event_hooks={"request": [attempted.append]},
-                ) as executor:
+                origin = urlsplit(_ORIGIN)
+                executor = HTTPSConnection(origin.hostname, origin.port, context=tls, timeout=25)
+                try:
+                    executor.connect()
+                    wire = executor.sock
+                    assert wire is not None
                     control.execute("SELECT pg_advisory_xact_lock(%s)", (_AFTER_INSERT_GATE,))
-                    effect = pool.submit(executor.post, dedicated, headers=execution_headers, content=artifact_json)
-                    try:
-                        blocker_pid = control.info.backend_pid
-                        provider_pid = wait_for_blocker(observer, blocker_pid)
-                        assert receipt_count(observer, operation_id, user_id, role_id) == 0
-                        # Freeze the TCP relay while PostgreSQL holds the in-flight transaction.
-                        subprocess.run(["docker", "pause", "etr07-haproxy"], check=True, timeout=10)
+                    executor.request("POST", dedicated, body=artifact_json.encode("utf-8"), headers=execution_headers)
+                    effect = pool.submit(executor.getresponse)
+                    blocker_pid = control.info.backend_pid
+                    provider_pid = wait_for_blocker(observer, blocker_pid)
+                    assert receipt_count(observer, operation_id, user_id, role_id) == 0
+                    with block_proxy_response(wire):
                         if commit_before_cut:
                             control.commit()
                             deadline = time.monotonic() + 8
@@ -719,19 +736,20 @@ def run() -> None:
                                 assert time.monotonic() < deadline, "provider commit was not observed"
                                 time.sleep(0.05)
                         else:
-                            # A proxy disconnect alone does not roll back an in-flight database transaction.
+                            # A TCP disconnect alone does not roll back the provider transaction.
                             terminate_fixture_backend(observer, provider_pid, blocker_pid)
                         assert not effect.done(), "caller finished before the proxy connection was cut"
-                        subprocess.run(["docker", "kill", "etr07-haproxy"], check=True, timeout=10)
+                        wire.shutdown(socket.SHUT_RDWR)
                         try:
-                            effect.result(timeout=12)
-                        except (httpx.ReadError, httpx.RemoteProtocolError):
+                            response = effect.result(timeout=12)
+                        except (RemoteDisconnected, ConnectionResetError, ssl.SSLEOFError):
                             pass
                         else:
-                            raise AssertionError("caller unexpectedly received a provider response")
-                    finally:
-                        control.commit()
-                    assert len(attempted) == 1 and attempted[0].method == "POST"
+                            response.close()
+                            raise AssertionError(f"{order}: caller received HTTP {response.status}")
+                finally:
+                    executor.close()
+                    control.commit()
 
                 unavailable = psycopg.connect(dsn)
                 unavailable.close()
@@ -744,14 +762,11 @@ def run() -> None:
                 assert receipt_count(observer, operation_id, user_id, role_id) == expected
                 consumed_authorization = (authorization.authorization_id, authorization.authorization_hash)
                 assert read_consumption(observer, operation_id) == (consumed_authorization if commit_before_cut else None)
-                subprocess.run(["docker", "start", "etr07-haproxy"], check=True, timeout=10)
-                with fixture_client(_ORIGIN, tls) as probe:
-                    wait_for_discovery(probe, realm)
                 evidence[order] = {
                     "tcp_response_lost": True,
                     "provider_commit_observed_before_cut": commit_before_cut,
                     "provider_session_aborted_before_commit": not commit_before_cut,
-                    "role_assignment_requests": len(attempted),
+                    "role_assignment_requests": 1,
                     "observation_with_unavailable_reader": "UNKNOWN",
                     "reconciliation": verdict,
                     "reconciliation_read_only": True,
