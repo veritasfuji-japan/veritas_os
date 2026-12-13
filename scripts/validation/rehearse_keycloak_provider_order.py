@@ -1152,6 +1152,7 @@ def run() -> None:
                     "rejected_release_approvals": [*denied_approvals, "consumed", "previous_generation"],
                     "dispatches_with_invalid_release_approval": 0,
                     "approval_issuer_process_isolated": True,
+                    "approval_client_session_isolated": True,
                     "approval_client_memory_and_signal_access_denied": True,
                     "unapproved_requests_refused_by_issuer": ["scope", "snapshot", "generation"],
                     "dispatches_with_approval_issuer_stopped": 0,
@@ -1163,7 +1164,7 @@ def run() -> None:
                     "committed_native_consumptions": 1,
                 }
                 print("Shared reservation restore: zero resends after rollback, zero new sends before release, one fresh send after release")
-                print("Recovery approval client UID cannot read issuer memory or send lifecycle signals")
+                print("Recovery approval client uses a separate session and cannot read issuer memory or send lifecycle signals")
                 print("Isolated recovery approver: unapproved requests refused, issuer outage blocked sending")
                 print("Signed recovery release: absent, expired, wrong scope, wrong snapshot, untrusted signer and reused approvals rejected")
                 continue

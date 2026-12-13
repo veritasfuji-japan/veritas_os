@@ -104,7 +104,7 @@ def start_approver(
         subprocess.run(["sudo", "-n", "chmod", "2750", directory], check=True, timeout=5)
         with subprocess.Popen(
             fixture_command(_ISSUER_USER, "serve", str(address), scope, digest),
-            stdout=subprocess.PIPE, text=True,
+            stdout=subprocess.PIPE, text=True, start_new_session=True,
         ) as process:
             issuer_pid = None
             try:
@@ -147,6 +147,8 @@ def probe_issuer(pid: int) -> None:
     """Probe only the disposable issuer created by the fixture harness."""
     issuer_uid = Path(f"/proc/{pid}").stat().st_uid
     assert os.geteuid() not in (0, issuer_uid)
+    # Linux allows SIGCONT across UIDs within one session.
+    assert os.getsid(pid) != os.getsid(0), "issuer and approval client share a session"
     try:
         with Path(f"/proc/{pid}/mem").open("rb"):
             raise AssertionError("issuer process memory was accessible")

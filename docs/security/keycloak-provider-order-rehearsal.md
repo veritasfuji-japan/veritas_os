@@ -540,8 +540,10 @@ resumes, a current approval clears that gate and the existing per-operation
 authorization permits one fresh dispatch.
 
 CI runs the issuer and approval-request client with distinct unprivileged Linux
-UIDs and no-new-privileges. The issuer owns the socket directory, and a shared
-group can traverse the directory and connect to the socket. The client checks
+UIDs and no-new-privileges. The issuer starts in a separate Linux session
+because Linux allows SIGCONT between members of the same session. The issuer
+owns the socket directory, and a shared group can traverse the directory and
+connect to the socket. The client confirms the session IDs differ and checks
 that the kernel denies read access to the issuer's memory and denies stop and
 continue signals. The same client UID obtains valid approvals. The privileged
 CI harness provisions both accounts, owns the fixture gate and injects the
