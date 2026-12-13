@@ -7,8 +7,10 @@ from datetime import UTC, datetime
 from http.client import HTTPSConnection, RemoteDisconnected
 import json
 import os
+import signal
 from pathlib import Path
 from secrets import token_hex
+from select import select
 import socket
 import ssl
 import subprocess
@@ -22,7 +24,7 @@ import httpx
 import psycopg
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from psycopg import sql
-from psycopg.conninfo import conninfo_to_dict
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.errors import InsufficientPrivilege
 
 from keycloak_rehearsal_native_grant import verify_fixture_grant
@@ -508,7 +510,7 @@ def block_proxy_response(wire: socket.socket):
 
 def reconcile_proxy_effect(
     reader: psycopg.Connection, operation_id: UUID, user_id: str, role_id: str,
-    authorization: NativeBindAuthorizationArtifact,
+    expected: tuple[str, str],
 ) -> str:
     try:
         reader.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
@@ -518,7 +520,6 @@ def reconcile_proxy_effect(
                WHERE operation_id = %s AND user_id = %s AND role_id = %s""",
             (operation_id, user_id, role_id),
         ).fetchone()
-        expected = (authorization.authorization_id, authorization.authorization_hash)
         if receipt == expected and read_consumption(reader, operation_id) == expected and (
             mapping_count(reader, user_id, role_id) == 1
         ):
@@ -583,20 +584,19 @@ def run() -> None:
             "expired_native_signature": "OUTSIDE_WINDOW",
         }
         proxy_loss_cases = ("proxy_loss_before_commit", "proxy_loss_after_commit")
-        native_cases = (
-            "session_loss_after_insert", "dedicated_concurrent", "post_commit_response_loss", *proxy_loss_cases,
-            "missing_provider_pin", *signature_denials,
+        caller_restart_cases = ("caller_restart_without_commit", "caller_restart_after_commit")
+        dedicated_success_cases = (
+            "dedicated_concurrent", "post_commit_response_loss", *proxy_loss_cases, *caller_restart_cases,
         )
+        native_cases = ("session_loss_after_insert", *dedicated_success_cases, "missing_provider_pin", *signature_denials)
         denial_cases = (
             "missing_native_admission", "duplicate_native_admission", "missing_provider_pin", *signature_denials,
         )
-        dedicated_cases = (
-            "dedicated_concurrent", "post_commit_response_loss", *proxy_loss_cases, "missing_provider_pin", *signature_denials,
-        )
+        dedicated_cases = (*dedicated_success_cases, "missing_provider_pin", *signature_denials)
         committed_authorization: NativeBindAuthorizationArtifact | None = None
         for order in (
             "revocation_first", "mutation_first", *loss_gates,
-            "dedicated_concurrent", "post_commit_response_loss", *proxy_loss_cases, *denial_cases,
+            *dedicated_success_cases, *denial_cases,
         ):
             created = client.post(f"{root}/users", json={"username": order, "enabled": True}).raise_for_status()
             user_id = created.headers["Location"].rsplit("/", 1)[-1]
@@ -753,9 +753,10 @@ def run() -> None:
 
                 unavailable = psycopg.connect(dsn)
                 unavailable.close()
-                assert reconcile_proxy_effect(unavailable, operation_id, user_id, role_id, authorization) == "UNKNOWN"
+                expected_identity = (authorization.authorization_id, authorization.authorization_hash)
+                assert reconcile_proxy_effect(unavailable, operation_id, user_id, role_id, expected_identity) == "UNKNOWN"
                 with psycopg.connect(dsn) as reader:
-                    verdict = reconcile_proxy_effect(reader, operation_id, user_id, role_id, authorization)
+                    verdict = reconcile_proxy_effect(reader, operation_id, user_id, role_id, expected_identity)
                 assert verdict == ("VERIFIED" if commit_before_cut else "UNKNOWN")
                 expected = int(commit_before_cut)
                 assert mapping_count(observer, user_id, role_id) == expected
@@ -775,6 +776,75 @@ def run() -> None:
                     "committed_native_consumptions": expected,
                 }
                 print(f"HAProxy connection cut: {order}, one request, {expected} committed grants, {verdict}")
+                continue
+            elif order in caller_restart_cases:
+                assert authorization is not None
+                commit_before_crash = order == "caller_restart_after_commit"
+                execution_headers, _ = service_headers(oauth, realm, executor_client, executor_secret)
+                dispatch = {
+                    "operation_id": str(operation_id), "user_id": user_id, "role_id": role_id, "realm": realm,
+                    "authorization_id": authorization.authorization_id, "authorization_hash": authorization.authorization_hash,
+                    "body": artifact_json, "headers": execution_headers,
+                }
+                with TemporaryDirectory() as caller_state:
+                    script = Path(__file__).with_name("rehearse_keycloak_crash_caller.py")
+                    command = [sys.executable, str(script), str(Path(caller_state) / "dispatch.sqlite3")]
+                    control.execute("SELECT pg_advisory_xact_lock(%s)", (_AFTER_INSERT_GATE,))
+                    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as caller:
+                        try:
+                            assert caller.stdin is not None and caller.stdout is not None
+                            caller.stdin.write(json.dumps(dispatch) + "\n")
+                            caller.stdin.flush()
+                            blocker_pid = control.info.backend_pid
+                            provider_pid = wait_for_blocker(observer, blocker_pid)
+                            assert select([caller.stdout], [], [], 3)[0], "caller did not report a dispatch"
+                            assert json.loads(caller.stdout.readline()) == {"dispatches": 1, "observation": "SENT"}
+                            if commit_before_crash:
+                                control.commit()
+                                deadline = time.monotonic() + 8
+                                while receipt_count(observer, operation_id, user_id, role_id) == 0:
+                                    assert time.monotonic() < deadline, "provider commit was not observed"
+                                    time.sleep(0.05)
+                            else:
+                                terminate_fixture_backend(observer, provider_pid, blocker_pid)
+                            assert caller.poll() is None, "caller exited before the crash"
+                        finally:
+                            if caller.poll() is None:
+                                caller.kill()
+                            caller.wait(timeout=5)
+                            control.commit()
+                    assert caller.returncode == -signal.SIGKILL
+
+                    dispatch["headers"], _ = service_headers(oauth, realm, executor_client, executor_secret)
+                    repeated = json.dumps(dispatch) + "\n"
+                    with socket.socket() as unavailable_listener:
+                        unavailable_listener.bind(("127.0.0.1", 0))
+                        unavailable_dsn = make_conninfo(dsn, port=unavailable_listener.getsockname()[1])
+                        unavailable = subprocess.run(
+                            command, input=repeated, text=True, capture_output=True, check=True, timeout=10,
+                            env={**os.environ, "ETR07_FIXTURE_DSN": unavailable_dsn},
+                        )
+                    assert json.loads(unavailable.stdout) == {"dispatches": 0, "observation": "UNKNOWN"}
+                    restored = subprocess.run(command, input=repeated, text=True, capture_output=True, check=True, timeout=10)
+                    expected_observation = "VERIFIED" if commit_before_crash else "UNKNOWN"
+                    assert json.loads(restored.stdout) == {"dispatches": 0, "observation": expected_observation}
+
+                expected = int(commit_before_crash)
+                assert mapping_count(observer, user_id, role_id) == expected
+                assert receipt_count(observer, operation_id, user_id, role_id) == expected
+                consumed_authorization = (authorization.authorization_id, authorization.authorization_hash)
+                assert read_consumption(observer, operation_id) == (consumed_authorization if commit_before_crash else None)
+                evidence[order] = {
+                    "caller_killed_before_reading_response": True,
+                    "initial_dispatches": 1,
+                    "dispatches_after_restart": 0,
+                    "observation_with_unavailable_reader": "UNKNOWN",
+                    "reconciliation": expected_observation,
+                    "committed_role_mappings": expected,
+                    "committed_effect_receipts": expected,
+                    "committed_native_consumptions": expected,
+                }
+                print(f"Restarted Keycloak caller: {order}, zero resends, {expected} committed grants, {expected_observation}")
                 continue
             elif order == "dedicated_concurrent":
                 assert authorization is not None
@@ -1050,8 +1120,8 @@ def run() -> None:
         print("Keycloak rejected joint CRL and local approval rollback after restart without writes")
         print("Keycloak rejected execution when the independent approval authority stopped")
 
-        assert observer.execute("SELECT count(*) FROM etr07_effect_receipt").fetchone() == (4,)
-        assert observer.execute("SELECT count(*) FROM etr07_native_consumption").fetchone() == (3,)
+        assert observer.execute("SELECT count(*) FROM etr07_effect_receipt").fetchone() == (5,)
+        assert observer.execute("SELECT count(*) FROM etr07_native_consumption").fetchone() == (4,)
 
     Path(os.environ["ETR07_EVIDENCE_PATH"]).write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
 
