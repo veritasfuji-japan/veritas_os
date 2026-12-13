@@ -215,9 +215,28 @@ jobs:
             quay.io/keycloak/keycloak:26.8.2 start --http-enabled=false --http-host=127.0.0.1 \
               --http-port="$http_port" --https-client-auth=required \
               --https-trust-store-file=/opt/keycloak/conf/etr07-trust/client-ca.pem \
-              --https-port=18443 --hostname=https://keycloak.example.invalid:18443 \
+              --https-port=18445 --hostname=https://keycloak.example.invalid:18443 \
               --https-certificate-file=/opt/keycloak/conf/etr07-server.pem \
               --https-certificate-key-file=/opt/keycloak/conf/etr07-server.key
+          cat > "$RUNNER_TEMP/etr07-haproxy.cfg" <<'HAPROXY'
+          global
+              log stdout format raw local0
+          defaults
+              mode tcp
+              log global
+              option tcplog
+              retries 0
+              timeout connect 2s
+              timeout client 35s
+              timeout server 35s
+          listen keycloak_mtls
+              bind 127.0.0.1:18443
+              server keycloak 127.0.0.1:18445
+          HAPROXY
+          docker run -d --name etr07-haproxy --network host \
+            -v "$RUNNER_TEMP/etr07-haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro" \
+            haproxy:3.2-alpine haproxy -W -db -f /usr/local/etc/haproxy/haproxy.cfg
+
           check_https() {
             local identity="$1"
             curl --fail --silent --max-time 2 --noproxy '*' --cacert "$tls_dir/ca.pem" \
@@ -237,6 +256,20 @@ jobs:
           wait_for_https
           check_https retiring-client
           echo "Verified both client CA chains during the trust overlap"
+
+          # The fixture URL must depend on the proxy while Keycloak stays up.
+          docker stop etr07-haproxy
+          test "$(docker inspect --format '{{.State.Running}}' etr07-keycloak)" = true
+          if check_https client; then
+            echo "Keycloak fixture URL still answered with the proxy stopped" >&2
+            exit 1
+          else
+            rc=$?
+            test "$rc" -eq 7
+          fi
+          docker start etr07-haproxy
+          wait_for_https
+          echo "Keycloak fixture URL refused connections during proxy outage and recovered through HAProxy"
 
           docker stop etr07-keycloak
           install -m 644 "$tls_dir/client-ca.pem" "$tls_dir/trust/client-ca.next.pem"
@@ -293,6 +326,9 @@ jobs:
       - name: Show Keycloak diagnostics on failure
         if: failure()
         run: docker logs etr07-keycloak
+      - name: Show HAProxy diagnostics on failure
+        if: failure()
+        run: docker logs --tail 100 etr07-haproxy
       - uses: actions/upload-artifact@v4
         with:
           name: keycloak-provider-order-${{ github.sha }}
