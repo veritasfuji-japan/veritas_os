@@ -6,6 +6,7 @@ on:
       - '.github/workflows/keycloak-provider-order-rehearsal.yml'
       - 'scripts/validation/rehearse_keycloak_provider_order.py'
       - 'scripts/validation/rehearse_keycloak_crash_caller.py'
+      - 'scripts/validation/rehearse_keycloak_reservation_recovery.py'
       - 'scripts/validation/rehearse_crl_approval_authority.py'
       - 'scripts/validation/verify_keycloak_fixture_receipt.py'
       - 'scripts/validation/keycloak_rehearsal_native_grant.py'
@@ -366,6 +367,7 @@ jobs:
       - name: Rehearse role mutation and revocation ordering
         env:
           PYTHONPATH: .
+          ETR07_RESERVATION_RECOVERY_RECORD: ${{ runner.temp }}/keycloak-shared-reservation-recovery.sqlite3
           ETR07_RESERVATION_CONTAINER_ID: ${{ job.services.reservations.id }}
           ETR07_SHARED_RESERVATION_DSN: postgresql://dispatch_fixture:dispatch_fixture@127.0.0.1:5433/dispatch_fixture
           ETR07_FIXTURE_DSN: postgresql://keycloak_fixture:keycloak_fixture@127.0.0.1:5432/keycloak_fixture

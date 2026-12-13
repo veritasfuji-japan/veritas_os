@@ -465,9 +465,9 @@ require separate validation.
 Callers in the shared-reservation fixture mode must reserve the exact realm,
 operation, target and authorization in a separate PostgreSQL service before
 consulting the caller-local SQLite journal or sending anything. The shared
-primary key admits one reservation, and the caller only sends after the
-reservation transaction commits. An existing matching reservation sends
-the caller to read-only reconciliation. If the store is unavailable or the
+primary key admits one reservation. New callers also pass the recovery checks
+described below before sending. A matching prior reservation can enter
+read-only reconciliation. If the store is unavailable or the
 reservation cannot be confirmed, the result is UNKNOWN with zero sends.
 
 CI stops the reservation store and attempts a new dispatch, then starts it
@@ -479,6 +479,32 @@ reservation. Both invocations verify the committed operation without
 sending again.
 
 The shared PostgreSQL service is outside the caller-local snapshot in the
-rehearsal. The controller owns the fixture credentials and both stores.
-Rollback of the shared service, loss of the operation identity, and
-production storage and access controls require separate validation.
+rehearsal. Callers preserve the exact operation identity across restarts.
+
+## Shared caller reservation store restore
+
+The disposable workflow uses an independent SQLite recovery record on the CI
+runner, outside the caller journal directories and the reservation PostgreSQL
+service. A fresh dispatch requires the full set of exact reservations in
+PostgreSQL to match the recovery record while the gate is open. The caller
+commits PostgreSQL first and then commits its independent record before it can
+send. A split commit leaves the records inconsistent and blocks new dispatches.
+A matching prior reservation can enter read-only provider reconciliation with
+zero HTTP dispatches.
+
+After all existing callers have exited, the fixture controller simulates an
+unexpected rollback by restoring a pre-dispatch PostgreSQL table dump using
+pg_dump and psql. Fresh dispatches are blocked by the mismatch, while the
+prior operation still reconciles to VERIFIED with zero resends. The controller
+marks recovery pending and checks that release fails against the older snapshot.
+It restores the current dump and confirms that a matching snapshot with a
+pending gate still blocks dispatch. After an explicit comparison and release,
+a missing recovery record still blocks a fresh dispatch. Once the record is
+available again, a fresh signed operation dispatches once and a repeat
+reconciles without another send.
+The evidence artifact records the dispatch and durable provider-effect counts.
+
+This exercises logical table restore with quiesced callers and separate
+fixture storage. Production custody of the recovery record, physical
+PostgreSQL restoration, restore with in-flight callers, rollback of both stores
+and integration with production recovery approval remain outside this rehearsal.
