@@ -382,3 +382,20 @@ and response-loss reconciliation.
 CI provisions all fixture paths on one runner. This rehearsal relies on the
 recovery record surviving the tested restore. Production storage protection,
 custody and recovery of that record require separate validation.
+
+## TCP proxy rehearsal
+
+HAProxy listens on the fixture's public loopback origin and forwards TCP to
+the separate Keycloak loopback port. The proxy does not terminate TLS or
+retry connections. Keycloak observes the original client certificate,
+and all fixture clients continue verifying the same server CA and DNS name.
+
+The workflow stops HAProxy while Keycloak remains running and requires a
+connection refusal at the fixture origin. After the proxy restarts, the
+full certificate, CRL, operation authorization, single-use and response-loss
+verification runs through that proxy. The exported receipt is still
+verified after PostgreSQL stops.
+
+This covers TLS passthrough on one CI runner. The backend is reachable by
+other processes on that runner. Production network isolation, load
+balancing, and proxies that terminate TLS require separate validation.
