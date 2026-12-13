@@ -34,6 +34,19 @@ jobs:
           --health-retries 10
         ports:
           - 5432:5432
+      reservations:
+        image: postgres:16
+        env:
+          POSTGRES_USER: dispatch_fixture
+          POSTGRES_PASSWORD: dispatch_fixture
+          POSTGRES_DB: dispatch_fixture
+        options: >-
+          --health-cmd "pg_isready -U dispatch_fixture"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+        ports:
+          - 127.0.0.1:5433:5432
     steps:
       - uses: actions/checkout@v4
       - name: Install signature verification support in disposable PostgreSQL
@@ -334,9 +347,27 @@ jobs:
           except ConnectionRefusedError:
               print(f"Verified HTTPS is ready and Keycloak plaintext port {port} refused TCP")
           PYTHON
+      - name: Provision independent dispatch reservations
+        env:
+          RESERVATION_CONTAINER_ID: ${{ job.services.reservations.id }}
+        run: |
+          docker exec -i "$RESERVATION_CONTAINER_ID" psql -X -v ON_ERROR_STOP=1 \
+            -U dispatch_fixture -d dispatch_fixture <<'SQL'
+          CREATE TABLE fixture_dispatch_reservation (
+              realm text NOT NULL,
+              operation_id text NOT NULL,
+              user_id text NOT NULL,
+              role_id text NOT NULL,
+              authorization_id text NOT NULL,
+              authorization_hash text NOT NULL,
+              PRIMARY KEY (realm, operation_id)
+          );
+          SQL
       - name: Rehearse role mutation and revocation ordering
         env:
           PYTHONPATH: .
+          ETR07_RESERVATION_CONTAINER_ID: ${{ job.services.reservations.id }}
+          ETR07_SHARED_RESERVATION_DSN: postgresql://dispatch_fixture:dispatch_fixture@127.0.0.1:5433/dispatch_fixture
           ETR07_FIXTURE_DSN: postgresql://keycloak_fixture:keycloak_fixture@127.0.0.1:5432/keycloak_fixture
           ETR07_EVIDENCE_PATH: ${{ runner.temp }}/keycloak-provider-order.json
           ETR07_CUSTODY_DIR: ${{ runner.temp }}/keycloak-receipt-custody

@@ -12,6 +12,7 @@ from pathlib import Path
 from secrets import token_hex
 from select import select
 import socket
+import sqlite3
 import ssl
 import subprocess
 import sys
@@ -585,8 +586,10 @@ def run() -> None:
         }
         proxy_loss_cases = ("proxy_loss_before_commit", "proxy_loss_after_commit")
         caller_restart_cases = ("caller_restart_without_commit", "caller_restart_after_commit")
+        shared_reservation_case = "shared_reservation_after_local_loss"
         dedicated_success_cases = (
             "dedicated_concurrent", "post_commit_response_loss", *proxy_loss_cases, *caller_restart_cases,
+            shared_reservation_case,
         )
         native_cases = ("session_loss_after_insert", *dedicated_success_cases, "missing_provider_pin", *signature_denials)
         denial_cases = (
@@ -845,6 +848,126 @@ def run() -> None:
                     "committed_native_consumptions": expected,
                 }
                 print(f"Restarted Keycloak caller: {order}, zero resends, {expected} committed grants, {expected_observation}")
+                continue
+            elif order == shared_reservation_case:
+                assert authorization is not None
+                store_dsn = os.environ["ETR07_SHARED_RESERVATION_DSN"]
+                store_container = os.environ["ETR07_RESERVATION_CONTAINER_ID"]
+                execution_headers, _ = service_headers(oauth, realm, executor_client, executor_secret)
+                dispatch = {
+                    "operation_id": str(operation_id), "user_id": user_id, "role_id": role_id, "realm": realm,
+                    "authorization_id": authorization.authorization_id, "authorization_hash": authorization.authorization_hash,
+                    "body": artifact_json, "headers": execution_headers,
+                }
+                with TemporaryDirectory() as caller_state:
+                    directory = Path(caller_state)
+                    script = Path(__file__).with_name("rehearse_keycloak_crash_caller.py")
+                    journals = [directory / "first.sqlite3", directory / "second.sqlite3"]
+                    commands = [
+                        [sys.executable, str(script), str(journal), "--require-shared-reservation"]
+                        for journal in journals
+                    ]
+                    stale_journal = directory / "previous.sqlite3"
+                    previous = sqlite3.connect(stale_journal)
+                    try:
+                        previous.execute("PRAGMA user_version = 1")
+                    finally:
+                        previous.close()
+
+                    subprocess.run(["docker", "stop", store_container], check=True, timeout=30)
+                    try:
+                        unavailable = subprocess.run(
+                            commands[0], input=json.dumps(dispatch) + "\n", text=True,
+                            capture_output=True, check=True, timeout=12,
+                        )
+                        assert json.loads(unavailable.stdout) == {"dispatches": 0, "observation": "UNKNOWN"}
+                        assert not journals[0].exists()
+                    finally:
+                        subprocess.run(["docker", "start", store_container], check=True, timeout=30)
+
+                    deadline = time.monotonic() + 20
+                    while True:
+                        try:
+                            with psycopg.connect(store_dsn, connect_timeout=2) as store:
+                                store.execute("SELECT 1")
+                            break
+                        except psycopg.OperationalError:
+                            if time.monotonic() >= deadline:
+                                raise
+                            time.sleep(0.2)
+
+                    dispatch["headers"], _ = service_headers(oauth, realm, executor_client, executor_secret)
+                    repeated = json.dumps(dispatch) + "\n"
+                    with ExitStack() as processes:
+                        callers = []
+                        control.execute("SELECT pg_advisory_xact_lock(%s)", (_AFTER_INSERT_GATE,))
+                        try:
+                            for command in commands:
+                                callers.append(processes.enter_context(subprocess.Popen(
+                                    command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                                )))
+                            for caller in callers:
+                                assert caller.stdin is not None
+                                caller.stdin.write(repeated)
+                                caller.stdin.flush()
+                            wait_for_blocker(observer, control.info.backend_pid)
+                            outcomes = []
+                            for caller in callers:
+                                assert caller.stdout is not None and select([caller.stdout], [], [], 5)[0]
+                                outcomes.append(json.loads(caller.stdout.readline()))
+                            assert outcomes.count({"dispatches": 1, "observation": "SENT"}) == 1
+                            assert outcomes.count({"dispatches": 0, "observation": "UNKNOWN"}) == 1
+                            winner_index = next(i for i, outcome in enumerate(outcomes) if outcome["dispatches"] == 1)
+                            assert callers[1 - winner_index].wait(timeout=5) == 0
+                            control.commit()
+                            deadline = time.monotonic() + 8
+                            while receipt_count(observer, operation_id, user_id, role_id) == 0:
+                                assert time.monotonic() < deadline, "provider commit was not observed"
+                                time.sleep(0.05)
+                            assert callers[winner_index].poll() is None
+                        finally:
+                            for caller in callers:
+                                if caller.poll() is None:
+                                    caller.kill()
+                                caller.wait(timeout=5)
+                            control.commit()
+                    assert callers[winner_index].returncode == -signal.SIGKILL
+
+                    winner_journal = journals[winner_index]
+                    winner_journal.unlink()
+                    dispatch["headers"], _ = service_headers(oauth, realm, executor_client, executor_secret)
+                    repeated = json.dumps(dispatch) + "\n"
+                    for restore_stale in (False, True):
+                        if restore_stale:
+                            publish_fixture_file(stale_journal, winner_journal)
+                        restarted = subprocess.run(
+                            commands[winner_index], input=repeated, text=True, capture_output=True, check=True, timeout=12,
+                        )
+                        assert json.loads(restarted.stdout) == {"dispatches": 0, "observation": "VERIFIED"}
+                        if not restore_stale:
+                            assert not winner_journal.exists()
+
+                with psycopg.connect(store_dsn) as store:
+                    assert store.execute(
+                        "SELECT count(*) FROM fixture_dispatch_reservation WHERE realm = %s AND operation_id = %s",
+                        (realm, str(operation_id)),
+                    ).fetchone() == (1,)
+                assert mapping_count(observer, user_id, role_id) == 1
+                assert receipt_count(observer, operation_id, user_id, role_id) == 1
+                assert read_consumption(observer, operation_id) == (authorization.authorization_id, authorization.authorization_hash)
+                evidence[order] = {
+                    "reservation_store_outage": "UNKNOWN",
+                    "dispatches_during_outage": 0,
+                    "concurrent_shared_reservations": 1,
+                    "initial_dispatches": 1,
+                    "dispatches_after_journal_loss": 0,
+                    "dispatches_after_stale_journal_restore": 0,
+                    "reconciliation": "VERIFIED",
+                    "committed_role_mappings": 1,
+                    "committed_effect_receipts": 1,
+                    "committed_native_consumptions": 1,
+                }
+                print("Shared reservation: store outage blocked sending, one concurrent winner, zero resends after local journal loss or rollback")
                 continue
             elif order == "dedicated_concurrent":
                 assert authorization is not None
@@ -1120,8 +1243,8 @@ def run() -> None:
         print("Keycloak rejected joint CRL and local approval rollback after restart without writes")
         print("Keycloak rejected execution when the independent approval authority stopped")
 
-        assert observer.execute("SELECT count(*) FROM etr07_effect_receipt").fetchone() == (5,)
-        assert observer.execute("SELECT count(*) FROM etr07_native_consumption").fetchone() == (4,)
+        assert observer.execute("SELECT count(*) FROM etr07_effect_receipt").fetchone() == (6,)
+        assert observer.execute("SELECT count(*) FROM etr07_native_consumption").fetchone() == (5,)
 
     Path(os.environ["ETR07_EVIDENCE_PATH"]).write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
 
