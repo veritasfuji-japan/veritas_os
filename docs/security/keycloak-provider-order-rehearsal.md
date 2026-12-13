@@ -399,3 +399,22 @@ verified after PostgreSQL stops.
 This covers TLS passthrough on one CI runner. The backend is reachable by
 other processes on that runner. Production network isolation, load
 balancing, and proxies that terminate TLS require separate validation.
+
+## Client network isolation rehearsal
+
+A Linux client network namespace reaches the runner over a dedicated virtual
+Ethernet link. HAProxy listens on the link's runner address. PostgreSQL,
+the approval authority and Keycloak's backend stay on runner loopback. The
+fixture hostname resolves to the proxy address, and Keycloak still terminates
+mutual TLS.
+
+The isolated client verifies HTTPS through HAProxy and checks that a direct
+connection to Keycloak's backend port at that address is refused. Both
+connections must be refused while HAProxy is stopped and Keycloak is
+running. After HAProxy recovers, the suite exercises the same frontend
+address for certificate checks, single-use execution and read-only
+reconciliation after response loss.
+
+The test covers reachability from the isolated client namespace. Runner-side
+processes still have loopback access, and a customer deployment needs its own
+network and access-control validation.

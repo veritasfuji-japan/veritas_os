@@ -193,7 +193,15 @@ jobs:
           PYTHON
           sudo chown 1000:0 "$tls_dir/server.key"
           sudo chmod 600 "$tls_dir/server.key"
-          echo "127.0.0.1 keycloak.example.invalid" | sudo tee -a /etc/hosts > /dev/null
+          proxy_ip=192.0.2.1
+          sudo ip netns add etr07-client
+          sudo ip link add etr07-edge type veth peer name etr07-peer netns etr07-client
+          sudo ip addr add "$proxy_ip/30" dev etr07-edge
+          sudo ip link set etr07-edge up
+          sudo ip -n etr07-client addr add 192.0.2.2/30 dev etr07-peer
+          sudo ip -n etr07-client link set etr07-peer up
+          sudo ip -n etr07-client link set lo up
+          echo "$proxy_ip keycloak.example.invalid" | sudo tee -a /etc/hosts > /dev/null
           echo "ETR07_TLS_DIR=$tls_dir" >> "$GITHUB_ENV"
           echo "ETR07_CRL_AUTHORITY_DIR=$authority_dir" >> "$GITHUB_ENV"
           echo "ETR07_CRL_RECOVERY_RECORD=$recovery_record" >> "$GITHUB_ENV"
@@ -218,7 +226,7 @@ jobs:
               --https-port=18445 --hostname=https://keycloak.example.invalid:18443 \
               --https-certificate-file=/opt/keycloak/conf/etr07-server.pem \
               --https-certificate-key-file=/opt/keycloak/conf/etr07-server.key
-          cat > "$RUNNER_TEMP/etr07-haproxy.cfg" <<'HAPROXY'
+          cat > "$RUNNER_TEMP/etr07-haproxy.cfg" <<HAPROXY
           global
               log stdout format raw local0
           defaults
@@ -230,18 +238,34 @@ jobs:
               timeout client 35s
               timeout server 35s
           listen keycloak_mtls
-              bind 127.0.0.1:18443
+              bind $proxy_ip:18443
               server keycloak 127.0.0.1:18445
           HAPROXY
           docker run -d --name etr07-haproxy --network host \
             -v "$RUNNER_TEMP/etr07-haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro" \
             haproxy:3.2-alpine haproxy -W -db -f /usr/local/etc/haproxy/haproxy.cfg
 
+          discovery_url=https://keycloak.example.invalid:18443/realms/master/.well-known/openid-configuration
+          curl_tls=(--fail --silent --max-time 2 --noproxy '*' --cacert "$tls_dir/ca.pem")
           check_https() {
             local identity="$1"
-            curl --fail --silent --max-time 2 --noproxy '*' --cacert "$tls_dir/ca.pem" \
-              --cert "$tls_dir/$identity.pem" --key "$tls_dir/$identity.key" \
-              https://keycloak.example.invalid:18443/realms/master/.well-known/openid-configuration > /dev/null
+            curl "${curl_tls[@]}" --cert "$tls_dir/$identity.pem" --key "$tls_dir/$identity.key" \
+              "$discovery_url" > /dev/null
+          }
+          check_client_https() {
+            sudo ip netns exec etr07-client curl "${curl_tls[@]}" \
+              --cert "$tls_dir/client.pem" --key "$tls_dir/client.key" \
+              --resolve "keycloak.example.invalid:18443:$proxy_ip" "$@" "$discovery_url" > /dev/null
+          }
+          expect_connection_refusal() {
+            local rc
+            if "$@"; then
+              echo "The client unexpectedly reached Keycloak" >&2
+              return 1
+            else
+              rc=$?
+              test "$rc" -eq 7
+            fi
           }
           wait_for_https() {
             for attempt in $(seq 1 90); do
@@ -257,25 +281,27 @@ jobs:
           check_https retiring-client
           echo "Verified both client CA chains during the trust overlap"
 
-          # The fixture URL must depend on the proxy while Keycloak stays up.
+          backend="keycloak.example.invalid:18443:$proxy_ip:18445"
+          check_client_https
+          expect_connection_refusal check_client_https --connect-to "$backend"
+          echo "Isolated client reached HAProxy and could not connect directly to Keycloak"
+
           docker stop etr07-haproxy
           test "$(docker inspect --format '{{.State.Running}}' etr07-keycloak)" = true
-          if check_https client; then
-            echo "Keycloak fixture URL still answered with the proxy stopped" >&2
-            exit 1
-          else
-            rc=$?
-            test "$rc" -eq 7
-          fi
+          expect_connection_refusal check_client_https
+          expect_connection_refusal check_client_https --connect-to "$backend"
           docker start etr07-haproxy
           wait_for_https
-          echo "Keycloak fixture URL refused connections during proxy outage and recovered through HAProxy"
+          check_client_https
+          echo "Isolated client could not reach Keycloak during proxy outage and recovered through HAProxy"
 
           docker stop etr07-keycloak
           install -m 644 "$tls_dir/client-ca.pem" "$tls_dir/trust/client-ca.next.pem"
           mv "$tls_dir/trust/client-ca.next.pem" "$tls_dir/trust/client-ca.pem"
           docker start etr07-keycloak
           wait_for_https
+          check_client_https
+          expect_connection_refusal check_client_https --connect-to "$backend"
           openssl x509 -in "$tls_dir/retiring-client.pem" -noout -checkend 0
           python - "$tls_dir" "$http_port" <<'PYTHON'
           from pathlib import Path
