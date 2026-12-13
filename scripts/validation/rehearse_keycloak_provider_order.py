@@ -288,9 +288,11 @@ def check_tls_rejections(
 
     system_trust = ssl.create_default_context()
     system_trust.load_cert_chain(tls_dir / "client.pem", tls_dir / "client.key")
+    fixture_address = urlsplit(_ORIGIN)
+    proxy_ip = socket.gethostbyname(fixture_address.hostname)
     for origin, verifier, expected_verification in (
         (_ORIGIN, system_trust, "unable to get local issuer certificate"),
-        (f"https://127.0.0.1:{urlsplit(_ORIGIN).port}", tls, "ip address mismatch"),
+        (f"https://{proxy_ip}:{fixture_address.port}", tls, "ip address mismatch"),
     ):
         with httpx.Client(verify=verifier, timeout=5, trust_env=False) as untrusted:
             try:
