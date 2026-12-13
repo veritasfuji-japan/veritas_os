@@ -440,3 +440,22 @@ database abort. Neither result sends another request.
 The zero-write case depends on aborting the provider transaction.
 A TCP disconnect by itself does not establish whether the provider
 committed the operation.
+
+## Caller process restart rehearsal
+
+A disposable caller commits a SQLite reservation for the exact operation,
+target and authorization before sending its POST. The journal keeps identity
+fields only. A matching reservation sends the caller directly to read-only
+reconciliation. An operation ID with different identity fields is rejected.
+
+CI sends one real request through HAProxy, holds the provider at the
+PostgreSQL transaction barrier, then deliberately aborts the transaction
+or observes a durable commit. The caller process is killed before it reads
+the HTTP response. A new process uses the same journal and entry point for
+the same operation. It sends no additional POST with an unavailable reader
+or after database access is restored. A committed matching effect becomes
+VERIFIED. An aborted case remains UNKNOWN to the caller.
+
+The SQLite file survives the process crash in this fixture. Host or disk
+loss, restoration of an old journal, and recovery without a journal
+require separate validation.
