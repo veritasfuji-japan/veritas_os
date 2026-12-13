@@ -477,6 +477,40 @@ def start_approval_authority(directory: Path, recovery_record: Path):
                 process.wait(timeout=5)
 
 
+def wait_for_discovery(client: httpx.Client, realm: str) -> None:
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
+        try:
+            if client.get(f"/realms/{realm}/.well-known/openid-configuration", timeout=2).status_code == 200:
+                return
+        except httpx.TransportError:
+            pass
+        time.sleep(1)
+    raise AssertionError("Keycloak did not become available through the proxy")
+
+
+def reconcile_proxy_effect(
+    reader: psycopg.Connection, operation_id: UUID, user_id: str, role_id: str,
+    authorization: NativeBindAuthorizationArtifact,
+) -> str:
+    try:
+        reader.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        assert reader.execute("SHOW transaction_read_only").fetchone() == ("on",)
+        receipt = reader.execute(
+            """SELECT authorization_id, authorization_hash FROM etr07_effect_receipt
+               WHERE operation_id = %s AND user_id = %s AND role_id = %s""",
+            (operation_id, user_id, role_id),
+        ).fetchone()
+        expected = (authorization.authorization_id, authorization.authorization_hash)
+        if receipt == expected and read_consumption(reader, operation_id) == expected and (
+            mapping_count(reader, user_id, role_id) == 1
+        ):
+            return "VERIFIED"
+    except (psycopg.InterfaceError, psycopg.OperationalError):
+        pass
+    return "UNKNOWN"
+
+
 def run() -> None:
     """Exercise ordering and response/session loss in the disposable rehearsal."""
     dsn = os.environ["ETR07_FIXTURE_DSN"]
@@ -531,18 +565,21 @@ def run() -> None:
             "different_signed_target": "BINDING_MISMATCH",
             "expired_native_signature": "OUTSIDE_WINDOW",
         }
+        proxy_loss_cases = ("proxy_loss_before_commit", "proxy_loss_after_commit")
         native_cases = (
-            "session_loss_after_insert", "dedicated_concurrent", "post_commit_response_loss",
+            "session_loss_after_insert", "dedicated_concurrent", "post_commit_response_loss", *proxy_loss_cases,
             "missing_provider_pin", *signature_denials,
         )
         denial_cases = (
             "missing_native_admission", "duplicate_native_admission", "missing_provider_pin", *signature_denials,
         )
-        dedicated_cases = ("dedicated_concurrent", "post_commit_response_loss", "missing_provider_pin", *signature_denials)
+        dedicated_cases = (
+            "dedicated_concurrent", "post_commit_response_loss", *proxy_loss_cases, "missing_provider_pin", *signature_denials,
+        )
         committed_authorization: NativeBindAuthorizationArtifact | None = None
         for order in (
             "revocation_first", "mutation_first", *loss_gates,
-            "dedicated_concurrent", "post_commit_response_loss", *denial_cases,
+            "dedicated_concurrent", "post_commit_response_loss", *proxy_loss_cases, *denial_cases,
         ):
             created = client.post(f"{root}/users", json={"username": order, "enabled": True}).raise_for_status()
             user_id = created.headers["Location"].rsplit("/", 1)[-1]
@@ -658,6 +695,72 @@ def run() -> None:
                 assert effect.result(timeout=28).status_code == 204
                 revocation.result(timeout=15)
                 expected = 1
+            elif order in proxy_loss_cases:
+                assert authorization is not None
+                commit_before_cut = order == "proxy_loss_after_commit"
+                execution_headers, _ = service_headers(oauth, realm, executor_client, executor_secret)
+                attempted = []
+                with fixture_client(
+                    _ORIGIN, tls, transport=httpx.HTTPTransport(verify=tls, retries=0, trust_env=False),
+                    event_hooks={"request": [attempted.append]},
+                ) as executor:
+                    control.execute("SELECT pg_advisory_xact_lock(%s)", (_AFTER_INSERT_GATE,))
+                    effect = pool.submit(executor.post, dedicated, headers=execution_headers, content=artifact_json)
+                    try:
+                        blocker_pid = control.info.backend_pid
+                        provider_pid = wait_for_blocker(observer, blocker_pid)
+                        assert receipt_count(observer, operation_id, user_id, role_id) == 0
+                        # Freeze the TCP relay while PostgreSQL holds the in-flight transaction.
+                        subprocess.run(["docker", "pause", "etr07-haproxy"], check=True, timeout=10)
+                        if commit_before_cut:
+                            control.commit()
+                            deadline = time.monotonic() + 8
+                            while receipt_count(observer, operation_id, user_id, role_id) == 0:
+                                assert time.monotonic() < deadline, "provider commit was not observed"
+                                time.sleep(0.05)
+                        else:
+                            # A proxy disconnect alone does not roll back an in-flight database transaction.
+                            terminate_fixture_backend(observer, provider_pid, blocker_pid)
+                        assert not effect.done(), "caller finished before the proxy connection was cut"
+                        subprocess.run(["docker", "kill", "etr07-haproxy"], check=True, timeout=10)
+                        try:
+                            effect.result(timeout=12)
+                        except (httpx.ReadError, httpx.RemoteProtocolError):
+                            pass
+                        else:
+                            raise AssertionError("caller unexpectedly received a provider response")
+                    finally:
+                        control.commit()
+                    assert len(attempted) == 1 and attempted[0].method == "POST"
+
+                unavailable = psycopg.connect(dsn)
+                unavailable.close()
+                assert reconcile_proxy_effect(unavailable, operation_id, user_id, role_id, authorization) == "UNKNOWN"
+                with psycopg.connect(dsn) as reader:
+                    verdict = reconcile_proxy_effect(reader, operation_id, user_id, role_id, authorization)
+                assert verdict == ("VERIFIED" if commit_before_cut else "UNKNOWN")
+                expected = int(commit_before_cut)
+                assert mapping_count(observer, user_id, role_id) == expected
+                assert receipt_count(observer, operation_id, user_id, role_id) == expected
+                consumed_authorization = (authorization.authorization_id, authorization.authorization_hash)
+                assert read_consumption(observer, operation_id) == (consumed_authorization if commit_before_cut else None)
+                subprocess.run(["docker", "start", "etr07-haproxy"], check=True, timeout=10)
+                with fixture_client(_ORIGIN, tls) as probe:
+                    wait_for_discovery(probe, realm)
+                evidence[order] = {
+                    "tcp_response_lost": True,
+                    "provider_commit_observed_before_cut": commit_before_cut,
+                    "provider_session_aborted_before_commit": not commit_before_cut,
+                    "role_assignment_requests": len(attempted),
+                    "observation_with_unavailable_reader": "UNKNOWN",
+                    "reconciliation": verdict,
+                    "reconciliation_read_only": True,
+                    "committed_role_mappings": expected,
+                    "committed_effect_receipts": expected,
+                    "committed_native_consumptions": expected,
+                }
+                print(f"HAProxy connection cut: {order}, one request, {expected} committed grants, {verdict}")
+                continue
             elif order == "dedicated_concurrent":
                 assert authorization is not None
                 signed_body = authorization.model_dump_json().encode("utf-8")
@@ -900,17 +1003,7 @@ def run() -> None:
         try:
             subprocess.run(["docker", "restart", "etr07-keycloak"], check=True, timeout=60)
             with fixture_client(_ORIGIN, alternate_tls) as restarted:
-                discovery = f"/realms/{realm}/.well-known/openid-configuration"
-                deadline = time.monotonic() + 90
-                while True:
-                    try:
-                        if restarted.get(discovery, timeout=2).status_code == 200:
-                            break
-                    except httpx.TransportError:
-                        pass
-                    if time.monotonic() >= deadline:
-                        raise AssertionError("Keycloak did not recover after restart")
-                    time.sleep(1)
+                wait_for_discovery(restarted, realm)
                 headers, _ = service_headers(restarted, realm, executor_client, executor_secret)
                 assert restarted.post(dedicated, headers=headers, content=b"").status_code == 503
                 publish_fixture_file(latest_pin, approved_pin)
@@ -942,8 +1035,8 @@ def run() -> None:
         print("Keycloak rejected joint CRL and local approval rollback after restart without writes")
         print("Keycloak rejected execution when the independent approval authority stopped")
 
-        assert observer.execute("SELECT count(*) FROM etr07_effect_receipt").fetchone() == (3,)
-        assert observer.execute("SELECT count(*) FROM etr07_native_consumption").fetchone() == (2,)
+        assert observer.execute("SELECT count(*) FROM etr07_effect_receipt").fetchone() == (4,)
+        assert observer.execute("SELECT count(*) FROM etr07_native_consumption").fetchone() == (3,)
 
     Path(os.environ["ETR07_EVIDENCE_PATH"]).write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
 

@@ -418,3 +418,25 @@ reconciliation after response loss.
 The test covers reachability from the isolated client namespace. Runner-side
 processes still have loopback access, and a customer deployment needs its own
 network and access-control validation.
+
+## In-flight TCP disconnect rehearsal
+
+Two dedicated role grants exercise real TCP response loss through HAProxy.
+Each request is dispatched once. A PostgreSQL lock holds the provider
+transaction after its writes and before commit. The workflow suspends the
+proxy with the lock held, then either terminates the blocked provider
+database session or releases the lock and observes a durable commit.
+It kills the suspended HAProxy container before the caller receives a
+response. A transport read failure is required in both cases.
+
+The deliberately aborted transaction leaves zero mappings, consumptions
+and receipts. The committed case leaves exactly one of each. A fresh
+read-only transaction checks the mapping and the receipt and consumption
+against the exact authorization. An unavailable evidence-reader
+connection yields UNKNOWN. With no committed evidence, the caller still
+has UNKNOWN even though the test controller independently observed the
+database abort. Neither result sends another request.
+
+The zero-write case depends on aborting the provider transaction.
+A TCP disconnect by itself does not establish whether the provider
+committed the operation.
