@@ -459,3 +459,26 @@ VERIFIED. An aborted case remains UNKNOWN to the caller.
 The SQLite file survives the process crash in this fixture. Host or disk
 loss, restoration of an old journal, and recovery without a journal
 require separate validation.
+
+## Shared dispatch reservation rehearsal
+
+Callers in the shared-reservation fixture mode must reserve the exact realm,
+operation, target and authorization in a separate PostgreSQL service before
+consulting the caller-local SQLite journal or sending anything. The shared
+primary key admits one reservation, and the caller only sends after the
+reservation transaction commits. An existing matching reservation sends
+the caller to read-only reconciliation. If the store is unavailable or the
+reservation cannot be confirmed, the result is UNKNOWN with zero sends.
+
+CI stops the reservation store and attempts a new dispatch, then starts it
+again and runs two callers with different local journals against the same
+operation. Exactly one sends. After observing a commit, CI kills the sender
+before it reads the response. A new caller uses the same entry point with
+the local journal missing, and then with a snapshot from before the
+reservation. Both invocations verify the committed operation without
+sending again.
+
+The shared PostgreSQL service is outside the caller-local snapshot in the
+rehearsal. The controller owns the fixture credentials and both stores.
+Rollback of the shared service, loss of the operation identity, and
+production storage and access controls require separate validation.

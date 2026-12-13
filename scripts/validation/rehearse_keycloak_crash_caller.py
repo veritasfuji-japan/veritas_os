@@ -1,5 +1,6 @@
 """Disposable Keycloak caller with a durable before-send reservation."""
 
+from argparse import ArgumentParser
 from contextlib import closing
 from http.client import HTTPSConnection
 import json
@@ -41,14 +42,46 @@ def reserve_dispatch(journal_path: Path, identity: tuple[str, ...]) -> bool:
         return False
 
 
-def run(journal_path: Path) -> None:
+def reserve_shared_dispatch(dsn: str, realm: str, identity: tuple[str, ...]) -> bool:
+    """Commit the one shared reservation before any caller can send."""
+    with psycopg.connect(dsn, connect_timeout=2) as store:
+        inserted = store.execute(
+            """INSERT INTO fixture_dispatch_reservation
+               (realm, operation_id, user_id, role_id, authorization_id, authorization_hash)
+               VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (realm, operation_id) DO NOTHING""",
+            (realm, *identity),
+        )
+        if inserted.rowcount == 1:
+            return True
+        existing = store.execute(
+            """SELECT operation_id, user_id, role_id, authorization_id, authorization_hash
+               FROM fixture_dispatch_reservation WHERE realm = %s AND operation_id = %s""",
+            (realm, identity[0]),
+        ).fetchone()
+        if existing != identity:
+            raise ValueError("fixture operation identity conflicts with its shared reservation")
+        return False
+
+
+def run(journal_path: Path, *, require_shared: bool) -> None:
     request = json.loads(sys.stdin.readline())
     identity = tuple(request[key] for key in (
         "operation_id", "user_id", "role_id", "authorization_id", "authorization_hash",
     ))
     operation, user_id, role_id, authorization_id, authorization_hash = identity
     operation_id = UUID(operation)
-    if not reserve_dispatch(journal_path, identity):
+    if not request["realm"].startswith("etr07-"):
+        raise ValueError("expected an isolated Keycloak realm")
+    shared_reserved = True
+    if require_shared:
+        try:
+            shared_reserved = reserve_shared_dispatch(
+                os.environ["ETR07_SHARED_RESERVATION_DSN"], request["realm"], identity,
+            )
+        except (KeyError, psycopg.Error):
+            print(json.dumps({"dispatches": 0, "observation": "UNKNOWN"}), flush=True)
+            return
+    if not shared_reserved or not reserve_dispatch(journal_path, identity):
         observation = "UNKNOWN"
         try:
             with psycopg.connect(os.environ["ETR07_FIXTURE_DSN"], connect_timeout=2) as reader:
@@ -60,8 +93,6 @@ def run(journal_path: Path) -> None:
         print(json.dumps({"dispatches": 0, "observation": observation}), flush=True)
         return
 
-    if not request["realm"].startswith("etr07-"):
-        raise ValueError("expected an isolated Keycloak realm")
     endpoint = f"/realms/{request['realm']}/veritas-fixture-execution/users/{UUID(user_id)}/roles/{UUID(role_id)}"
     tls_dir = Path(os.environ["ETR07_TLS_DIR"])
     tls = ssl.create_default_context(cafile=tls_dir / "ca.pem")
@@ -77,4 +108,8 @@ def run(journal_path: Path) -> None:
 
 
 if __name__ == "__main__":
-    run(Path(sys.argv[1]))
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument("journal", type=Path)
+    parser.add_argument("--require-shared-reservation", action="store_true")
+    arguments = parser.parse_args()
+    run(arguments.journal, require_shared=arguments.require_shared_reservation)
