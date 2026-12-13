@@ -15,6 +15,7 @@ from uuid import UUID
 import psycopg
 
 from rehearse_keycloak_provider_order import _ORIGIN, reconcile_proxy_effect
+from rehearse_keycloak_reservation_recovery import reserve_dispatch as reserve_shared_dispatch
 
 
 def reserve_dispatch(journal_path: Path, identity: tuple[str, ...]) -> bool:
@@ -42,27 +43,6 @@ def reserve_dispatch(journal_path: Path, identity: tuple[str, ...]) -> bool:
         return False
 
 
-def reserve_shared_dispatch(dsn: str, realm: str, identity: tuple[str, ...]) -> bool:
-    """Commit the one shared reservation before any caller can send."""
-    with psycopg.connect(dsn, connect_timeout=2) as store:
-        inserted = store.execute(
-            """INSERT INTO fixture_dispatch_reservation
-               (realm, operation_id, user_id, role_id, authorization_id, authorization_hash)
-               VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (realm, operation_id) DO NOTHING""",
-            (realm, *identity),
-        )
-        if inserted.rowcount == 1:
-            return True
-        existing = store.execute(
-            """SELECT operation_id, user_id, role_id, authorization_id, authorization_hash
-               FROM fixture_dispatch_reservation WHERE realm = %s AND operation_id = %s""",
-            (realm, identity[0]),
-        ).fetchone()
-        if existing != identity:
-            raise ValueError("fixture operation identity conflicts with its shared reservation")
-        return False
-
-
 def run(journal_path: Path, *, require_shared: bool) -> None:
     request = json.loads(sys.stdin.readline())
     identity = tuple(request[key] for key in (
@@ -76,9 +56,13 @@ def run(journal_path: Path, *, require_shared: bool) -> None:
     if require_shared:
         try:
             shared_reserved = reserve_shared_dispatch(
-                os.environ["ETR07_SHARED_RESERVATION_DSN"], request["realm"], identity,
+                os.environ["ETR07_SHARED_RESERVATION_DSN"],
+                Path(os.environ["ETR07_RESERVATION_RECOVERY_RECORD"]),
+                request["realm"], identity,
             )
-        except (KeyError, psycopg.Error):
+        except (KeyError, psycopg.Error, sqlite3.Error):
+            shared_reserved = None
+        if shared_reserved is None:
             print(json.dumps({"dispatches": 0, "observation": "UNKNOWN"}), flush=True)
             return
     if not shared_reserved or not reserve_dispatch(journal_path, identity):

@@ -29,6 +29,7 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.errors import InsufficientPrivilege
 
 from keycloak_rehearsal_native_grant import verify_fixture_grant
+from rehearse_keycloak_reservation_recovery import initialize, mark_pending, release_recovery
 from verify_keycloak_fixture_receipt import ReceiptContext, receipt_statement
 from veritas_os.policy.keycloak_role_grant_binding import KeycloakRoleGrantTarget
 from veritas_os.policy.native_bind_authorization import NativeBindAuthorizationArtifact
@@ -530,6 +531,31 @@ def reconcile_proxy_effect(
     return "UNKNOWN"
 
 
+def dump_reservations(container: str) -> bytes:
+    """Capture the fixture table using the disposable service's own pg_dump."""
+    return subprocess.run(
+        ["docker", "exec", container, "pg_dump", "-U", "dispatch_fixture", "-d", "dispatch_fixture",
+         "--data-only", "--table=public.fixture_dispatch_reservation"],
+        capture_output=True, check=True, timeout=15,
+    ).stdout
+
+
+def restore_reservations(container: str, snapshot: bytes) -> None:
+    """Restore table data atomically in the disposable reservation service."""
+    subprocess.run(
+        ["docker", "exec", "-i", container, "psql", "-X", "-v", "ON_ERROR_STOP=1",
+         "--single-transaction", "-f", "-", "-U", "dispatch_fixture", "-d", "dispatch_fixture"],
+        input=b"TRUNCATE TABLE public.fixture_dispatch_reservation;\n" + snapshot,
+        capture_output=True, check=True, timeout=15,
+    )
+
+
+def run_reserved_caller(command: list[str], request: str) -> list[dict]:
+    """Read the caller's dispatch count and any provider HTTP response."""
+    result = subprocess.run(command, input=request, text=True, capture_output=True, check=True, timeout=20)
+    return [json.loads(line) for line in result.stdout.splitlines()]
+
+
 def run() -> None:
     """Exercise ordering and response/session loss in the disposable rehearsal."""
     dsn = os.environ["ETR07_FIXTURE_DSN"]
@@ -587,9 +613,14 @@ def run() -> None:
         proxy_loss_cases = ("proxy_loss_before_commit", "proxy_loss_after_commit")
         caller_restart_cases = ("caller_restart_without_commit", "caller_restart_after_commit")
         shared_reservation_case = "shared_reservation_after_local_loss"
+        shared_restore_case = "shared_reservation_after_store_restore"
+        store_dsn = os.environ["ETR07_SHARED_RESERVATION_DSN"]
+        store_container = os.environ["ETR07_RESERVATION_CONTAINER_ID"]
+        record_path = Path(os.environ["ETR07_RESERVATION_RECOVERY_RECORD"])
+        initialize(record_path)
         dedicated_success_cases = (
             "dedicated_concurrent", "post_commit_response_loss", *proxy_loss_cases, *caller_restart_cases,
-            shared_reservation_case,
+            shared_reservation_case, shared_restore_case,
         )
         native_cases = ("session_loss_after_insert", *dedicated_success_cases, "missing_provider_pin", *signature_denials)
         denial_cases = (
@@ -851,8 +882,7 @@ def run() -> None:
                 continue
             elif order == shared_reservation_case:
                 assert authorization is not None
-                store_dsn = os.environ["ETR07_SHARED_RESERVATION_DSN"]
-                store_container = os.environ["ETR07_RESERVATION_CONTAINER_ID"]
+                old_reservations = dump_reservations(store_container)
                 execution_headers, _ = service_headers(oauth, realm, executor_client, executor_secret)
                 dispatch = {
                     "operation_id": str(operation_id), "user_id": user_id, "role_id": role_id, "realm": realm,
@@ -947,11 +977,15 @@ def run() -> None:
                         if not restore_stale:
                             assert not winner_journal.exists()
 
-                with psycopg.connect(store_dsn) as store:
-                    assert store.execute(
-                        "SELECT count(*) FROM fixture_dispatch_reservation WHERE realm = %s AND operation_id = %s",
-                        (realm, str(operation_id)),
-                    ).fetchone() == (1,)
+                    latest_reservations = dump_reservations(store_container)
+                    # Simulate an unexpected rollback after all callers have exited.
+                    restore_reservations(store_container, old_reservations)
+                    with psycopg.connect(store_dsn) as store:
+                        assert store.execute("SELECT count(*) FROM fixture_dispatch_reservation").fetchone() == (0,)
+                    assert run_reserved_caller(commands[winner_index], repeated) == [
+                        {"dispatches": 0, "observation": "VERIFIED"},
+                    ]
+
                 assert mapping_count(observer, user_id, role_id) == 1
                 assert receipt_count(observer, operation_id, user_id, role_id) == 1
                 assert read_consumption(observer, operation_id) == (authorization.authorization_id, authorization.authorization_hash)
@@ -962,12 +996,81 @@ def run() -> None:
                     "initial_dispatches": 1,
                     "dispatches_after_journal_loss": 0,
                     "dispatches_after_stale_journal_restore": 0,
+                    "reservations_after_old_store_restore": 0,
+                    "dispatches_after_old_store_restore": 0,
+                    "reconciliation_after_old_store_restore": "VERIFIED",
                     "reconciliation": "VERIFIED",
                     "committed_role_mappings": 1,
                     "committed_effect_receipts": 1,
                     "committed_native_consumptions": 1,
                 }
                 print("Shared reservation: store outage blocked sending, one concurrent winner, zero resends after local journal loss or rollback")
+                continue
+            elif order == shared_restore_case:
+                assert authorization is not None
+                dispatch = {
+                    "operation_id": str(operation_id), "user_id": user_id, "role_id": role_id, "realm": realm,
+                    "authorization_id": authorization.authorization_id, "authorization_hash": authorization.authorization_hash,
+                    "body": artifact_json,
+                }
+                blocked = [{"dispatches": 0, "observation": "UNKNOWN"}]
+                with TemporaryDirectory() as caller_state:
+                    script = Path(__file__).with_name("rehearse_keycloak_crash_caller.py")
+                    journal = Path(caller_state) / "fresh.sqlite3"
+                    command = [sys.executable, str(script), str(journal), "--require-shared-reservation"]
+
+                    dispatch["headers"], _ = service_headers(oauth, realm, executor_client, executor_secret)
+                    repeated = json.dumps(dispatch) + "\n"
+                    assert run_reserved_caller(command, repeated) == blocked
+                    mark_pending(record_path)
+                    released_with_old_store = release_recovery(store_dsn, record_path)
+                    assert not released_with_old_store
+
+                    restore_reservations(store_container, latest_reservations)
+                    assert run_reserved_caller(command, repeated) == blocked
+                    assert not journal.exists()
+                    assert mapping_count(observer, user_id, role_id) == 0
+                    assert receipt_count(observer, operation_id, user_id, role_id) == 0
+                    assert read_consumption(observer, operation_id) is None
+                    with psycopg.connect(store_dsn) as store:
+                        assert store.execute("SELECT count(*) FROM fixture_dispatch_reservation").fetchone() == (1,)
+
+                    released_with_matching_store = release_recovery(store_dsn, record_path)
+                    assert released_with_matching_store
+                    unavailable_record = record_path.with_suffix(".unavailable")
+                    record_path.rename(unavailable_record)
+                    try:
+                        assert run_reserved_caller(command, repeated) == blocked
+                        assert not record_path.exists()
+                    finally:
+                        unavailable_record.rename(record_path)
+                    assert not journal.exists()
+                    dispatch["headers"], _ = service_headers(oauth, realm, executor_client, executor_secret)
+                    repeated = json.dumps(dispatch) + "\n"
+                    assert run_reserved_caller(command, repeated) == [
+                        {"dispatches": 1, "observation": "SENT"}, {"http_status": 204},
+                    ]
+                    assert run_reserved_caller(command, repeated) == [{"dispatches": 0, "observation": "VERIFIED"}]
+
+                assert mapping_count(observer, user_id, role_id) == 1
+                assert receipt_count(observer, operation_id, user_id, role_id) == 1
+                assert read_consumption(observer, operation_id) == (authorization.authorization_id, authorization.authorization_hash)
+                with psycopg.connect(store_dsn) as store:
+                    assert store.execute("SELECT count(*) FROM fixture_dispatch_reservation").fetchone() == (2,)
+                evidence[order] = {
+                    "dispatches_after_unexpected_store_rollback": 0,
+                    "release_after_old_store_restore": False,
+                    "dispatches_with_missing_recovery_record": 0,
+                    "dispatches_after_current_store_restore_before_release": 0,
+                    "explicit_release_after_matching_restore": True,
+                    "fresh_dispatches_after_release": 1,
+                    "repeat_dispatches_after_release": 0,
+                    "reconciliation": "VERIFIED",
+                    "committed_role_mappings": 1,
+                    "committed_effect_receipts": 1,
+                    "committed_native_consumptions": 1,
+                }
+                print("Shared reservation restore: zero resends after rollback, zero new sends before release, one fresh send after release")
                 continue
             elif order == "dedicated_concurrent":
                 assert authorization is not None
@@ -1243,8 +1346,8 @@ def run() -> None:
         print("Keycloak rejected joint CRL and local approval rollback after restart without writes")
         print("Keycloak rejected execution when the independent approval authority stopped")
 
-        assert observer.execute("SELECT count(*) FROM etr07_effect_receipt").fetchone() == (6,)
-        assert observer.execute("SELECT count(*) FROM etr07_native_consumption").fetchone() == (5,)
+        assert observer.execute("SELECT count(*) FROM etr07_effect_receipt").fetchone() == (7,)
+        assert observer.execute("SELECT count(*) FROM etr07_native_consumption").fetchone() == (6,)
 
     Path(os.environ["ETR07_EVIDENCE_PATH"]).write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
 
