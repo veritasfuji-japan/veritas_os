@@ -5,19 +5,44 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, replace
 import json
+import os
 from pathlib import Path
 from select import select
+import signal
 import socket
 from socketserver import StreamRequestHandler, UnixStreamServer
 import subprocess
 import sys
-from time import time
+from time import monotonic, sleep, time
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from rehearse_keycloak_reservation_recovery import ReleaseApproval, ReleaseRequest
 
 _MESSAGE_LIMIT = 4096
+_ISSUER_USER = "etr-recovery-issuer"
+_CLIENT_USER = "etr-recovery-client"
+_SOCKET_GROUP = "etr-recovery-ipc"
+
+
+def fixture_command(user: str, *args: str) -> list[str]:
+    """Run an isolated fixture role with privilege escalation disabled."""
+    return [
+        "sudo", "-n", "-u", user, "--", "setpriv", "--no-new-privs",
+        sys.executable, os.environ["ETR07_RECOVERY_ROLE_SCRIPT"], *args,
+    ]
+
+
+def signal_issuer(pid: int, action: signal.Signals) -> None:
+    """Inject lifecycle faults from the trusted fixture harness."""
+    subprocess.run(["sudo", "-n", "kill", f"-{action.name[3:]}", str(pid)], check=True, timeout=5)
+    if action == signal.SIGSTOP:
+        status = Path(f"/proc/{pid}/status")
+        deadline = monotonic() + 5
+        while not any(line.startswith("State:\tT ") for line in status.read_text().splitlines()):
+            if monotonic() >= deadline:
+                raise TimeoutError("fixture issuer did not stop")
+            sleep(0.02)
 
 
 def serve(address: Path, scope: str, digest: str) -> None:
@@ -48,7 +73,10 @@ def serve(address: Path, scope: str, digest: str) -> None:
                 return
 
     with UnixStreamServer(str(address), Handler) as service:
+        address.chmod(0o660)
         print(json.dumps({
+            "pid": os.getpid(),
+            "uid": os.geteuid(),
             "public_key": key.public_key().public_bytes_raw().hex(),
             # Fixed negative verifier samples. The request socket cannot mint them.
             "samples": {
@@ -68,21 +96,68 @@ def decode_approval(payload: dict) -> ReleaseApproval:
 @contextmanager
 def start_approver(
     address: Path, scope: str, digest: str,
-) -> Iterator[tuple[subprocess.Popen[str], bytes, dict[str, ReleaseApproval]]]:
-    """Launch the fixture authority and read its public key and verifier samples."""
-    with subprocess.Popen(
-        [sys.executable, str(Path(__file__).resolve()), str(address), scope, digest],
-        stdout=subprocess.PIPE, text=True,
-    ) as process:
+) -> Iterator[tuple[int, bytes, dict[str, ReleaseApproval]]]:
+    """Provision group-only socket access and launch the dedicated issuer UID."""
+    directory = str(address.parent)
+    subprocess.run(["sudo", "-n", "chown", f"{_ISSUER_USER}:{_SOCKET_GROUP}", directory], check=True, timeout=5)
+    try:
+        subprocess.run(["sudo", "-n", "chmod", "2750", directory], check=True, timeout=5)
+        with subprocess.Popen(
+            fixture_command(_ISSUER_USER, "serve", str(address), scope, digest),
+            stdout=subprocess.PIPE, text=True,
+        ) as process:
+            issuer_pid = None
+            try:
+                if process.stdout is None or not select([process.stdout], [], [], 10)[0]:
+                    raise RuntimeError("fixture recovery approver did not start")
+                provision = json.loads(process.stdout.readline())
+                issuer_pid = provision["pid"]
+                assert provision["uid"] not in (0, os.geteuid())
+                yield issuer_pid, bytes.fromhex(provision["public_key"]), {
+                    name: decode_approval(payload) for name, payload in provision["samples"].items()
+                }
+            finally:
+                if issuer_pid is not None:
+                    signal_issuer(issuer_pid, signal.SIGKILL)
+                else:
+                    process.terminate()
+    finally:
+        subprocess.run(["sudo", "-n", "chown", f"{os.geteuid()}:{os.getegid()}", directory], check=True, timeout=5)
+
+
+def request_as_client(address: Path, request: ReleaseRequest) -> ReleaseApproval | None:
+    """Fetch an approval under the same unprivileged UID tested by the probe."""
+    result = subprocess.run(
+        fixture_command(_CLIENT_USER, "request", str(address)),
+        input=json.dumps(asdict(request)), capture_output=True, text=True, check=True, timeout=8,
+    )
+    payload = json.loads(result.stdout)
+    return decode_approval(payload) if payload is not None else None
+
+
+def check_client_isolation(pid: int) -> None:
+    """Require kernel permission denial for the dedicated requester UID."""
+    subprocess.run(
+        fixture_command(_CLIENT_USER, "probe", str(pid)),
+        check=True, timeout=8,
+    )
+
+
+def probe_issuer(pid: int) -> None:
+    """Probe only the disposable issuer created by the fixture harness."""
+    issuer_uid = Path(f"/proc/{pid}").stat().st_uid
+    assert os.geteuid() not in (0, issuer_uid)
+    try:
+        with Path(f"/proc/{pid}/mem").open("rb"):
+            raise AssertionError("issuer process memory was accessible")
+    except PermissionError:
+        pass
+    for action in (signal.SIGCONT, signal.SIGSTOP):
         try:
-            if process.stdout is None or not select([process.stdout], [], [], 10)[0]:
-                raise RuntimeError("fixture recovery approver did not start")
-            provision = json.loads(process.stdout.readline())
-            yield process, bytes.fromhex(provision["public_key"]), {
-                name: decode_approval(payload) for name, payload in provision["samples"].items()
-            }
-        finally:
-            process.kill()
+            os.kill(pid, action)
+        except PermissionError:
+            continue
+        raise AssertionError(f"client could signal issuer with {action.name}")
 
 
 def request_approval(address: Path, request: ReleaseRequest) -> ReleaseApproval | None:
@@ -101,8 +176,22 @@ def request_approval(address: Path, request: ReleaseRequest) -> ReleaseApproval 
 
 if __name__ == "__main__":
     parser = ArgumentParser(description=__doc__)
-    parser.add_argument("address", type=Path)
-    parser.add_argument("scope")
-    parser.add_argument("digest")
+    commands = parser.add_subparsers(dest="command", required=True)
+    server = commands.add_parser("serve")
+    server.add_argument("address", type=Path)
+    server.add_argument("scope")
+    server.add_argument("digest")
+    requester = commands.add_parser("request")
+    requester.add_argument("address", type=Path)
+    probe = commands.add_parser("probe")
+    probe.add_argument("pid", type=int)
     arguments = parser.parse_args()
-    serve(arguments.address, arguments.scope, arguments.digest)
+    if arguments.command == "serve":
+        serve(arguments.address, arguments.scope, arguments.digest)
+    elif arguments.command == "request":
+        approval = request_approval(arguments.address, ReleaseRequest(**json.load(sys.stdin)))
+        print(json.dumps(None if approval is None else {
+            "expires_at": approval.expires_at, "signature": approval.signature.hex(),
+        }))
+    else:
+        probe_issuer(arguments.pid)

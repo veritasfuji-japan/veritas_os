@@ -537,8 +537,15 @@ at provisioning preserve the signature verifier's rejection coverage.
 The rehearsal pauses the issuer before requesting the second approval. The
 request times out and the pending gate blocks new sends. After the issuer
 resumes, a current approval clears that gate and the existing per-operation
-authorization permits one fresh dispatch. The issuer and controller share the
-runner identity. This tests process separation and expiry and signature
-enforcement in the fixture. Separate production custody, host privilege
-separation, and rollback of the independent recovery record remain outside
-the rehearsal.
+authorization permits one fresh dispatch.
+
+CI runs the issuer and approval-request client with distinct unprivileged Linux
+UIDs and no-new-privileges. The issuer owns the socket directory, and a shared
+group can traverse the directory and connect to the socket. The client checks
+that the kernel denies read access to the issuer's memory and denies stop and
+continue signals. The same client UID obtains valid approvals. The privileged
+CI harness provisions both accounts, owns the fixture gate and injects the
+issuer outage. The tested boundary covers the client UID's access to the
+signing process. Protection of the public-key pin and recovery record against
+a privileged controller, production key custody, and rollback of the
+independent recovery record remain outside this rehearsal.
