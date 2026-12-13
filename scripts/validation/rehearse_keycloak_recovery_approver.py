@@ -121,6 +121,11 @@ def start_approver(
                     signal_issuer(issuer_pid, signal.SIGKILL)
                 else:
                     process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    signal_issuer(process.pid, signal.SIGKILL)
+                    process.wait(timeout=5)
     finally:
         subprocess.run(["sudo", "-n", "chown", f"{os.geteuid()}:{os.getegid()}", directory], check=True, timeout=5)
 
@@ -189,7 +194,14 @@ if __name__ == "__main__":
     probe.add_argument("pid", type=int)
     arguments = parser.parse_args()
     if arguments.command == "serve":
-        serve(arguments.address, arguments.scope, arguments.digest)
+        # Keep the sudo-supervised process running when the actual signer is
+        # suspended for the outage rehearsal. A child stop is not a launcher stop.
+        signer_pid = os.fork()
+        if signer_pid == 0:
+            serve(arguments.address, arguments.scope, arguments.digest)
+        else:
+            _, status = os.waitpid(signer_pid, 0)
+            sys.exit(os.waitstatus_to_exitcode(status))
     elif arguments.command == "request":
         approval = request_approval(arguments.address, ReleaseRequest(**json.load(sys.stdin)))
         print(json.dumps(None if approval is None else {
