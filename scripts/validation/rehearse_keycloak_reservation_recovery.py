@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import sqlite3
 from time import time
+from typing import Literal
 
 import psycopg
 from cryptography.exceptions import InvalidSignature
@@ -131,20 +132,20 @@ def matching_reservations(record: sqlite3.Connection, store: psycopg.Connection)
 
 def reserve_dispatch(
     dsn: str, path: Path, checkpoint: Path, realm: str, identity: tuple[str, ...],
-) -> bool | None:
-    """Return True for a new reservation, False for reconciliation, or None to block."""
+) -> int | Literal[False] | None:
+    """Return the new reservation generation, False for reconciliation, or None to block."""
     entry = (realm, *identity)
     with checked_record(path, checkpoint) as record:
         if record is None:
             return None
         with psycopg.connect(dsn, connect_timeout=2) as store:
-            state = record.execute("SELECT pending FROM recovery WHERE id = 1").fetchone()
+            state = record.execute("SELECT pending, generation FROM recovery WHERE id = 1").fetchone()
             existing = record.execute(
                 "SELECT * FROM reservation WHERE realm = ? AND operation_id = ?", entry[:2],
             ).fetchone()
             if existing is not None:
                 return False if existing == entry else None
-            if state != (0,) or not matching_reservations(record, store):
+            if state is None or state[0] != 0 or not matching_reservations(record, store):
                 return None
             store.execute("""
                 INSERT INTO public.fixture_dispatch_reservation
@@ -154,7 +155,27 @@ def reserve_dispatch(
         # PostgreSQL commits first. Sending also requires the anchor and record
         # commits. A partial update leaves a mismatch and blocks new sends.
         record.execute("INSERT INTO reservation VALUES (?, ?, ?, ?, ?, ?)", entry)
-    return True
+    return state[1]
+
+
+@contextmanager
+def fence_dispatch(
+    dsn: str, path: Path, checkpoint: Path, generation: int, realm: str, identity: tuple[str, ...],
+) -> Iterator[bool]:
+    """Serialize the initial HTTP send with the gate transition and store restore."""
+    with checked_record(path, checkpoint) as record:
+        if record is None:
+            yield False
+            return
+        state = record.execute("SELECT pending, generation FROM recovery WHERE id = 1").fetchone()
+        entry = record.execute(
+            "SELECT * FROM reservation WHERE realm = ? AND operation_id = ?", (realm, identity[0]),
+        ).fetchone()
+        if state != (0, generation) or entry != (realm, *identity):
+            yield False
+            return
+        with psycopg.connect(dsn, connect_timeout=2) as store:
+            yield matching_reservations(record, store)
 
 
 def mark_pending(path: Path, checkpoint: Path) -> ReleaseRequest:
