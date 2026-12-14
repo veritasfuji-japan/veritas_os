@@ -98,6 +98,13 @@ VERITAS_DATABASE_URL=postgresql://veritas:veritas@localhost:5432/veritas
 
 ## 2. Connection Pool Configuration
 
+With PostgreSQL configured for MemoryOS or TrustLog, `POST /v1/decide` checks
+database connectivity before starting the decision pipeline. An unavailable
+database yields HTTP `503`, `decision_status=rejected`, and
+`failure_category=postgresql_unavailable`. The check uses the same bounded
+probe as `/readyz`. It measures connectivity at request admission. Use the
+separate persistence and publication results to assess individual writes.
+
 The process-wide async connection pool is managed by `psycopg_pool.AsyncConnectionPool`
 in `veritas_os/storage/db.py`.
 

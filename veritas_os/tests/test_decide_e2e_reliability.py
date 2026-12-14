@@ -83,6 +83,36 @@ def _post_decide(client: TestClient, payload: dict | None = None) -> Any:
 class TestDependencyUnavailable:
     """Pipeline module is None → route returns 503 with structured error."""
 
+    @pytest.mark.parametrize("backend_env", [
+        "VERITAS_MEMORY_BACKEND",
+        "VERITAS_TRUSTLOG_BACKEND",
+    ])
+    def test_postgresql_outage_rejects_before_pipeline_and_recovers(self, monkeypatch, backend_env):
+        from veritas_os.api import server
+        from veritas_os.storage import db
+
+        monkeypatch.setenv("VERITAS_HALT_BACKEND", "memory")
+        monkeypatch.setenv(backend_env, "postgresql")
+        probe = AsyncMock(side_effect=[ConnectionError("private connection details"), None])
+        monkeypatch.setattr(db, "probe_postgresql", probe)
+        pipeline = AsyncMock(side_effect=TimeoutError("pipeline sentinel"))
+        monkeypatch.setattr(
+            server, "get_decision_pipeline", lambda: SimpleNamespace(run_decide_pipeline=pipeline)
+        )
+        client = _make_client(monkeypatch)
+
+        rejected = _post_decide(client)
+        assert rejected.status_code == 503
+        assert rejected.json()["decision_status"] == "rejected"
+        assert rejected.json()["failure_category"] == "postgresql_unavailable"
+        assert "private connection details" not in rejected.text
+        pipeline.assert_not_awaited()
+
+        recovered = _post_decide(client)
+        assert recovered.json()["failure_category"] == "timeout"
+        pipeline.assert_awaited_once()
+        assert probe.await_count == 2
+
     def test_pipeline_none_returns_503(self, monkeypatch):
         """When get_decision_pipeline() returns None, respond 503."""
         monkeypatch.setenv("VERITAS_API_KEY", "test-key")
