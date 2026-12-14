@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+from uuid import uuid4
 
 import pytest
 
@@ -56,7 +57,7 @@ def test_non_strict_start_does_not_clear_existing_stop(monkeypatch):
 
 @pytest.mark.parametrize("last_action", ["halt", "resume"])
 def test_fresh_process_rearms_stop_after_previous_process_exit(last_action):
-    env = dict(os.environ, VERITAS_ENV="production")
+    env = dict(os.environ, VERITAS_ENV="production", VERITAS_HALT_BACKEND="memory")
     source = (
         "import json; "
         "from veritas_os.api.startup_health import initialize_system_halt_on_startup as boot; "
@@ -77,3 +78,33 @@ def test_fresh_process_rearms_stop_after_previous_process_exit(last_action):
     status = json.loads(replacement.stdout)
     assert status["halted"] is True
     assert status["halted_by"] == "system:startup"
+
+
+@pytest.mark.postgresql
+@pytest.mark.skipif(not os.getenv("VERITAS_DATABASE_URL"), reason="requires migrated PostgreSQL")
+def test_operator_halt_survives_api_process_replacement():
+    """A replacement API process preserves the original shared operator stop."""
+    env = dict(os.environ, VERITAS_ENV="test", VERITAS_HALT_BACKEND="postgresql",
+               VERITAS_DEPLOYMENT_ID=uuid4().hex)
+    source = (
+        "import json; "
+        "from veritas_os.api.startup_health import initialize_system_halt_on_startup as boot; "
+        "from veritas_os.core.eu_ai_act_oversight import SystemHaltController as C; "
+        "boot(); "
+    )
+    previous = subprocess.run(
+        [sys.executable, "-c", source +
+         "C.halt(reason='operator stop', operator='synthetic-operator'); "
+         "print(json.dumps(C.status()))"],
+        env=env, check=True, capture_output=True, text=True, timeout=15,
+    )
+    replacement = subprocess.run(
+        [sys.executable, "-c", source + "print(json.dumps(C.status()))"],
+        env=env, check=True, capture_output=True, text=True, timeout=15,
+    )
+    original = json.loads(previous.stdout)
+    assert original["halted"] is True
+    assert original["halt_id"]
+    assert original["halted_by"] == "synthetic-operator"
+    assert original["reason"] == "operator stop"
+    assert json.loads(replacement.stdout) == original

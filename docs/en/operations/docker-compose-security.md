@@ -39,6 +39,18 @@ Keep them machine-local and rotate when sharing demos between operators.
 Production should use managed secrets and a managed database where appropriate.
 This is not production SLA and does not claim production hardening.
 
+## Preserving emergency halt across restarts
+
+For a Compose deployment that needs durable emergency halt, configure
+`VERITAS_HALT_BACKEND=postgresql` and a stable, deployment-specific
+`VERITAS_DEPLOYMENT_ID`. Keep the PostgreSQL volume and deployment ID
+across backend restarts. Apply database migrations and provision the signed
+resume workflow before switching. See
+[Strict system resume approval](../architecture/strict-system-resume-approval.md)
+for reviewer, executor, and key configuration. The shared backend starts
+halted and preserves any existing operator halt. Schedule the switchover so
+the designated operators can complete the first signed resume.
+
 ## Troubleshooting
 
 If Compose fails before startup with `${VAR:?...}` errors, required variables are missing.
