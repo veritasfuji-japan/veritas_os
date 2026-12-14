@@ -1014,28 +1014,6 @@ def run() -> None:
                     finally:
                         previous.close()
 
-                    subprocess.run(["docker", "stop", store_container], check=True, timeout=30)
-                    try:
-                        unavailable = subprocess.run(
-                            commands[0], input=json.dumps(dispatch) + "\n", text=True,
-                            capture_output=True, check=True, timeout=12,
-                        )
-                        assert json.loads(unavailable.stdout) == {"dispatches": 0, "observation": "UNKNOWN"}
-                        assert not journals[0].exists()
-                    finally:
-                        subprocess.run(["docker", "start", store_container], check=True, timeout=30)
-
-                    deadline = time.monotonic() + 20
-                    while True:
-                        try:
-                            with psycopg.connect(store_dsn, connect_timeout=2) as store:
-                                store.execute("SELECT 1")
-                            break
-                        except psycopg.OperationalError:
-                            if time.monotonic() >= deadline:
-                                raise
-                            time.sleep(0.2)
-
                     dispatch["headers"], _ = service_headers(oauth, realm, executor_client, executor_secret)
                     repeated = json.dumps(dispatch) + "\n"
                     with ExitStack() as processes:
@@ -1072,6 +1050,33 @@ def run() -> None:
                                 caller.wait(timeout=5)
                             control.commit()
                     assert callers[winner_index].returncode == -signal.SIGKILL
+
+                    # Exercise the store outage after the authorized first send so
+                    # a slow restart cannot expire that operation's Native Bind grant.
+                    outage_dispatch = dispatch | {"operation_id": str(uuid4())}
+                    outage_caller = 1 - winner_index
+                    assert not journals[outage_caller].exists()
+                    subprocess.run(["docker", "stop", store_container], check=True, timeout=30)
+                    try:
+                        unavailable = subprocess.run(
+                            commands[outage_caller], input=json.dumps(outage_dispatch) + "\n", text=True,
+                            capture_output=True, check=True, timeout=12,
+                        )
+                        assert json.loads(unavailable.stdout) == {"dispatches": 0, "observation": "UNKNOWN"}
+                        assert not journals[outage_caller].exists()
+                    finally:
+                        subprocess.run(["docker", "start", store_container], check=True, timeout=30)
+
+                    deadline = time.monotonic() + 20
+                    while True:
+                        try:
+                            with psycopg.connect(store_dsn, connect_timeout=2) as store:
+                                store.execute("SELECT 1")
+                            break
+                        except psycopg.OperationalError:
+                            if time.monotonic() >= deadline:
+                                raise
+                            time.sleep(0.2)
 
                     winner_journal = journals[winner_index]
                     winner_journal.unlink()

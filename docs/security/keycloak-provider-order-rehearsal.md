@@ -470,13 +470,13 @@ described below before sending. A matching prior reservation can enter
 read-only reconciliation. If the store is unavailable or the
 reservation cannot be confirmed, the result is UNKNOWN with zero sends.
 
-CI stops the reservation store and attempts a new dispatch, then starts it
-again and runs two callers with different local journals against the same
-operation. Exactly one sends. After observing a commit, CI kills the sender
-before it reads the response. A new caller uses the same entry point with
-the local journal missing, and then with a snapshot from before the
-reservation. Both invocations verify the committed operation without
-sending again.
+CI runs two callers with different local journals against the same operation.
+Exactly one sends. After observing a commit, CI kills the sender before it
+reads the response. CI then stops the reservation store and verifies that a
+fresh operation cannot send during the outage. After the store restarts, a
+caller uses the same entry point for the original operation with its local
+journal missing, and then with a snapshot from before the reservation. Both
+invocations verify the committed operation without sending again.
 
 The shared PostgreSQL service is outside the caller-local snapshot in the
 rehearsal. Callers preserve the exact operation identity across restarts.
