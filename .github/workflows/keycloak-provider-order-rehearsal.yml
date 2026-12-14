@@ -365,6 +365,18 @@ jobs:
               PRIMARY KEY (realm, operation_id)
           );
           SQL
+      - name: Provision unprivileged recovery issuer and client accounts
+        run: |
+          sudo -n groupadd --system etr-recovery-ipc
+          for role in issuer client; do
+            sudo -n useradd --system --no-create-home --gid etr-recovery-ipc \
+              --shell /usr/sbin/nologin "etr-recovery-$role"
+          done
+          role_dir="$(mktemp -d /tmp/etr07-recovery-roles.XXXXXX)"
+          install -m 0644 scripts/validation/rehearse_keycloak_recovery_approver.py \
+            scripts/validation/rehearse_keycloak_reservation_recovery.py "$role_dir/"
+          chmod 0755 "$role_dir"
+          printf 'ETR07_RECOVERY_ROLE_SCRIPT=%s/rehearse_keycloak_recovery_approver.py\n' "$role_dir" >> "$GITHUB_ENV"
       - name: Rehearse role mutation and revocation ordering
         env:
           PYTHONPATH: .

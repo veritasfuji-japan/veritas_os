@@ -30,7 +30,12 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.errors import InsufficientPrivilege
 
 from keycloak_rehearsal_native_grant import verify_fixture_grant
-from rehearse_keycloak_recovery_approver import request_approval, start_approver
+from rehearse_keycloak_recovery_approver import (
+    check_client_isolation,
+    request_as_client,
+    signal_issuer,
+    start_approver,
+)
 from rehearse_keycloak_reservation_recovery import (
     initialize,
     mark_pending,
@@ -902,9 +907,10 @@ def run() -> None:
                     authorization.authorization_id, authorization.authorization_hash,
                 )])
                 scope = f"{realm}/{store_container}"
-                issuer, approver_public_key, invalid_samples = authority_processes.enter_context(
+                issuer_pid, approver_public_key, invalid_samples = authority_processes.enter_context(
                     start_approver(issuer_address, scope, expected_snapshot),
                 )
+                check_client_isolation(issuer_pid)
                 initialize(record_path, scope, approver_public_key)
                 with TemporaryDirectory() as caller_state:
                     directory = Path(caller_state)
@@ -1040,10 +1046,10 @@ def run() -> None:
                     repeated = json.dumps(dispatch) + "\n"
                     assert run_reserved_caller(command, repeated) == blocked
                     request = mark_pending(record_path)
-                    assert request_approval(issuer_address, replace(request, scope="different-store")) is None
-                    assert request_approval(issuer_address, replace(request, snapshot_digest="0" * 64)) is None
-                    assert request_approval(issuer_address, replace(request, generation=3)) is None
-                    valid_approval = request_approval(issuer_address, request)
+                    assert request_as_client(issuer_address, replace(request, scope="different-store")) is None
+                    assert request_as_client(issuer_address, replace(request, snapshot_digest="0" * 64)) is None
+                    assert request_as_client(issuer_address, replace(request, generation=3)) is None
+                    valid_approval = request_as_client(issuer_address, request)
                     assert valid_approval is not None
                     assert not release_recovery(store_dsn, record_path, valid_approval)
 
@@ -1078,17 +1084,16 @@ def run() -> None:
                     assert mapping_count(observer, user_id, role_id) == 0
                     assert receipt_count(observer, operation_id, user_id, role_id) == 0
                     assert read_consumption(observer, operation_id) is None
-                    issuer.send_signal(signal.SIGSTOP)
+                    signal_issuer(issuer_pid, signal.SIGSTOP)
                     try:
-                        os.waitpid(issuer.pid, os.WUNTRACED)
-                        unavailable_approval = request_approval(issuer_address, next_request)
+                        unavailable_approval = request_as_client(issuer_address, next_request)
                         assert unavailable_approval is None
                         assert not release_recovery(store_dsn, record_path, unavailable_approval)
                         assert run_reserved_caller(command, repeated) == blocked
                         assert not journal.exists()
                     finally:
-                        issuer.send_signal(signal.SIGCONT)
-                    next_approval = request_approval(issuer_address, next_request)
+                        signal_issuer(issuer_pid, signal.SIGCONT)
+                    next_approval = request_as_client(issuer_address, next_request)
                     assert next_approval is not None
                     assert release_recovery(store_dsn, record_path, next_approval)
                     unavailable_record = record_path.with_suffix(".unavailable")
@@ -1147,6 +1152,8 @@ def run() -> None:
                     "rejected_release_approvals": [*denied_approvals, "consumed", "previous_generation"],
                     "dispatches_with_invalid_release_approval": 0,
                     "approval_issuer_process_isolated": True,
+                    "approval_client_session_isolated": True,
+                    "approval_client_memory_and_signal_access_denied": True,
                     "unapproved_requests_refused_by_issuer": ["scope", "snapshot", "generation"],
                     "dispatches_with_approval_issuer_stopped": 0,
                     "fresh_dispatches_after_release": 1,
@@ -1157,6 +1164,7 @@ def run() -> None:
                     "committed_native_consumptions": 1,
                 }
                 print("Shared reservation restore: zero resends after rollback, zero new sends before release, one fresh send after release")
+                print("Recovery approval client uses a separate session and cannot read issuer memory or send lifecycle signals")
                 print("Isolated recovery approver: unapproved requests refused, issuer outage blocked sending")
                 print("Signed recovery release: absent, expired, wrong scope, wrong snapshot, untrusted signer and reused approvals rejected")
                 continue
