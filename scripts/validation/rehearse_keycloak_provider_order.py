@@ -1365,9 +1365,10 @@ def run() -> None:
                         signal_issuer(issuer_pid, signal.SIGCONT)
                     # Keep the PostgreSQL extensions installed by this CI run.
                     # Docker commits the image layer and excludes the PostgreSQL data volume.
-                    provider_image = subprocess.check_output(
-                        ["docker", "commit", "--pause=false", provider_container], text=True, timeout=90,
-                    ).strip()
+                    provider_image = f"etr07-keycloak-provider-restore:{uuid4().hex}"
+                    subprocess.run(
+                        ["docker", "commit", provider_container, provider_image], check=True, timeout=90,
+                    )
                     authority_processes.callback(
                         subprocess.run, ["docker", "image", "rm", provider_image], check=True, timeout=30,
                     )
