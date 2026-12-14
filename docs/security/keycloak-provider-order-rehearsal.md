@@ -470,13 +470,13 @@ described below before sending. A matching prior reservation can enter
 read-only reconciliation. If the store is unavailable or the
 reservation cannot be confirmed, the result is UNKNOWN with zero sends.
 
-CI stops the reservation store and attempts a new dispatch, then starts it
-again and runs two callers with different local journals against the same
-operation. Exactly one sends. After observing a commit, CI kills the sender
-before it reads the response. A new caller uses the same entry point with
-the local journal missing, and then with a snapshot from before the
-reservation. Both invocations verify the committed operation without
-sending again.
+CI runs two callers with different local journals against the same operation.
+Exactly one sends. After observing a commit, CI kills the sender before it
+reads the response. CI then stops the reservation store and verifies that a
+fresh operation cannot send during the outage. After the store restarts, a
+caller uses the same entry point for the original operation with its local
+journal missing, and then with a snapshot from before the reservation. Both
+invocations verify the committed operation without sending again.
 
 The shared PostgreSQL service is outside the caller-local snapshot in the
 rehearsal. Callers preserve the exact operation identity across restarts.
@@ -598,3 +598,24 @@ still makes no HTTP requests. The canary identity is synthetic. The fresh
 positive operation uses a real Native Bind grant and must produce exactly
 one send and zero repeat sends. The behavior of a request already sent when
 recovery starts is outside this scenario.
+
+### Recovery transition after HTTP dispatch
+
+Two additional cases use the shared reservation, checkpoint and real Native Bind
+authorization. The caller sends once. The controller observes the provider's
+PostgreSQL backend waiting at the post-insert transaction barrier and marks
+recovery pending before it releases that barrier or terminates that backend.
+Read-only reconciliation sees UNKNOWN while the outcome remains uncommitted.
+
+In the commit case, the controller observes one durable mapping, receipt and
+consumption. Reconciliation returns VERIFIED. In the abort case, it observes
+zero durable effects and reconciliation stays UNKNOWN. Both cases kill the
+original caller before it reads the HTTP response and restart it with the
+same operation. Restart during recovery and again after a signed release
+produces zero resends. A new reservation attempted while pending also produces
+zero sends. The original local-journal-only restart tests still run separately.
+
+Recovery pending controls new dispatches. The test harness determines whether
+the already-sent request commits or aborts. The test does not establish that
+a recovery transition cancels a request already dispatched, or cover physical
+database restore concurrent with a provider transaction.
