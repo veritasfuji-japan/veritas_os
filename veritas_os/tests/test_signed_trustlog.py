@@ -90,7 +90,9 @@ def test_trustlog_verify_and_export_api(client, monkeypatch, tmp_path):
 
     verify_resp = client.get("/v1/trustlog/verify", headers={"X-API-Key": "test-key"})
     assert verify_resp.status_code == 200
-    assert verify_resp.json()["ok"] is True
+    verification = verify_resp.json()
+    assert verification["ok"] is True
+    assert verification["summary"]["mirror_verification"]["status"] == "unverified"
 
     export_resp = client.get("/v1/trustlog/export", headers={"X-API-Key": "test-key"})
     assert export_resp.status_code == 200
@@ -123,6 +125,7 @@ def test_worm_mirror_and_verify_metadata(monkeypatch, tmp_path):
     assert verify_result["worm_mirror"]["configured"] is True
     assert verify_result["worm_mirror"]["exists"] is True
     assert verify_result["worm_mirror"]["entries"] == 1
+    assert verify_result["summary"]["mirror_verification"]["status"] == "unverified"
     assert verify_result["key_management"]["public_key_present"] is True
     assert verify_result["key_management"]["signer_type"] == "file"
     assert verify_result["key_management"]["signer_key_id"]

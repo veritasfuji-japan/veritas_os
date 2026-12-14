@@ -112,6 +112,7 @@ def _build_witness_chain() -> List[Dict[str, Any]]:
 def test_unified_verifier_good_path(tmp_path: Path, monkeypatch) -> None:
     """Good path should pass with legacy witness metadata omitted."""
     monkeypatch.setenv("VERITAS_ENCRYPTION_KEY", generate_key())
+    monkeypatch.setenv("VERITAS_TRUSTLOG_VERIFY_MIRROR_REMOTE", "0")
     full_log = tmp_path / "trust_log.jsonl"
     witness = _build_witness_chain()
     _write_full_log(full_log, [{"request_id": "r-0"}, {"request_id": "r-1"}])
@@ -127,6 +128,10 @@ def test_unified_verifier_good_path(tmp_path: Path, monkeypatch) -> None:
     assert result["signature_ok"] is True
     assert result["linkage_ok"] is True
     assert result["mirror_ok"] is True
+    assert result["mirror_verification"] == {
+        "status": "unverified",
+        "s3_metadata_entries_verified": 0,
+    }
     assert result["invalid_entries"] == 0
     note_codes = {note["code"] for note in result["verification_notes"]}
     assert "legacy_entry" in note_codes
@@ -154,6 +159,7 @@ def test_unified_verifier_broken_path(tmp_path: Path, monkeypatch) -> None:
     assert result["signature_ok"] is False
     assert result["linkage_ok"] is False
     assert result["mirror_ok"] is False
+    assert result["mirror_verification"]["status"] == "failed"
     assert result["invalid_entries"] > 0
     reasons = {error["reason"] for error in result["detailed_errors"]}
     codes = {error["code"] for error in result["detailed_errors"]}
@@ -363,6 +369,7 @@ def test_verify_trust_log_cli_json_output(tmp_path: Path, monkeypatch) -> None:
         "signature_ok",
         "linkage_ok",
         "mirror_ok",
+        "mirror_verification",
         "last_hash",
         "detailed_errors",
         "verification_notes",
@@ -382,6 +389,15 @@ def test_individual_apis_cover_full_and_witness(tmp_path: Path, monkeypatch) -> 
 
     assert full_result["ok"] is True
     assert witness_result["ok"] is True
+    assert full_result["mirror_verification"]["status"] == "unverified"
+
+
+def test_empty_witness_has_no_mirror_verification() -> None:
+    result = verify_witness_ledger([], lambda _: True)
+    assert result["mirror_verification"] == {
+        "status": "unverified",
+        "s3_metadata_entries_verified": 0,
+    }
 
 
 def _s3_receipt_witness() -> List[Dict[str, Any]]:
@@ -420,12 +436,35 @@ def test_mirror_remote_verification_success(monkeypatch) -> None:
     result = verify_witness_ledger(_s3_receipt_witness(), lambda _: True, s3_client=client)
     assert result["ok"] is True
     assert result["mirror_ok"] is True
+    assert result["mirror_verification"] == {
+        "status": "s3_metadata_verified",
+        "s3_metadata_entries_verified": 1,
+    }
+
+
+def test_mirror_remote_verification_partial_coverage(monkeypatch) -> None:
+    monkeypatch.setenv("VERITAS_TRUSTLOG_VERIFY_MIRROR_REMOTE", "1")
+    monkeypatch.setenv("VERITAS_TRUSTLOG_VERIFY_MIRROR_S3_STRICT", "0")
+    entries = _build_witness_chain()
+    client = _FakeS3Client()
+
+    result = verify_witness_ledger(entries, lambda _: True, s3_client=client)
+
+    assert result["ok"] is True
+    assert result["mirror_verification"] == {
+        "status": "partial",
+        "s3_metadata_entries_verified": 1,
+    }
 
 
 def test_mirror_remote_object_missing(monkeypatch) -> None:
     monkeypatch.setenv("VERITAS_TRUSTLOG_VERIFY_MIRROR_REMOTE", "1")
     client = _FakeS3Client(head_error=RuntimeError("not found"))
     result = verify_witness_ledger(_s3_receipt_witness(), lambda _: True, s3_client=client)
+    assert result["mirror_verification"] == {
+        "status": "failed",
+        "s3_metadata_entries_verified": 0,
+    }
     errors = result["detailed_errors"]
     reasons = {error["reason"] for error in errors}
     codes = {error["code"] for error in errors}

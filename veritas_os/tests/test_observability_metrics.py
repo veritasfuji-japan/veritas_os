@@ -304,7 +304,24 @@ def test_verify_failure_metric_emitted(monkeypatch):
     monkeypatch.setattr(
         trust_log,
         "verify_full_ledger",
-        lambda **_: {"ok": False, "total_entries": 1, "valid_entries": 0, "invalid_entries": 1, "chain_ok": False, "signature_ok": True, "linkage_ok": True, "mirror_ok": True, "last_hash": None, "detailed_errors": [{"reason": "sha256_mismatch", "index": 0, "code": "tamper_suspected"}]},
+        lambda **_: {
+            "ok": False,
+            "total_entries": 1,
+            "valid_entries": 0,
+            "invalid_entries": 1,
+            "chain_ok": False,
+            "signature_ok": True,
+            "linkage_ok": True,
+            "mirror_ok": True,
+            "mirror_verification": {
+                "status": "unverified",
+                "s3_metadata_entries_verified": 0,
+            },
+            "last_hash": None,
+            "detailed_errors": [
+                {"reason": "sha256_mismatch", "index": 0, "code": "tamper_suspected"}
+            ],
+        },
     )
 
     result = trust_log.verify_trust_log()

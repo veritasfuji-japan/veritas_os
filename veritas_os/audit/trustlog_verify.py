@@ -217,6 +217,10 @@ def verify_full_ledger(
         "signature_ok": True,
         "linkage_ok": True,
         "mirror_ok": True,
+        "mirror_verification": {
+            "status": "unverified",
+            "s3_metadata_entries_verified": 0,
+        },
         "last_hash": prev_hash,
         "detailed_errors": [_as_dict(err) for err in errors],
         "verification_notes": [],
@@ -558,6 +562,9 @@ def verify_witness_ledger(
 ) -> Dict[str, Any]:
     """Verify witness ledger chain, payload hash, signature and metadata linkage.
 
+    The mirror verification summary reports coverage of live S3 metadata checks.
+    The legacy mirror_ok flag indicates whether the configured checks found errors.
+
     Legacy compatibility:
         Entries without ``full_payload_hash`` / ``mirror_receipt`` are treated
         as valid legacy rows.
@@ -570,6 +577,7 @@ def verify_witness_ledger(
     signature_ok = True
     linkage_ok = True
     mirror_ok = True
+    s3_metadata_entries_verified = 0
     remote_enabled = _env_flag("VERITAS_TRUSTLOG_VERIFY_MIRROR_REMOTE", default=False)
     strict_mode = _env_flag("VERITAS_TRUSTLOG_VERIFY_MIRROR_S3_STRICT", default=False)
     strict_s3 = strict_mode
@@ -623,6 +631,10 @@ def verify_witness_ledger(
         if mirror_error:
             mirror_ok = False
             errors.append(_make_error("witness", index, mirror_error))
+        elif remote_enabled:
+            receipt = entry.get("mirror_receipt")
+            if isinstance(receipt, dict) and _is_s3_receipt(receipt):
+                s3_metadata_entries_verified += 1
 
         signer_meta_error = _verify_signer_metadata(entry)
         if signer_meta_error:
@@ -649,6 +661,15 @@ def verify_witness_ledger(
 
         prev_hash = _entry_chain_hash(entry)
 
+    if not mirror_ok:
+        mirror_status = "failed"
+    elif s3_metadata_entries_verified == 0:
+        mirror_status = "unverified"
+    elif s3_metadata_entries_verified < len(entries):
+        mirror_status = "partial"
+    else:
+        mirror_status = "s3_metadata_verified"
+
     return {
         "ledger": "witness",
         "total_entries": len(entries),
@@ -658,6 +679,10 @@ def verify_witness_ledger(
         "signature_ok": signature_ok,
         "linkage_ok": linkage_ok,
         "mirror_ok": mirror_ok,
+        "mirror_verification": {
+            "status": mirror_status,
+            "s3_metadata_entries_verified": s3_metadata_entries_verified,
+        },
         "last_hash": prev_hash,
         "detailed_errors": [_as_dict(err) for err in errors],
         "verification_notes": notes,
@@ -692,6 +717,7 @@ def verify_trustlogs(
         "signature_ok": witness["signature_ok"],
         "linkage_ok": witness["linkage_ok"],
         "mirror_ok": witness["mirror_ok"],
+        "mirror_verification": witness["mirror_verification"],
         "last_hash": last_hash,
         "detailed_errors": full["detailed_errors"] + witness["detailed_errors"],
         "verification_notes": full.get("verification_notes", []) + witness.get("verification_notes", []),

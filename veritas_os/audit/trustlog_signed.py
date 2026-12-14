@@ -1192,6 +1192,7 @@ def verify_trustlog_chain(
             "signature_ok": witness_result["signature_ok"],
             "linkage_ok": witness_result["linkage_ok"],
             "mirror_ok": witness_result["mirror_ok"],
+            "mirror_verification": witness_result["mirror_verification"],
             "last_hash": witness_result["last_hash"],
             "detailed_errors": witness_result["detailed_errors"],
         },

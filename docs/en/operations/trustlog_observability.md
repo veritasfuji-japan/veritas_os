@@ -71,6 +71,24 @@ This document defines production-focused TrustLog metrics, alerting guidance, an
 - **Verification integrity checks:**
   - Daily scheduled verification with `trustlog_verify_failure_total` increments = 0.
 
+## Reading mirror verification results
+
+Use `mirror_verification.status` in witness verification reports and in the
+signed TrustLog verification summary.
+
+| Status | Meaning |
+| --- | --- |
+| `unverified` | No live S3 metadata checks succeeded, and no mirror check reported an error. This includes an empty witness ledger, offline receipt checks, and a local mirror that the verifier only lists or counts. |
+| `partial` | Live S3 metadata checks succeeded for some witness entries. |
+| `s3_metadata_verified` | Live S3 metadata checks succeeded for every witness entry in this report. These checks cover object metadata and any retention or legal-hold checks applicable under the verification configuration. |
+| `failed` | At least one mirror receipt or live S3 check reported an error. See the detailed errors. |
+
+`s3_metadata_entries_verified` gives the successful entry count.
+`worm_mirror.configured` in the signed verification response describes the
+current server configuration. The legacy `mirror_ok` field reports whether
+the existing receipt and mirror checks recorded an error. Use mirror-write
+metrics to monitor write outcomes.
+
 ## Security note
 
 Any sustained increase in `trustlog_verify_failure_total`, `trustlog_sign_failure_total`, or mirror/anchor failures in hardened posture should be treated as a potential security and integrity incident until ruled out.
