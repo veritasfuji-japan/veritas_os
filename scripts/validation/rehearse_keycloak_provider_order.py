@@ -914,13 +914,19 @@ def run() -> None:
                 }
                 issuer_directory = Path(authority_processes.enter_context(TemporaryDirectory()))
                 issuer_address = issuer_directory / "approver.sock"
-                expected_snapshot = snapshot_digest([(
+                prior_reservation = (
                     realm, str(operation_id), user_id, role_id,
                     authorization.authorization_id, authorization.authorization_hash,
-                )])
+                )
+                paused_identity = {
+                    "operation_id": str(uuid4()), "user_id": str(uuid4()), "role_id": role_id,
+                    "authorization_id": str(uuid4()), "authorization_hash": "1" * 64,
+                }
+                expected_snapshot = snapshot_digest([prior_reservation])
+                paused_snapshot = snapshot_digest([prior_reservation, (realm, *paused_identity.values())])
                 scope = f"{realm}/{store_container}"
                 issuer_pid, approver_public_key, invalid_samples = authority_processes.enter_context(
-                    start_approver(issuer_address, scope, expected_snapshot),
+                    start_approver(issuer_address, scope, expected_snapshot, paused_snapshot),
                 )
                 check_client_isolation(issuer_pid)
                 initialize(record_path, checkpoint_path, scope, approver_public_key)
@@ -1110,14 +1116,39 @@ def run() -> None:
                     assert release_recovery(store_dsn, record_path, checkpoint_path, valid_approval)
                     assert not release_recovery(store_dsn, record_path, checkpoint_path, valid_approval)
 
-                    next_request = mark_pending(record_path, checkpoint_path)
-                    assert next_request.snapshot_digest == request.snapshot_digest
+                    # Hold a distinct transport canary after its committed reservation.
+                    # The positive case below continues to use a real Native Bind grant.
+                    canary = json.dumps(dispatch | paused_identity) + "\n"
+                    paused_command = [
+                        sys.executable, str(script), str(journal.with_suffix(".paused")),
+                        "--require-shared-reservation", "--pause-before-send",
+                    ]
+                    with subprocess.Popen(
+                        paused_command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                    ) as paused:
+                        try:
+                            assert paused.stdin is not None and paused.stdout is not None
+                            paused.stdin.write(canary)
+                            paused.stdin.flush()
+                            assert select([paused.stdout], [], [], 10)[0], "caller never reached pre-send barrier"
+                            assert json.loads(paused.stdout.readline()) == {"dispatches": 0, "observation": "RESERVED"}
+                            next_request = mark_pending(record_path, checkpoint_path)
+                            output, _ = paused.communicate("continue\n", timeout=35)
+                            assert paused.returncode == 0
+                            assert [json.loads(line) for line in output.splitlines()] == blocked
+                        finally:
+                            if paused.poll() is None:
+                                paused.kill()
+                    assert next_request.snapshot_digest == paused_snapshot
                     assert next_request.generation == request.generation + 1
                     publish_fixture_file(record_path, current_record)
-                    assert valid_approval.expires_at > time.time()
+                    current_reservations = dump_reservations(store_container)
+                    restore_reservations(restore_dsn, latest_reservations)
                     publish_fixture_file(previous_pending, record_path)
+                    assert valid_approval.expires_at > time.time()
                     assert not release_recovery(store_dsn, record_path, checkpoint_path, valid_approval)
                     assert run_reserved_caller(command, repeated) == blocked
+                    restore_reservations(restore_dsn, current_reservations)
                     publish_fixture_file(current_record, record_path)
                     assert not release_recovery(store_dsn, record_path, checkpoint_path, valid_approval)
                     assert run_reserved_caller(command, repeated) == blocked
@@ -1136,6 +1167,11 @@ def run() -> None:
                     next_approval = request_as_client(issuer_address, next_request)
                     assert next_approval is not None
                     assert release_recovery(store_dsn, record_path, checkpoint_path, next_approval)
+                    assert run_reserved_caller(command, canary) == blocked
+                    assert receipt_count(
+                        observer, UUID(paused_identity["operation_id"]), paused_identity["user_id"], role_id,
+                    ) == 0
+                    assert mapping_count(observer, paused_identity["user_id"], role_id) == 0
                     unavailable_checkpoint = checkpoint_path.with_suffix(".unavailable")
                     checkpoint_path.rename(unavailable_checkpoint)
                     try:
@@ -1189,7 +1225,7 @@ def run() -> None:
                 assert receipt_count(observer, operation_id, user_id, role_id) == 1
                 assert read_consumption(observer, operation_id) == (authorization.authorization_id, authorization.authorization_hash)
                 with psycopg.connect(store_dsn) as store:
-                    assert store.execute("SELECT count(*) FROM fixture_dispatch_reservation").fetchone() == (2,)
+                    assert store.execute("SELECT count(*) FROM fixture_dispatch_reservation").fetchone() == (3,)
                 evidence[order] = {
                     "dispatches_after_unexpected_store_rollback": 0,
                     "release_after_old_store_restore": False,
@@ -1197,6 +1233,8 @@ def run() -> None:
                     "dispatches_after_matching_store_and_record_rollback": 0,
                     "dispatches_with_missing_recovery_checkpoint": 0,
                     "stale_signed_release_after_pending_record_rollback_rejected": True,
+                    "dispatches_from_paused_caller_after_recovery_started": 0,
+                    "dispatches_from_paused_identity_after_release": 0,
                     "dispatches_after_current_store_restore_before_release": 0,
                     "explicit_release_after_matching_restore": True,
                     "rejected_release_approvals": [*denied_approvals, "consumed", "previous_generation"],
@@ -1217,6 +1255,7 @@ def run() -> None:
                     "committed_native_consumptions": 1,
                 }
                 print("Shared reservation restore: zero resends after rollback, zero new sends before release, one fresh send after release")
+                print("Pre-send recovery fence blocked the reserved caller and kept its reservation non-replayable")
                 print("Recovery checkpoint rejected joint rollback, missing checkpoint and replay against a rolled-back pending record")
                 print("Restore role restored the reservation table but could not alter the pinned key or pending gate")
                 print("Recovery approval client uses a separate session and cannot read issuer memory or send lifecycle signals")

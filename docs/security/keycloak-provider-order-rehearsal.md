@@ -577,7 +577,24 @@ even when the otherwise-current gate is open. Restoring the record that
 matches the surviving checkpoint and obtaining a current signed release
 allows the existing authorized execution checks to complete.
 
-The harness keeps the checkpoint outside the two restore operations. The test
-covers logical restore with quiesced callers. Rollback or loss of all three
-stores, production checkpoint custody, and recovery concurrent with live
-dispatch remain outside this rehearsal.
+The harness keeps the checkpoint outside the two restore operations. The
+logical restores run with callers quiesced. Rollback or loss of all three
+stores and production checkpoint custody remain outside this rehearsal.
+
+### Recovery transition before HTTP dispatch
+
+A fresh shared reservation carries the recovery generation observed at
+reservation time. Immediately before the initial HTTP request, the fixture
+caller checks the same open generation, exact reservation, checkpoint and
+PostgreSQL contents. It holds the recovery and table locks through the request
+send so the recovery transition and the start of HTTP dispatch are ordered.
+It releases the locks before reading the HTTP response.
+
+The controller pauses a transport canary after it commits its reservation,
+enters a new recovery generation, and releases the paused caller. The caller
+sends zero requests and retains the reservation. After signed recovery
+clearance, the same reservation is limited to read-only reconciliation and
+still makes no HTTP requests. The canary identity is synthetic. The fresh
+positive operation uses a real Native Bind grant and must produce exactly
+one send and zero repeat sends. The behavior of a request already sent when
+recovery starts is outside this scenario.

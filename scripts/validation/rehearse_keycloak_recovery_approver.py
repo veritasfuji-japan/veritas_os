@@ -53,7 +53,7 @@ def signal_issuer(pid: int, action: signal.Signals) -> None:
             sleep(0.02)
 
 
-def serve(address: Path, scope: str, digest: str) -> None:
+def serve(address: Path, scope: str, digest: str, next_digest: str) -> None:
     """Keep the key in this process and sign only pre-approved release requests."""
     key = Ed25519PrivateKey.generate()
     initial = ReleaseRequest(scope, 1, digest)
@@ -71,8 +71,8 @@ def serve(address: Path, scope: str, digest: str) -> None:
                     self.wfile.write(b"null\n")
                     return
                 reply = None
-                for generation in (1, 2):
-                    request = replace(initial, generation=generation)
+                subsequent = replace(initial, generation=2, snapshot_digest=next_digest)
+                for request in (initial, subsequent):
                     if payload == asdict(request):
                         reply = sign(request, int(time()) + 120)
                         break
@@ -103,7 +103,7 @@ def decode_approval(payload: dict) -> ReleaseApproval:
 
 @contextmanager
 def start_approver(
-    address: Path, scope: str, digest: str,
+    address: Path, scope: str, digest: str, next_digest: str,
 ) -> Iterator[tuple[int, bytes, dict[str, ReleaseApproval]]]:
     """Provision group-only socket access and launch the dedicated issuer UID."""
     directory = str(address.parent)
@@ -111,7 +111,7 @@ def start_approver(
     try:
         subprocess.run(["sudo", "-n", "chmod", "2750", directory], check=True, timeout=5)
         with subprocess.Popen(
-            fixture_command(_ISSUER_USER, "serve", str(address), scope, digest),
+            fixture_command(_ISSUER_USER, "serve", str(address), scope, digest, next_digest),
             stdout=subprocess.PIPE, text=True, start_new_session=True,
         ) as process:
             issuer_pid = None
@@ -231,6 +231,7 @@ if __name__ == "__main__":
     server.add_argument("address", type=Path)
     server.add_argument("scope")
     server.add_argument("digest")
+    server.add_argument("next_digest")
     requester = commands.add_parser("request")
     requester.add_argument("address", type=Path)
     probe = commands.add_parser("probe")
@@ -243,7 +244,7 @@ if __name__ == "__main__":
         # suspended for the outage rehearsal. A child stop is not a launcher stop.
         signer_pid = os.fork()
         if signer_pid == 0:
-            serve(arguments.address, arguments.scope, arguments.digest)
+            serve(arguments.address, arguments.scope, arguments.digest, arguments.next_digest)
         else:
             _, status = os.waitpid(signer_pid, 0)
             sys.exit(os.waitstatus_to_exitcode(status))
