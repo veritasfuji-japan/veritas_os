@@ -639,3 +639,27 @@ and confirms zero repeat sends against the restored cluster.
 This covers base-backup recovery of the reservation cluster with quiesced
 callers. Physical restoration of the Keycloak provider cluster and recovery
 of the checkpoint together with either cluster are outside the rehearsal.
+
+### Physical restore of the Keycloak provider database
+
+The harness also verifies physical backups of the Keycloak PostgreSQL cluster.
+It stops Keycloak, switches the database endpoint to a fresh restored volume
+and restarts Keycloak against that volume. The original volume is retained.
+The Docker image used to start the restored provider comes from the disposable
+service with the required PostgreSQL extensions installed. The shared dispatch
+reservations, recovery record and checkpoint remain outside these provider
+restore operations.
+
+The pre-dispatch backup must contain no role mapping, receipt or authorization
+consumption for the previously committed operation. The caller reports
+UNKNOWN through read-only reconciliation and sends zero requests for that
+operation. A new dispatch is also blocked while recovery is pending. The
+current provider backup must return VERIFIED for the previously committed
+operation, still with zero resends. The controller checks that result before
+requesting signed release. The existing authorized fresh-send case then
+runs against the restored provider and must send once with zero repeats.
+
+This scenario restores the provider with callers quiesced. The harness orders
+evidence verification before release for this scenario. Simultaneous rollback
+of the provider and the independent dispatch/checkpoint records, and physical
+restore during an in-flight provider transaction, remain separate scenarios.

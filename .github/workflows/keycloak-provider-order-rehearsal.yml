@@ -392,6 +392,7 @@ jobs:
       - name: Rehearse role mutation and revocation ordering
         env:
           PYTHONPATH: .
+          ETR07_PROVIDER_CONTAINER_ID: ${{ job.services.postgres.id }}
           ETR07_RESERVATION_CONTAINER_ID: ${{ job.services.reservations.id }}
           ETR07_RESERVATION_RESTORE_DSN: postgresql://dispatch_restore_fixture:dispatch_restore_fixture@127.0.0.1:5433/dispatch_fixture
           ETR07_SHARED_RESERVATION_DSN: postgresql://dispatch_fixture:dispatch_fixture@127.0.0.1:5433/dispatch_fixture
