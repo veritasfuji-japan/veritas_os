@@ -935,9 +935,9 @@ def run() -> None:
                             env=caller_env,
                         )
                         assert json.loads(blocked.stdout) == {"dispatches": 0, "observation": "UNKNOWN"}
-                        approval = request_as_client(signer_address, request)
-                        assert approval is not None
-                        assert release_recovery(store_dsn, flight_record, flight_checkpoint, approval)
+                        release_approval = request_as_client(signer_address, request)
+                        assert release_approval is not None
+                        assert release_recovery(store_dsn, flight_record, flight_checkpoint, release_approval)
                         reopened = subprocess.run(
                             command, input=repeated, text=True, capture_output=True, check=True, timeout=10,
                             env=caller_env,
