@@ -364,9 +364,15 @@ jobs:
               authorization_hash text NOT NULL,
               PRIMARY KEY (realm, operation_id)
           );
+          CREATE ROLE dispatch_restore_fixture LOGIN PASSWORD 'dispatch_restore_fixture';
+          GRANT SELECT, INSERT, TRUNCATE ON public.fixture_dispatch_reservation TO dispatch_restore_fixture;
           SQL
       - name: Provision unprivileged recovery issuer and client accounts
         run: |
+          if ! command -v psql >/dev/null; then
+            sudo -n apt-get update
+            sudo -n apt-get install -y postgresql-client
+          fi
           sudo -n groupadd --system etr-recovery-ipc
           for role in issuer client; do
             sudo -n useradd --system --no-create-home --gid etr-recovery-ipc \
@@ -376,12 +382,15 @@ jobs:
           install -m 0644 scripts/validation/rehearse_keycloak_recovery_approver.py \
             scripts/validation/rehearse_keycloak_reservation_recovery.py "$role_dir/"
           chmod 0755 "$role_dir"
+          state_dir="$(mktemp -d /tmp/etr07-recovery-state.XXXXXX)"
+          chmod 0700 "$state_dir"
+          printf 'ETR07_RESERVATION_RECOVERY_RECORD=%s/record.sqlite3\n' "$state_dir" >> "$GITHUB_ENV"
           printf 'ETR07_RECOVERY_ROLE_SCRIPT=%s/rehearse_keycloak_recovery_approver.py\n' "$role_dir" >> "$GITHUB_ENV"
       - name: Rehearse role mutation and revocation ordering
         env:
           PYTHONPATH: .
-          ETR07_RESERVATION_RECOVERY_RECORD: ${{ runner.temp }}/keycloak-shared-reservation-recovery.sqlite3
           ETR07_RESERVATION_CONTAINER_ID: ${{ job.services.reservations.id }}
+          ETR07_RESERVATION_RESTORE_DSN: postgresql://dispatch_restore_fixture:dispatch_restore_fixture@127.0.0.1:5433/dispatch_fixture
           ETR07_SHARED_RESERVATION_DSN: postgresql://dispatch_fixture:dispatch_fixture@127.0.0.1:5433/dispatch_fixture
           ETR07_FIXTURE_DSN: postgresql://keycloak_fixture:keycloak_fixture@127.0.0.1:5432/keycloak_fixture
           ETR07_EVIDENCE_PATH: ${{ runner.temp }}/keycloak-provider-order.json
