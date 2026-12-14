@@ -640,6 +640,7 @@ def run() -> None:
         store_container = os.environ["ETR07_RESERVATION_CONTAINER_ID"]
         restore_dsn = os.environ["ETR07_RESERVATION_RESTORE_DSN"]
         record_path = Path(os.environ["ETR07_RESERVATION_RECOVERY_RECORD"])
+        checkpoint_path = Path(os.environ["ETR07_RESERVATION_CHECKPOINT"])
         dedicated_success_cases = (
             "dedicated_concurrent", "post_commit_response_loss", *proxy_loss_cases, *caller_restart_cases,
             shared_reservation_case, shared_restore_case,
@@ -922,7 +923,9 @@ def run() -> None:
                     start_approver(issuer_address, scope, expected_snapshot),
                 )
                 check_client_isolation(issuer_pid)
-                initialize(record_path, scope, approver_public_key)
+                initialize(record_path, checkpoint_path, scope, approver_public_key)
+                older_record = record_path.with_suffix(".before-dispatch")
+                publish_fixture_file(record_path, older_record)
                 with TemporaryDirectory() as caller_state:
                     directory = Path(caller_state)
                     script = Path(__file__).with_name("rehearse_keycloak_crash_caller.py")
@@ -1056,13 +1059,28 @@ def run() -> None:
                     dispatch["headers"], _ = service_headers(oauth, realm, executor_client, executor_secret)
                     repeated = json.dumps(dispatch) + "\n"
                     assert run_reserved_caller(command, repeated) == blocked
-                    request = mark_pending(record_path)
+                    current_record = record_path.with_suffix(".current")
+                    publish_fixture_file(record_path, current_record)
+                    # PostgreSQL is already on the older dump. Restore its matching
+                    # open SQLite record while the out-of-restore checkpoint stays current.
+                    publish_fixture_file(older_record, record_path)
+                    with reservation_recovery_record(record_path) as restored:
+                        assert restored.execute("SELECT pending, generation FROM recovery").fetchone() == (0, 0)
+                        assert restored.execute("SELECT COUNT(*) FROM reservation").fetchone() == (0,)
+                    with psycopg.connect(store_dsn) as store:
+                        assert store.execute("SELECT count(*) FROM fixture_dispatch_reservation").fetchone() == (0,)
+                    assert run_reserved_caller(command, repeated) == blocked
+                    assert not journal.exists()
+                    publish_fixture_file(current_record, record_path)
+                    request = mark_pending(record_path, checkpoint_path)
+                    previous_pending = record_path.with_suffix(".previous-pending")
+                    publish_fixture_file(record_path, previous_pending)
                     assert request_as_client(issuer_address, replace(request, scope="different-store")) is None
                     assert request_as_client(issuer_address, replace(request, snapshot_digest="0" * 64)) is None
                     assert request_as_client(issuer_address, replace(request, generation=3)) is None
                     valid_approval = request_as_client(issuer_address, request)
                     assert valid_approval is not None
-                    assert not release_recovery(store_dsn, record_path, valid_approval)
+                    assert not release_recovery(store_dsn, record_path, checkpoint_path, valid_approval)
 
                     restore_reservations(restore_dsn, latest_reservations)
                     check_record_isolation(record_path)
@@ -1087,15 +1105,21 @@ def run() -> None:
                         )),
                     }
                     for invalid in denied_approvals.values():
-                        assert not release_recovery(store_dsn, record_path, invalid)
+                        assert not release_recovery(store_dsn, record_path, checkpoint_path, invalid)
                         assert run_reserved_caller(command, repeated) == blocked
-                    assert release_recovery(store_dsn, record_path, valid_approval)
-                    assert not release_recovery(store_dsn, record_path, valid_approval)
+                    assert release_recovery(store_dsn, record_path, checkpoint_path, valid_approval)
+                    assert not release_recovery(store_dsn, record_path, checkpoint_path, valid_approval)
 
-                    next_request = mark_pending(record_path)
+                    next_request = mark_pending(record_path, checkpoint_path)
                     assert next_request.snapshot_digest == request.snapshot_digest
                     assert next_request.generation == request.generation + 1
-                    assert not release_recovery(store_dsn, record_path, valid_approval)
+                    publish_fixture_file(record_path, current_record)
+                    assert valid_approval.expires_at > time.time()
+                    publish_fixture_file(previous_pending, record_path)
+                    assert not release_recovery(store_dsn, record_path, checkpoint_path, valid_approval)
+                    assert run_reserved_caller(command, repeated) == blocked
+                    publish_fixture_file(current_record, record_path)
+                    assert not release_recovery(store_dsn, record_path, checkpoint_path, valid_approval)
                     assert run_reserved_caller(command, repeated) == blocked
                     assert mapping_count(observer, user_id, role_id) == 0
                     assert receipt_count(observer, operation_id, user_id, role_id) == 0
@@ -1104,14 +1128,21 @@ def run() -> None:
                     try:
                         unavailable_approval = request_as_client(issuer_address, next_request)
                         assert unavailable_approval is None
-                        assert not release_recovery(store_dsn, record_path, unavailable_approval)
+                        assert not release_recovery(store_dsn, record_path, checkpoint_path, unavailable_approval)
                         assert run_reserved_caller(command, repeated) == blocked
                         assert not journal.exists()
                     finally:
                         signal_issuer(issuer_pid, signal.SIGCONT)
                     next_approval = request_as_client(issuer_address, next_request)
                     assert next_approval is not None
-                    assert release_recovery(store_dsn, record_path, next_approval)
+                    assert release_recovery(store_dsn, record_path, checkpoint_path, next_approval)
+                    unavailable_checkpoint = checkpoint_path.with_suffix(".unavailable")
+                    checkpoint_path.rename(unavailable_checkpoint)
+                    try:
+                        assert run_reserved_caller(command, repeated) == blocked
+                        assert not checkpoint_path.exists()
+                    finally:
+                        unavailable_checkpoint.rename(checkpoint_path)
                     unavailable_record = record_path.with_suffix(".unavailable")
                     record_path.rename(unavailable_record)
                     try:
@@ -1163,6 +1194,9 @@ def run() -> None:
                     "dispatches_after_unexpected_store_rollback": 0,
                     "release_after_old_store_restore": False,
                     "dispatches_with_missing_recovery_record": 0,
+                    "dispatches_after_matching_store_and_record_rollback": 0,
+                    "dispatches_with_missing_recovery_checkpoint": 0,
+                    "stale_signed_release_after_pending_record_rollback_rejected": True,
                     "dispatches_after_current_store_restore_before_release": 0,
                     "explicit_release_after_matching_restore": True,
                     "rejected_release_approvals": [*denied_approvals, "consumed", "previous_generation"],
@@ -1183,6 +1217,7 @@ def run() -> None:
                     "committed_native_consumptions": 1,
                 }
                 print("Shared reservation restore: zero resends after rollback, zero new sends before release, one fresh send after release")
+                print("Recovery checkpoint rejected joint rollback, missing checkpoint and replay against a rolled-back pending record")
                 print("Restore role restored the reservation table but could not alter the pinned key or pending gate")
                 print("Recovery approval client uses a separate session and cannot read issuer memory or send lifecycle signals")
                 print("Isolated recovery approver: unapproved requests refused, issuer outage blocked sending")

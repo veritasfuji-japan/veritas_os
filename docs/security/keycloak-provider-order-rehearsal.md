@@ -557,3 +557,27 @@ restored PostgreSQL table alone still cannot enable a fresh dispatch.
 
 The CI harness remains trusted. Production key custody, privileged host access
 and rollback of the independent recovery record remain outside this rehearsal.
+
+### Checkpoint outside both restore targets
+
+The fixture keeps a separate SQLite checkpoint outside the reservation store
+and the recovery record's restore directory. It binds the recovery generation,
+pending state, scope, public-key pin and exact reservations. Dispatch and
+release compare the local record against the checkpoint under their SQLite
+locks. Updates advance the checkpoint only from the previously recorded state.
+The checkpoint commits before the updated recovery record, so a partial update
+leaves a mismatch and does not permit dispatch. Repair of a partial update
+requires restoring a record that matches the current checkpoint.
+
+The rehearsal restores the shared PostgreSQL table and its matching older,
+open SQLite record. The caller sends no fresh request while the checkpoint
+remains current. It also tries an unexpired prior approval after restoring its old
+pending generation, and checks that loss of the checkpoint blocks new sends
+even when the otherwise-current gate is open. Restoring the record that
+matches the surviving checkpoint and obtaining a current signed release
+allows the existing authorized execution checks to complete.
+
+The harness keeps the checkpoint outside the two restore operations. The test
+covers logical restore with quiesced callers. Rollback or loss of all three
+stores, production checkpoint custody, and recovery concurrent with live
+dispatch remain outside this rehearsal.
