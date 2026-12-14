@@ -58,6 +58,7 @@ def run(journal_path: Path, *, require_shared: bool) -> None:
             shared_reserved = reserve_shared_dispatch(
                 os.environ["ETR07_SHARED_RESERVATION_DSN"],
                 Path(os.environ["ETR07_RESERVATION_RECOVERY_RECORD"]),
+                Path(os.environ["ETR07_RESERVATION_CHECKPOINT"]),
                 request["realm"], identity,
             )
         except (KeyError, psycopg.Error, sqlite3.Error):

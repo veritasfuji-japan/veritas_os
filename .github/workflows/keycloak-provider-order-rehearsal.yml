@@ -385,6 +385,9 @@ jobs:
           state_dir="$(mktemp -d /tmp/etr07-recovery-state.XXXXXX)"
           chmod 0700 "$state_dir"
           printf 'ETR07_RESERVATION_RECOVERY_RECORD=%s/record.sqlite3\n' "$state_dir" >> "$GITHUB_ENV"
+          checkpoint_dir="$(mktemp -d /tmp/etr07-recovery-checkpoint.XXXXXX)"
+          chmod 0700 "$checkpoint_dir"
+          printf 'ETR07_RESERVATION_CHECKPOINT=%s/checkpoint.sqlite3\n' "$checkpoint_dir" >> "$GITHUB_ENV"
           printf 'ETR07_RECOVERY_ROLE_SCRIPT=%s/rehearse_keycloak_recovery_approver.py\n' "$role_dir" >> "$GITHUB_ENV"
       - name: Rehearse role mutation and revocation ordering
         env:

@@ -54,7 +54,7 @@ def recovery_record(path: Path) -> Iterator[sqlite3.Connection]:
         yield record
 
 
-def initialize(path: Path, scope: str, approver_key: bytes) -> None:
+def initialize(path: Path, checkpoint: Path, scope: str, approver_key: bytes) -> None:
     """Provision an empty record once for a new disposable rehearsal."""
     with path.open("xb"):
         pass
@@ -81,6 +81,42 @@ def initialize(path: Path, scope: str, approver_key: bytes) -> None:
             )
         """)
 
+        with checkpoint.open("xb"):
+            pass
+        with recovery_record(checkpoint) as anchor:
+            anchor.execute("CREATE TABLE checkpoint (id INTEGER PRIMARY KEY CHECK (id = 1), digest TEXT NOT NULL)")
+            anchor.execute("INSERT INTO checkpoint VALUES (1, ?)", (record_digest(record),))
+
+
+def record_digest(record: sqlite3.Connection) -> str:
+    """Bind the checkpoint to the gate, generation, trust pin and reservations."""
+    state = record.execute(
+        "SELECT pending, generation, scope, approver_key FROM recovery WHERE id = 1",
+    ).fetchone()
+    if state is None or not isinstance(state[3], bytes):
+        raise sqlite3.DatabaseError("fixture recovery state or pinned key is missing")
+    pending, generation, scope, key = state
+    payload = json.dumps([
+        "etr07-reservation-checkpoint/v1", pending, generation, scope, key.hex(),
+        snapshot_digest(record.execute("SELECT * FROM reservation").fetchall()),
+    ], separators=(",", ":")).encode("utf-8")
+    return sha256(payload).hexdigest()
+
+
+@contextmanager
+def checked_record(path: Path, checkpoint: Path) -> Iterator[sqlite3.Connection | None]:
+    """Advance the out-of-restore checkpoint only from its exact current record."""
+    with recovery_record(path) as record, recovery_record(checkpoint) as anchor:
+        previous = record_digest(record)
+        if anchor.execute("SELECT digest FROM checkpoint WHERE id = 1").fetchone() != (previous,):
+            yield None
+            return
+        yield record
+        current = record_digest(record)
+        if current != previous:
+            # The anchor commits before the record. A partial commit blocks dispatch.
+            anchor.execute("UPDATE checkpoint SET digest = ? WHERE id = 1", (current,))
+
 
 def matching_reservations(record: sqlite3.Connection, store: psycopg.Connection) -> bool:
     """Compare every exact reservation while holding the shared store write lock."""
@@ -93,10 +129,14 @@ def matching_reservations(record: sqlite3.Connection, store: psycopg.Connection)
     return sorted(shared) == sorted(record.execute("SELECT * FROM reservation").fetchall())
 
 
-def reserve_dispatch(dsn: str, path: Path, realm: str, identity: tuple[str, ...]) -> bool | None:
+def reserve_dispatch(
+    dsn: str, path: Path, checkpoint: Path, realm: str, identity: tuple[str, ...],
+) -> bool | None:
     """Return True for a new reservation, False for reconciliation, or None to block."""
     entry = (realm, *identity)
-    with recovery_record(path) as record:
+    with checked_record(path, checkpoint) as record:
+        if record is None:
+            return None
         with psycopg.connect(dsn, connect_timeout=2) as store:
             state = record.execute("SELECT pending FROM recovery WHERE id = 1").fetchone()
             existing = record.execute(
@@ -111,15 +151,17 @@ def reserve_dispatch(dsn: str, path: Path, realm: str, identity: tuple[str, ...]
                     (realm, operation_id, user_id, role_id, authorization_id, authorization_hash)
                 VALUES (%s, %s, %s, %s, %s, %s)
             """, entry)
-        # PostgreSQL commits first. A failure before this second commit leaves a
-        # mismatch that blocks new reservations. Sending requires both commits.
+        # PostgreSQL commits first. Sending also requires the anchor and record
+        # commits. A partial update leaves a mismatch and blocks new sends.
         record.execute("INSERT INTO reservation VALUES (?, ?, ?, ?, ?, ?)", entry)
     return True
 
 
-def mark_pending(path: Path) -> ReleaseRequest:
+def mark_pending(path: Path, checkpoint: Path) -> ReleaseRequest:
     """Close the gate and issue the exact challenge for a new recovery generation."""
-    with recovery_record(path) as record:
+    with checked_record(path, checkpoint) as record:
+        if record is None:
+            raise RuntimeError("fixture recovery record differs from checkpoint")
         updated = record.execute("""
             UPDATE recovery SET pending = 1, generation = generation + 1
             WHERE id = 1 AND pending = 0 RETURNING scope, generation
@@ -129,11 +171,15 @@ def mark_pending(path: Path) -> ReleaseRequest:
         return ReleaseRequest(*updated, snapshot_digest(record.execute("SELECT * FROM reservation").fetchall()))
 
 
-def release_recovery(dsn: str, path: Path, approval: ReleaseApproval | None) -> bool:
+def release_recovery(
+    dsn: str, path: Path, checkpoint: Path, approval: ReleaseApproval | None,
+) -> bool:
     """Release once using the pinned approver and the current recovery challenge."""
     if approval is None:
         return False
-    with recovery_record(path) as record, psycopg.connect(dsn, connect_timeout=2) as store:
+    with checked_record(path, checkpoint) as record, psycopg.connect(dsn, connect_timeout=2) as store:
+        if record is None:
+            return False
         state = record.execute("SELECT scope, generation, approver_key FROM recovery WHERE id = 1 AND pending = 1").fetchone()
         if state is None or not matching_reservations(record, store):
             return False
