@@ -619,3 +619,23 @@ Recovery pending controls new dispatches. The test harness determines whether
 the already-sent request commits or aborts. The test does not establish that
 a recovery transition cancels a request already dispatched, or cover physical
 database restore concurrent with a provider transaction.
+
+### Physical restore of the shared reservation PostgreSQL cluster
+
+The harness takes and verifies two PostgreSQL base backups with streamed WAL:
+one before the first shared reservation and one after it. Each is restored to
+a fresh Docker volume and started as a separate PostgreSQL container on the
+fixture reservation endpoint. The source service is stopped while a restored
+cluster serves that endpoint. The Keycloak provider database, recovery
+record, and independent checkpoint remain outside the restored cluster.
+
+The older physical restore has zero reservations. It must block a new
+dispatch and still allow the already committed operation to reconcile
+read-only as VERIFIED with zero resends. The current physical restore has
+the expected reservation but must hold new dispatches until a signed
+recovery release. The existing final case sends one authorized operation
+and confirms zero repeat sends against the restored cluster.
+
+This covers base-backup recovery of the reservation cluster with quiesced
+callers. Physical restoration of the Keycloak provider cluster and recovery
+of the checkpoint together with either cluster are outside the rehearsal.
