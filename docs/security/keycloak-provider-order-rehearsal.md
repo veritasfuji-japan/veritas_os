@@ -663,3 +663,24 @@ This scenario restores the provider with callers quiesced. The harness orders
 evidence verification before release for this scenario. Simultaneous rollback
 of the provider and the independent dispatch/checkpoint records, and physical
 restore during an in-flight provider transaction, remain separate scenarios.
+
+### Joint physical restore of the Provider and reservation database
+
+With recovery pending, the harness first starts both PostgreSQL clusters from
+their pre-dispatch backups. The independent recovery record and checkpoint are
+kept current. The old Provider has no committed record for the operation, so
+read-only reconciliation returns UNKNOWN. The old reservation database has
+no reservations. Both fresh sends and resends are zero, and a current signed
+release is refused against the mismatched reservation database.
+
+The harness also exercises both asymmetric states. With the older Provider
+and current reservation database, the prior operation remains UNKNOWN and the
+pending gate stays closed while the harness withholds release. With the current
+Provider and older reservation database, the prior operation reconciles as
+VERIFIED with zero resends, and a signed release still fails because reservations
+are stale. With both clusters current, the existing signed release and fresh
+authorized dispatch checks must pass, with one new send and zero repeats.
+
+All physical switches in these cases run with callers quiesced. The tests do
+not rewind the independent record or checkpoint, or test physical substitution
+while a Provider transaction is active.

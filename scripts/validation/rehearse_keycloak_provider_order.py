@@ -1386,6 +1386,19 @@ def run() -> None:
                         assert run_reserved_caller(command, committed_request) == blocked
                         assert run_reserved_caller(command, repeated) == blocked
                         assert not journal.exists()
+                        # Both clusters now serve pre-dispatch physical backups.
+                        # The independent record and checkpoint remain current.
+                        with restored_fixture_cluster(store_container, store_dsn, older_cluster):
+                            with psycopg.connect(store_dsn) as stale_store:
+                                assert stale_store.execute(
+                                    "SELECT count(*) FROM fixture_dispatch_reservation",
+                                ).fetchone() == (0,)
+                            joint_restore_approval = request_as_client(issuer_address, next_request)
+                            assert joint_restore_approval is not None
+                            assert not release_recovery(store_dsn, record_path, checkpoint_path, joint_restore_approval)
+                            assert run_reserved_caller(command, committed_request) == blocked
+                            assert run_reserved_caller(command, repeated) == blocked
+                            assert not journal.exists()
 
                     back_up_fixture_cluster(provider_container, latest_provider, "keycloak_fixture")
                     authority_processes.enter_context(
@@ -1394,14 +1407,32 @@ def run() -> None:
                     observer = authority_processes.enter_context(psycopg.connect(dsn, autocommit=True))
                     control = authority_processes.enter_context(psycopg.connect(dsn))
                     revoker = authority_processes.enter_context(psycopg.connect(dsn))
-                    assert run_reserved_caller(command, committed_request) == [
-                        {"dispatches": 0, "observation": "VERIFIED"},
-                    ]
+                    verified = [{"dispatches": 0, "observation": "VERIFIED"}]
+                    # Restoring the Provider first makes the effect verifiable.
+                    # An older reservation cluster still cannot support release.
+                    with restored_fixture_cluster(store_container, store_dsn, older_cluster):
+                        with psycopg.connect(store_dsn) as stale_store:
+                            assert stale_store.execute(
+                                "SELECT count(*) FROM fixture_dispatch_reservation",
+                            ).fetchone() == (0,)
+                        mixed_restore_approval = request_as_client(issuer_address, next_request)
+                        assert mixed_restore_approval is not None
+                        assert not release_recovery(store_dsn, record_path, checkpoint_path, mixed_restore_approval)
+                        assert run_reserved_caller(command, committed_request) == verified
+                        assert run_reserved_caller(command, repeated) == blocked
+                        assert not journal.exists()
+
+                    with psycopg.connect(store_dsn) as current_store:
+                        assert current_store.execute(
+                            "SELECT count(*) FROM fixture_dispatch_reservation",
+                        ).fetchone() == (2,)
+                    assert run_reserved_caller(command, committed_request) == verified
                     assert run_reserved_caller(command, repeated) == blocked
                     assert not journal.exists()
                     next_approval = request_as_client(issuer_address, next_request)
                     assert next_approval is not None
                     assert release_recovery(store_dsn, record_path, checkpoint_path, next_approval)
+                    assert run_reserved_caller(command, committed_request) == verified
                     assert run_reserved_caller(command, canary) == blocked
                     assert receipt_count(
                         observer, UUID(paused_identity["operation_id"]), paused_identity["user_id"], role_id,
@@ -1472,6 +1503,18 @@ def run() -> None:
                     "reconciliation_after_current_provider_physical_restore": "VERIFIED",
                     "resends_after_provider_physical_restore": 0,
                     "fresh_dispatches_during_provider_recovery": 0,
+                    "joint_pre_dispatch_physical_restore": {
+                        "reconciliation": "UNKNOWN",
+                        "resends": 0,
+                        "fresh_dispatches": 0,
+                        "signed_release_accepted": False,
+                    },
+                    "current_provider_and_older_reservation_physical_restore": {
+                        "reconciliation": "VERIFIED",
+                        "resends": 0,
+                        "fresh_dispatches": 0,
+                        "signed_release_accepted": False,
+                    },
                     "dispatches_after_matching_store_and_record_rollback": 0,
                     "dispatches_with_missing_recovery_checkpoint": 0,
                     "stale_signed_release_after_pending_record_rollback_rejected": True,
@@ -1497,6 +1540,7 @@ def run() -> None:
                     "committed_native_consumptions": 1,
                 }
                 print("Shared reservation restore: zero resends after rollback, zero new sends before release, one fresh send after release")
+                print("Joint physical restore: both older clusters yielded UNKNOWN; current provider with older reservations yielded VERIFIED; zero sends and no release in either case")
                 print("Physical provider restore: older evidence UNKNOWN, current evidence VERIFIED, zero replay sends")
                 print("Physical reservation restore: older cluster blocked, current cluster required signed release")
                 print("Pre-send recovery fence blocked the reserved caller and kept its reservation non-replayable")
