@@ -555,24 +555,24 @@ def dump_reservations(container: str) -> bytes:
     ).stdout
 
 
-def back_up_reservation_cluster(container: str, destination: Path) -> None:
+def back_up_fixture_cluster(container: str, destination: Path, database_user: str) -> None:
     """Capture a physical base backup and its streamed WAL from the fixture."""
     with destination.open("xb") as archive:
         subprocess.run(
             ["docker", "exec", container, "sh", "-ec", """
                 work=$(mktemp -d)
                 trap 'rm -rf "$work"' EXIT
-                pg_basebackup -U dispatch_fixture --checkpoint=fast --wal-method=stream \
+                pg_basebackup -U "$1" --checkpoint=fast --wal-method=stream \
                     --pgdata="$work/cluster"
                 test -f "$work/cluster/backup_label"
                 pg_verifybackup "$work/cluster" >&2
                 tar -C "$work/cluster" -cf - .
-            """],
+            """, "sh", database_user],
             stdout=archive, check=True, timeout=90,
         )
 
 
-def wait_for_reservation_cluster(dsn: str, container: str) -> None:
+def wait_for_fixture_cluster(dsn: str, container: str) -> None:
     """Wait for the disposable fixture to accept writes after startup."""
     deadline = time.monotonic() + 35
     while True:
@@ -587,25 +587,30 @@ def wait_for_reservation_cluster(dsn: str, container: str) -> None:
             time.sleep(0.2)
 
 
-def restart_reservation_cluster(container: str, dsn: str) -> None:
-    """Return the reservation endpoint to its original service."""
+def restart_fixture_cluster(container: str, dsn: str) -> None:
+    """Return a fixture endpoint to its original service."""
     subprocess.run(["docker", "start", container], check=True, timeout=30)
-    wait_for_reservation_cluster(dsn, container)
+    wait_for_fixture_cluster(dsn, container)
 
 
 @contextmanager
-def restored_reservation_cluster(container: str, dsn: str, archive: Path) -> Iterator[str]:
-    """Serve a physical restore on the reservation port using a fresh volume."""
+def restored_fixture_cluster(
+    container: str, dsn: str, archive: Path, *, image: str | None = None,
+) -> Iterator[str]:
+    """Serve a physical fixture restore from a fresh volume."""
     config = conninfo_to_dict(dsn)
-    if (config.get("host"), config.get("port"), config.get("dbname"), config.get("user")) != (
-        "127.0.0.1", "5433", "dispatch_fixture", "dispatch_fixture",
-    ) or "hostaddr" in config:
-        raise ValueError("physical restore requires the disposable reservation database")
-    image = subprocess.check_output(
-        ["docker", "inspect", "--format", "{{.Image}}", container], text=True, timeout=10,
-    ).strip()
+    endpoint = tuple(config.get(field, "5432" if field == "port" else "") for field in ("host", "port", "dbname", "user"))
+    if endpoint not in {
+        ("127.0.0.1", "5433", "dispatch_fixture", "dispatch_fixture"),
+        ("127.0.0.1", "5432", "keycloak_fixture", "keycloak_fixture"),
+    } or "hostaddr" in config or os.environ.get("PGHOSTADDR"):
+        raise ValueError("physical restore requires a disposable PostgreSQL endpoint")
+    if image is None:
+        image = subprocess.check_output(
+            ["docker", "inspect", "--format", "{{.Image}}", container], text=True, timeout=10,
+        ).strip()
     volume = subprocess.check_output(["docker", "volume", "create"], text=True, timeout=15).strip()
-    replica = f"etr07-restored-reservations-{uuid4().hex}"
+    replica = f"etr07-restored-postgres-{uuid4().hex}"
     mount = f"{volume}:/var/lib/postgresql/data"
     with ExitStack() as cleanup:
         cleanup.callback(subprocess.run, ["docker", "volume", "rm", volume], check=True, timeout=20)
@@ -620,18 +625,36 @@ def restored_reservation_cluster(container: str, dsn: str, archive: Path) -> Ite
                 stdin=source, check=True, timeout=90,
             )
         subprocess.run(["docker", "stop", container], check=True, timeout=30)
-        cleanup.callback(restart_reservation_cluster, container, dsn)
+        cleanup.callback(restart_fixture_cluster, container, dsn)
         cleanup.callback(
             subprocess.run, ["docker", "rm", "--force", replica], capture_output=True, timeout=30,
         )
         subprocess.run(
             ["docker", "run", "--detach", "--name", replica, "--volume", mount,
-             "--publish", "127.0.0.1:5433:5432", image,
+             "--publish", f"127.0.0.1:{endpoint[1]}:5432", image,
              "postgres", "-c", "listen_addresses=*", "-c", "port=5432"],
             check=True, timeout=30,
         )
-        wait_for_reservation_cluster(dsn, replica)
+        wait_for_fixture_cluster(dsn, replica)
         yield replica
+
+
+@contextmanager
+def restored_keycloak_database(
+    container: str, dsn: str, archive: Path, image: str, oauth: httpx.Client, realm: str,
+) -> Iterator[None]:
+    """Run Keycloak against the restored provider volume and undo the switch on exit."""
+    subprocess.run(["docker", "stop", "etr07-keycloak"], check=True, timeout=45)
+    try:
+        with restored_fixture_cluster(container, dsn, archive, image=image):
+            try:
+                subprocess.run(["docker", "start", "etr07-keycloak"], check=True, timeout=45)
+                wait_for_discovery(oauth, realm)
+                yield
+            finally:
+                subprocess.run(["docker", "stop", "etr07-keycloak"], check=True, timeout=45)
+    finally:
+        subprocess.run(["docker", "start", "etr07-keycloak"], check=True, timeout=45)
 
 
 def restore_reservations(dsn: str, snapshot: bytes) -> None:
@@ -718,6 +741,7 @@ def run() -> None:
         shared_restore_case = "shared_reservation_after_store_restore"
         store_dsn = os.environ["ETR07_SHARED_RESERVATION_DSN"]
         store_container = os.environ["ETR07_RESERVATION_CONTAINER_ID"]
+        provider_container = os.environ["ETR07_PROVIDER_CONTAINER_ID"]
         restore_dsn = os.environ["ETR07_RESERVATION_RESTORE_DSN"]
         record_path = Path(os.environ["ETR07_RESERVATION_RECOVERY_RECORD"])
         checkpoint_path = Path(os.environ["ETR07_RESERVATION_CHECKPOINT"])
@@ -755,7 +779,10 @@ def run() -> None:
                 physical_backups = Path(authority_processes.enter_context(TemporaryDirectory()))
                 older_cluster = physical_backups / "before-dispatch.tar"
                 latest_cluster = physical_backups / "after-dispatch.tar"
-                back_up_reservation_cluster(store_container, older_cluster)
+                older_provider = physical_backups / "provider-before-dispatch.tar"
+                latest_provider = physical_backups / "provider-after-dispatch.tar"
+                back_up_fixture_cluster(store_container, older_cluster, "dispatch_fixture")
+                back_up_fixture_cluster(provider_container, older_provider, "keycloak_fixture")
             if order in native_cases:
                 target = KeycloakRoleGrantTarget(
                     origin="https://keycloak.example.invalid",
@@ -1177,8 +1204,9 @@ def run() -> None:
                             assert not winner_journal.exists()
 
                     committed_request = repeated
+                    committed_dispatch = dispatch.copy()
                     latest_reservations = dump_reservations(store_container)
-                    back_up_reservation_cluster(store_container, latest_cluster)
+                    back_up_fixture_cluster(store_container, latest_cluster, "dispatch_fixture")
                     # Simulate an unexpected rollback after all callers have exited.
                     restore_reservations(restore_dsn, old_reservations)
                     with psycopg.connect(store_dsn) as store:
@@ -1223,7 +1251,7 @@ def run() -> None:
                     dispatch["headers"], _ = service_headers(oauth, realm, executor_client, executor_secret)
                     repeated = json.dumps(dispatch) + "\n"
                     assert run_reserved_caller(command, repeated) == blocked
-                    with restored_reservation_cluster(store_container, store_dsn, older_cluster):
+                    with restored_fixture_cluster(store_container, store_dsn, older_cluster):
                         with psycopg.connect(store_dsn) as physical_store:
                             assert physical_store.execute(
                                 "SELECT count(*) FROM fixture_dispatch_reservation",
@@ -1257,7 +1285,7 @@ def run() -> None:
                     assert not release_recovery(store_dsn, record_path, checkpoint_path, valid_approval)
 
                     store_container = authority_processes.enter_context(
-                        restored_reservation_cluster(store_container, store_dsn, latest_cluster),
+                        restored_fixture_cluster(store_container, store_dsn, latest_cluster),
                     )
                     assert run_reserved_caller(command, repeated) == blocked
                     check_record_isolation(record_path)
@@ -1335,6 +1363,41 @@ def run() -> None:
                         assert not journal.exists()
                     finally:
                         signal_issuer(issuer_pid, signal.SIGCONT)
+                    # Keep the PostgreSQL extensions installed by this CI run.
+                    # Docker commits the image layer and excludes the PostgreSQL data volume.
+                    provider_image = subprocess.check_output(
+                        ["docker", "commit", "--pause=false", provider_container], text=True, timeout=90,
+                    ).strip()
+                    authority_processes.callback(
+                        subprocess.run, ["docker", "image", "rm", provider_image], check=True, timeout=30,
+                    )
+                    prior_operation = UUID(committed_dispatch["operation_id"])
+                    prior_user = committed_dispatch["user_id"]
+                    for connection in (observer, control, revoker):
+                        connection.close()
+                    with restored_keycloak_database(
+                        provider_container, dsn, older_provider, provider_image, oauth, realm,
+                    ):
+                        with psycopg.connect(dsn, autocommit=True) as restored_provider:
+                            assert mapping_count(restored_provider, prior_user, role_id) == 0
+                            assert receipt_count(restored_provider, prior_operation, prior_user, role_id) == 0
+                            assert read_consumption(restored_provider, prior_operation) is None
+                        assert run_reserved_caller(command, committed_request) == blocked
+                        assert run_reserved_caller(command, repeated) == blocked
+                        assert not journal.exists()
+
+                    back_up_fixture_cluster(provider_container, latest_provider, "keycloak_fixture")
+                    authority_processes.enter_context(
+                        restored_keycloak_database(provider_container, dsn, latest_provider, provider_image, oauth, realm),
+                    )
+                    observer = authority_processes.enter_context(psycopg.connect(dsn, autocommit=True))
+                    control = authority_processes.enter_context(psycopg.connect(dsn))
+                    revoker = authority_processes.enter_context(psycopg.connect(dsn))
+                    assert run_reserved_caller(command, committed_request) == [
+                        {"dispatches": 0, "observation": "VERIFIED"},
+                    ]
+                    assert run_reserved_caller(command, repeated) == blocked
+                    assert not journal.exists()
                     next_approval = request_as_client(issuer_address, next_request)
                     assert next_approval is not None
                     assert release_recovery(store_dsn, record_path, checkpoint_path, next_approval)
@@ -1404,6 +1467,10 @@ def run() -> None:
                     "dispatches_after_older_physical_restore": 0,
                     "committed_reconciliation_after_older_physical_restore": "VERIFIED",
                     "dispatches_after_current_physical_restore_before_release": 0,
+                    "reconciliation_after_older_provider_physical_restore": "UNKNOWN",
+                    "reconciliation_after_current_provider_physical_restore": "VERIFIED",
+                    "resends_after_provider_physical_restore": 0,
+                    "fresh_dispatches_during_provider_recovery": 0,
                     "dispatches_after_matching_store_and_record_rollback": 0,
                     "dispatches_with_missing_recovery_checkpoint": 0,
                     "stale_signed_release_after_pending_record_rollback_rejected": True,
@@ -1429,6 +1496,7 @@ def run() -> None:
                     "committed_native_consumptions": 1,
                 }
                 print("Shared reservation restore: zero resends after rollback, zero new sends before release, one fresh send after release")
+                print("Physical provider restore: older evidence UNKNOWN, current evidence VERIFIED, zero replay sends")
                 print("Physical reservation restore: older cluster blocked, current cluster required signed release")
                 print("Pre-send recovery fence blocked the reserved caller and kept its reservation non-replayable")
                 print("Recovery checkpoint rejected joint rollback, missing checkpoint and replay against a rolled-back pending record")
