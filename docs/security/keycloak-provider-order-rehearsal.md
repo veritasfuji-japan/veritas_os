@@ -545,9 +545,15 @@ because Linux allows SIGCONT between members of the same session. The issuer
 owns the socket directory, and a shared group can traverse the directory and
 connect to the socket. The client confirms the session IDs differ and checks
 that the kernel denies read access to the issuer's memory and denies stop and
-continue signals. The same client UID obtains valid approvals. The privileged
-CI harness provisions both accounts, owns the fixture gate and injects the
-issuer outage. The tested boundary covers the client UID's access to the
-signing process. Protection of the public-key pin and recovery record against
-a privileged controller, production key custody, and rollback of the
-independent recovery record remain outside this rehearsal.
+continue signals. The same client UID obtains valid approvals. The privileged CI harness provisions both accounts and injects the issuer outage.
+
+The same unprivileged client UID applies the PostgreSQL table dumps using a
+dedicated login with SELECT, INSERT and TRUNCATE on the reservation table. The
+recovery verifier's SQLite record and its parent directory are owned by the CI
+harness. The restore UID cannot open the record for writing, execute SQL to
+change the pinned public key or pending flag, or rename the record. The verifier
+checks that the original key and pending generation remain in place. The
+restored PostgreSQL table alone still cannot enable a fresh dispatch.
+
+The CI harness remains trusted. Production key custody, privileged host access
+and rollback of the independent recovery record remain outside this rehearsal.

@@ -32,6 +32,8 @@ from psycopg.errors import InsufficientPrivilege
 from keycloak_rehearsal_native_grant import verify_fixture_grant
 from rehearse_keycloak_recovery_approver import (
     check_client_isolation,
+    check_record_isolation,
+    recovery_client_command,
     request_as_client,
     signal_issuer,
     start_approver,
@@ -39,6 +41,7 @@ from rehearse_keycloak_recovery_approver import (
 from rehearse_keycloak_reservation_recovery import (
     initialize,
     mark_pending,
+    recovery_record as reservation_recovery_record,
     release_recovery,
     snapshot_digest,
 )
@@ -552,13 +555,20 @@ def dump_reservations(container: str) -> bytes:
     ).stdout
 
 
-def restore_reservations(container: str, snapshot: bytes) -> None:
-    """Restore table data atomically in the disposable reservation service."""
+def restore_reservations(dsn: str, snapshot: bytes) -> None:
+    """Apply the actual PostgreSQL dump under the unprivileged recovery role."""
+    config = conninfo_to_dict(dsn)
+    if (config.get("host"), config.get("port"), config.get("dbname"), config.get("user")) != (
+        "127.0.0.1", "5433", "dispatch_fixture", "dispatch_restore_fixture",
+    ) or "hostaddr" in config:
+        raise ValueError("restore requires the disposable reservation database and restore role")
     subprocess.run(
-        ["docker", "exec", "-i", container, "psql", "-X", "-v", "ON_ERROR_STOP=1",
-         "--single-transaction", "-f", "-", "-U", "dispatch_fixture", "-d", "dispatch_fixture"],
+        recovery_client_command(
+            "psql", "--dbname", dsn, "-X", "-v", "ON_ERROR_STOP=1",
+            "--single-transaction", "-f", "-",
+        ),
         input=b"TRUNCATE TABLE public.fixture_dispatch_reservation;\n" + snapshot,
-        capture_output=True, check=True, timeout=15,
+        check=True, timeout=20,
     )
 
 
@@ -628,6 +638,7 @@ def run() -> None:
         shared_restore_case = "shared_reservation_after_store_restore"
         store_dsn = os.environ["ETR07_SHARED_RESERVATION_DSN"]
         store_container = os.environ["ETR07_RESERVATION_CONTAINER_ID"]
+        restore_dsn = os.environ["ETR07_RESERVATION_RESTORE_DSN"]
         record_path = Path(os.environ["ETR07_RESERVATION_RECOVERY_RECORD"])
         dedicated_success_cases = (
             "dedicated_concurrent", "post_commit_response_loss", *proxy_loss_cases, *caller_restart_cases,
@@ -1002,7 +1013,7 @@ def run() -> None:
 
                     latest_reservations = dump_reservations(store_container)
                     # Simulate an unexpected rollback after all callers have exited.
-                    restore_reservations(store_container, old_reservations)
+                    restore_reservations(restore_dsn, old_reservations)
                     with psycopg.connect(store_dsn) as store:
                         assert store.execute("SELECT count(*) FROM fixture_dispatch_reservation").fetchone() == (0,)
                     assert run_reserved_caller(commands[winner_index], repeated) == [
@@ -1053,7 +1064,12 @@ def run() -> None:
                     assert valid_approval is not None
                     assert not release_recovery(store_dsn, record_path, valid_approval)
 
-                    restore_reservations(store_container, latest_reservations)
+                    restore_reservations(restore_dsn, latest_reservations)
+                    check_record_isolation(record_path)
+                    with reservation_recovery_record(record_path) as record:
+                        assert record.execute(
+                            "SELECT pending, generation, approver_key FROM recovery WHERE id = 1",
+                        ).fetchone() == (1, request.generation, approver_public_key)
                     assert run_reserved_caller(command, repeated) == blocked
                     assert not journal.exists()
                     assert mapping_count(observer, user_id, role_id) == 0
@@ -1153,6 +1169,9 @@ def run() -> None:
                     "dispatches_with_invalid_release_approval": 0,
                     "approval_issuer_process_isolated": True,
                     "approval_client_session_isolated": True,
+                    "unprivileged_role_restored_shared_reservations": True,
+                    "recovery_record_write_and_replacement_denied": True,
+                    "pinned_key_and_pending_state_unchanged": True,
                     "approval_client_memory_and_signal_access_denied": True,
                     "unapproved_requests_refused_by_issuer": ["scope", "snapshot", "generation"],
                     "dispatches_with_approval_issuer_stopped": 0,
@@ -1164,6 +1183,7 @@ def run() -> None:
                     "committed_native_consumptions": 1,
                 }
                 print("Shared reservation restore: zero resends after rollback, zero new sends before release, one fresh send after release")
+                print("Restore role restored the reservation table but could not alter the pinned key or pending gate")
                 print("Recovery approval client uses a separate session and cannot read issuer memory or send lifecycle signals")
                 print("Isolated recovery approver: unapproved requests refused, issuer outage blocked sending")
                 print("Signed recovery release: absent, expired, wrong scope, wrong snapshot, untrusted signer and reused approvals rejected")

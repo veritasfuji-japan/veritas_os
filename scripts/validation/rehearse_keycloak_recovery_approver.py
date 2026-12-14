@@ -2,7 +2,7 @@
 
 from argparse import ArgumentParser
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import asdict, replace
 import json
 import os
@@ -10,6 +10,7 @@ from pathlib import Path
 from select import select
 import signal
 import socket
+import sqlite3
 from socketserver import StreamRequestHandler, UnixStreamServer
 import subprocess
 import sys
@@ -25,12 +26,19 @@ _CLIENT_USER = "etr-recovery-client"
 _SOCKET_GROUP = "etr-recovery-ipc"
 
 
+def run_as_role(user: str, *args: str) -> list[str]:
+    """Build a command for a fixture role with privilege escalation disabled."""
+    return ["sudo", "-n", "-u", user, "--", "setpriv", "--no-new-privs", *args]
+
+
+def recovery_client_command(*args: str) -> list[str]:
+    """Use the unprivileged restore and approval-requesting OS account."""
+    return run_as_role(_CLIENT_USER, *args)
+
+
 def fixture_command(user: str, *args: str) -> list[str]:
-    """Run an isolated fixture role with privilege escalation disabled."""
-    return [
-        "sudo", "-n", "-u", user, "--", "setpriv", "--no-new-privs",
-        sys.executable, os.environ["ETR07_RECOVERY_ROLE_SCRIPT"], *args,
-    ]
+    """Run a fixture Python entry point as the selected OS account."""
+    return run_as_role(user, sys.executable, os.environ["ETR07_RECOVERY_ROLE_SCRIPT"], *args)
 
 
 def signal_issuer(pid: int, action: signal.Signals) -> None:
@@ -167,6 +175,41 @@ def probe_issuer(pid: int) -> None:
         raise AssertionError(f"client could signal issuer with {action.name}")
 
 
+def check_record_isolation(path: Path) -> None:
+    """Exercise the real restore UID's access to the verifier-owned record."""
+    subprocess.run(
+        fixture_command(_CLIENT_USER, "probe-record", str(path)),
+        check=True, timeout=8,
+    )
+
+
+def probe_record(path: Path) -> None:
+    """Require denial of key substitution, direct release and record replacement."""
+    assert os.geteuid() != 0
+    try:
+        with path.open("r+b"):
+            raise AssertionError("restore client could open the verifier's record for writing")
+    except PermissionError:
+        pass
+    for statement in (
+        "UPDATE recovery SET approver_key = zeroblob(32) WHERE id = 1",
+        "UPDATE recovery SET pending = 0 WHERE id = 1",
+    ):
+        try:
+            with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as connection, connection:
+                connection.execute(statement)
+        except sqlite3.OperationalError as error:
+            if error.sqlite_errorcode in (sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_READONLY):
+                continue
+            raise
+        raise AssertionError("restore client could change the pinned key or recovery state")
+    try:
+        path.rename(path.with_suffix(".replacement"))
+    except PermissionError:
+        return
+    raise AssertionError("restore client could replace the protected record")
+
+
 def request_approval(address: Path, request: ReleaseRequest) -> ReleaseApproval | None:
     """Return no approval when the independent issuer declines or is unavailable."""
     try:
@@ -192,6 +235,8 @@ if __name__ == "__main__":
     requester.add_argument("address", type=Path)
     probe = commands.add_parser("probe")
     probe.add_argument("pid", type=int)
+    record_probe = commands.add_parser("probe-record")
+    record_probe.add_argument("path", type=Path)
     arguments = parser.parse_args()
     if arguments.command == "serve":
         # Keep the sudo-supervised process running when the actual signer is
@@ -207,5 +252,7 @@ if __name__ == "__main__":
         print(json.dumps(None if approval is None else {
             "expires_at": approval.expires_at, "signature": approval.signature.hex(),
         }))
-    else:
+    elif arguments.command == "probe":
         probe_issuer(arguments.pid)
+    else:
+        probe_record(arguments.path)
