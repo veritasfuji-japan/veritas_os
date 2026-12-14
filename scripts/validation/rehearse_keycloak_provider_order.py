@@ -634,6 +634,7 @@ def run() -> None:
         }
         proxy_loss_cases = ("proxy_loss_before_commit", "proxy_loss_after_commit")
         caller_restart_cases = ("caller_restart_without_commit", "caller_restart_after_commit")
+        in_flight_recovery_cases = ("recovery_after_dispatch_abort", "recovery_after_dispatch_commit")
         shared_reservation_case = "shared_reservation_after_local_loss"
         shared_restore_case = "shared_reservation_after_store_restore"
         store_dsn = os.environ["ETR07_SHARED_RESERVATION_DSN"]
@@ -643,7 +644,7 @@ def run() -> None:
         checkpoint_path = Path(os.environ["ETR07_RESERVATION_CHECKPOINT"])
         dedicated_success_cases = (
             "dedicated_concurrent", "post_commit_response_loss", *proxy_loss_cases, *caller_restart_cases,
-            shared_reservation_case, shared_restore_case,
+            *in_flight_recovery_cases, shared_reservation_case, shared_restore_case,
         )
         native_cases = ("session_loss_after_insert", *dedicated_success_cases, "missing_provider_pin", *signature_denials)
         denial_cases = (
@@ -834,20 +835,51 @@ def run() -> None:
                 }
                 print(f"HAProxy connection cut: {order}, one request, {expected} committed grants, {verdict}")
                 continue
-            elif order in caller_restart_cases:
+            elif order in (*caller_restart_cases, *in_flight_recovery_cases):
                 assert authorization is not None
-                commit_before_crash = order == "caller_restart_after_commit"
+                recovery_during_request = order in in_flight_recovery_cases
+                commit_before_crash = order in ("caller_restart_after_commit", "recovery_after_dispatch_commit")
                 execution_headers, _ = service_headers(oauth, realm, executor_client, executor_secret)
                 dispatch = {
                     "operation_id": str(operation_id), "user_id": user_id, "role_id": role_id, "realm": realm,
                     "authorization_id": authorization.authorization_id, "authorization_hash": authorization.authorization_hash,
                     "body": artifact_json, "headers": execution_headers,
                 }
-                with TemporaryDirectory() as caller_state:
+                with TemporaryDirectory() as caller_state, ExitStack() as recovery_resources:
+                    directory = Path(caller_state)
                     script = Path(__file__).with_name("rehearse_keycloak_crash_caller.py")
-                    command = [sys.executable, str(script), str(Path(caller_state) / "dispatch.sqlite3")]
+                    command = [sys.executable, str(script), str(directory / "dispatch.sqlite3")]
+                    caller_env = dict(os.environ)
+                    expected_identity = (authorization.authorization_id, authorization.authorization_hash)
+                    if recovery_during_request:
+                        with psycopg.connect(store_dsn) as reservations:
+                            assert reservations.execute(
+                                "SELECT count(*) FROM fixture_dispatch_reservation",
+                            ).fetchone() == (0,)
+                        baseline = dump_reservations(store_container)
+                        # These cases use disposable journals and run before the
+                        # shared-restore case. Restore the empty fixture on exit.
+                        recovery_resources.callback(restore_reservations, restore_dsn, baseline)
+                        flight_record = directory / "recovery.sqlite3"
+                        flight_checkpoint = directory / "checkpoint.sqlite3"
+                        signer_dir = Path(recovery_resources.enter_context(TemporaryDirectory()))
+                        signer_address = signer_dir / "approver.sock"
+                        expected_snapshot = snapshot_digest([(
+                            realm, str(operation_id), user_id, role_id, *expected_identity,
+                        )])
+                        scope = f"{realm}/{store_container}/{operation_id}"
+                        _, pinned_key, _ = recovery_resources.enter_context(
+                            start_approver(signer_address, scope, expected_snapshot, expected_snapshot),
+                        )
+                        initialize(flight_record, flight_checkpoint, scope, pinned_key)
+                        caller_env["ETR07_RESERVATION_RECOVERY_RECORD"] = str(flight_record)
+                        caller_env["ETR07_RESERVATION_CHECKPOINT"] = str(flight_checkpoint)
+                        command.append("--require-shared-reservation")
+                        dispatch["headers"], _ = service_headers(oauth, realm, executor_client, executor_secret)
                     control.execute("SELECT pg_advisory_xact_lock(%s)", (_AFTER_INSERT_GATE,))
-                    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as caller:
+                    with subprocess.Popen(
+                        command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=caller_env,
+                    ) as caller:
                         try:
                             assert caller.stdin is not None and caller.stdout is not None
                             caller.stdin.write(json.dumps(dispatch) + "\n")
@@ -856,6 +888,14 @@ def run() -> None:
                             provider_pid = wait_for_blocker(observer, blocker_pid)
                             assert select([caller.stdout], [], [], 3)[0], "caller did not report a dispatch"
                             assert json.loads(caller.stdout.readline()) == {"dispatches": 1, "observation": "SENT"}
+                            if recovery_during_request:
+                                request = mark_pending(flight_record, flight_checkpoint)
+                                assert request.snapshot_digest == expected_snapshot
+                                assert receipt_count(observer, operation_id, user_id, role_id) == 0
+                                with psycopg.connect(dsn) as reader:
+                                    assert reconcile_proxy_effect(
+                                        reader, operation_id, user_id, role_id, expected_identity,
+                                    ) == "UNKNOWN"
                             if commit_before_crash:
                                 control.commit()
                                 deadline = time.monotonic() + 8
@@ -879,12 +919,30 @@ def run() -> None:
                         unavailable_dsn = make_conninfo(dsn, port=unavailable_listener.getsockname()[1])
                         unavailable = subprocess.run(
                             command, input=repeated, text=True, capture_output=True, check=True, timeout=10,
-                            env={**os.environ, "ETR07_FIXTURE_DSN": unavailable_dsn},
+                            env={**caller_env, "ETR07_FIXTURE_DSN": unavailable_dsn},
                         )
                     assert json.loads(unavailable.stdout) == {"dispatches": 0, "observation": "UNKNOWN"}
-                    restored = subprocess.run(command, input=repeated, text=True, capture_output=True, check=True, timeout=10)
+                    restored = subprocess.run(
+                        command, input=repeated, text=True, capture_output=True, check=True, timeout=10,
+                        env=caller_env,
+                    )
                     expected_observation = "VERIFIED" if commit_before_crash else "UNKNOWN"
                     assert json.loads(restored.stdout) == {"dispatches": 0, "observation": expected_observation}
+                    if recovery_during_request:
+                        fresh = json.dumps(dispatch | {"operation_id": str(uuid4())}) + "\n"
+                        blocked = subprocess.run(
+                            command, input=fresh, text=True, capture_output=True, check=True, timeout=10,
+                            env=caller_env,
+                        )
+                        assert json.loads(blocked.stdout) == {"dispatches": 0, "observation": "UNKNOWN"}
+                        approval = request_as_client(signer_address, request)
+                        assert approval is not None
+                        assert release_recovery(store_dsn, flight_record, flight_checkpoint, approval)
+                        reopened = subprocess.run(
+                            command, input=repeated, text=True, capture_output=True, check=True, timeout=10,
+                            env=caller_env,
+                        )
+                        assert json.loads(reopened.stdout) == {"dispatches": 0, "observation": expected_observation}
 
                 expected = int(commit_before_crash)
                 assert mapping_count(observer, user_id, role_id) == expected
@@ -901,6 +959,15 @@ def run() -> None:
                     "committed_effect_receipts": expected,
                     "committed_native_consumptions": expected,
                 }
+                if recovery_during_request:
+                    evidence[order].update({
+                        "recovery_pending_before_provider_outcome": True,
+                        "observation_before_provider_outcome": "UNKNOWN",
+                        "dispatches_from_new_reservation_while_pending": 0,
+                        "dispatches_after_signed_release": 0,
+                        "reconciliation_after_signed_release": expected_observation,
+                    })
+                    print(f"In-flight recovery: {order}, zero resends while pending and after release, {expected_observation}")
                 print(f"Restarted Keycloak caller: {order}, zero resends, {expected} committed grants, {expected_observation}")
                 continue
             elif order == shared_reservation_case:
@@ -1536,8 +1603,8 @@ def run() -> None:
         print("Keycloak rejected joint CRL and local approval rollback after restart without writes")
         print("Keycloak rejected execution when the independent approval authority stopped")
 
-        assert observer.execute("SELECT count(*) FROM etr07_effect_receipt").fetchone() == (7,)
-        assert observer.execute("SELECT count(*) FROM etr07_native_consumption").fetchone() == (6,)
+        assert observer.execute("SELECT count(*) FROM etr07_effect_receipt").fetchone() == (8,)
+        assert observer.execute("SELECT count(*) FROM etr07_native_consumption").fetchone() == (7,)
 
     Path(os.environ["ETR07_EVIDENCE_PATH"]).write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
 
