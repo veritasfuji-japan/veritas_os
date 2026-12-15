@@ -117,6 +117,25 @@ class TestDependencyUnavailable:
         pipeline.assert_awaited_once()
         assert probe.await_count == 2
 
+    def test_file_only_decide_does_not_probe_postgresql(self, monkeypatch):
+        from veritas_os.api import server
+        from veritas_os.storage import db
+
+        monkeypatch.setenv("VERITAS_HALT_BACKEND", "memory")
+        monkeypatch.setenv("VERITAS_MEMORY_BACKEND", "json")
+        monkeypatch.setenv("VERITAS_TRUSTLOG_BACKEND", "jsonl")
+        probe = AsyncMock(side_effect=AssertionError("file-only storage must not probe"))
+        monkeypatch.setattr(db, "probe_postgresql", probe)
+        pipeline = AsyncMock(side_effect=TimeoutError("pipeline sentinel"))
+        monkeypatch.setattr(
+            server, "get_decision_pipeline",
+            lambda: SimpleNamespace(run_decide_pipeline=pipeline),
+        )
+        response = _post_decide(_make_client(monkeypatch))
+        assert response.json()["failure_category"] == "timeout"
+        pipeline.assert_awaited_once()
+        probe.assert_not_awaited()
+
     def test_halt_precedes_postgresql_admission(self, monkeypatch):
         from veritas_os.api import server
         from veritas_os.storage import db
