@@ -5,8 +5,11 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List
+
+import pytest
 
 from veritas_os.audit.trustlog_verify import (
     verify_full_ledger,
@@ -480,6 +483,82 @@ def test_mirror_remote_version_mismatch(monkeypatch) -> None:
     codes = {error["code"] for error in result["detailed_errors"]}
     assert "mirror_version_mismatch" in reasons
     assert "tamper_suspected" in codes
+
+
+@pytest.mark.parametrize("version", [None, "", "v2"])
+def test_mirror_remote_version_missing_or_mismatched(monkeypatch, version) -> None:
+    monkeypatch.setenv("VERITAS_TRUSTLOG_VERIFY_MIRROR_REMOTE", "1")
+    head = {"ETag": '"etag-1"'}
+    if version is not None:
+        head["VersionId"] = version
+    result = verify_witness_ledger(
+        _s3_receipt_witness(), lambda _: True, s3_client=_FakeS3Client(head_response=head)
+    )
+    assert result["ok"] is False
+    assert result["mirror_ok"] is False
+    assert result["mirror_verification"] == {
+        "status": "failed",
+        "s3_metadata_entries_verified": 0,
+    }
+    assert any(
+        error["reason"] == "mirror_version_mismatch"
+        for error in result["detailed_errors"]
+    )
+
+
+@pytest.mark.parametrize("strict", ["0", "1"])
+@pytest.mark.parametrize(
+    ("actual_date", "reason"),
+    [
+        (None, "mirror_retention_missing"),
+        ("2029-12-31T23:59:59Z", "mirror_retention_date_mismatch"),
+        ("2030-01-01T00:00:01Z", "mirror_retention_date_mismatch"),
+        ("2030-01-01T00:00:00", "mirror_retention_date_mismatch"),
+        ("invalid", "mirror_retention_date_mismatch"),
+    ],
+)
+def test_mirror_remote_retention_date_rejected(monkeypatch, strict, actual_date, reason) -> None:
+    monkeypatch.setenv("VERITAS_TRUSTLOG_VERIFY_MIRROR_REMOTE", "1")
+    monkeypatch.setenv("VERITAS_TRUSTLOG_VERIFY_MIRROR_S3_STRICT", strict)
+    client = _FakeS3Client(
+        head_response={"VersionId": "v1", "ETag": '"etag-1"'},
+        retention_response={
+            "Retention": {"Mode": "GOVERNANCE", "RetainUntilDate": actual_date}
+        },
+    )
+    result = verify_witness_ledger(_s3_receipt_witness(), lambda _: True, s3_client=client)
+    assert result["ok"] is False
+    assert result["mirror_ok"] is False
+    assert result["mirror_verification"] == {
+        "status": "failed",
+        "s3_metadata_entries_verified": 0,
+    }
+    assert any(error["reason"] == reason for error in result["detailed_errors"])
+
+
+@pytest.mark.parametrize(
+    "actual_date",
+    [
+        "2030-01-01T09:00:00+09:00",
+        datetime(2030, 1, 1, tzinfo=timezone.utc),
+        datetime(2030, 1, 1, 9, tzinfo=timezone(timedelta(hours=9))),
+    ],
+)
+def test_mirror_remote_retention_date_equivalent_instant(monkeypatch, actual_date) -> None:
+    monkeypatch.setenv("VERITAS_TRUSTLOG_VERIFY_MIRROR_REMOTE", "1")
+    monkeypatch.setenv("VERITAS_TRUSTLOG_VERIFY_MIRROR_S3_STRICT", "1")
+    client = _FakeS3Client(
+        head_response={"VersionId": "v1", "ETag": '"etag-1"'},
+        retention_response={
+            "Retention": {"Mode": "GOVERNANCE", "RetainUntilDate": actual_date}
+        },
+    )
+    result = verify_witness_ledger(_s3_receipt_witness(), lambda _: True, s3_client=client)
+    assert result["ok"] is True
+    assert result["mirror_verification"] == {
+        "status": "s3_metadata_verified",
+        "s3_metadata_entries_verified": 1,
+    }
 
 
 def test_mirror_remote_retention_missing_in_strict_mode(monkeypatch) -> None:
