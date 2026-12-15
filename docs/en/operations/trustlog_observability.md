@@ -83,6 +83,22 @@ signed TrustLog verification summary.
 | `s3_metadata_verified` | Live S3 metadata checks succeeded for every witness entry in this report. These checks cover object metadata and any retention or legal-hold checks applicable under the verification configuration. |
 | `failed` | At least one mirror receipt or live S3 check reported an error. See the detailed errors. |
 
+A receipt that specifies a version ID requires the live response to return
+that exact ID. A receipt that specifies a retention deadline requires the
+live deadline to be the same timezone-aware instant (including after UTC
+normalization). Missing, malformed, shortened, or extended deadlines fail
+this receipt-consistency check. An extension may be legitimate, but it is
+not an exact receipt match. New single-entry receipts record the submitted
+retention timestamp; historical receipts generated from a separate clock
+read can require investigation if the timestamps differ. Do not rewrite
+historical signed receipts to resolve a mismatch.
+
+This status describes the applicable metadata checks, not retrieval or
+hashing of the stored object bytes, proof of immutability, or a successful
+mirror write. Receipts without applicable retention or legal-hold checks
+do not establish Object Lock protection. Sealed-segment manifest checks
+without live object metadata do not count as live S3 coverage.
+
 `s3_metadata_entries_verified` gives the successful entry count.
 `worm_mirror.configured` in the signed verification response describes the
 current server configuration. The legacy `mirror_ok` field reports whether
