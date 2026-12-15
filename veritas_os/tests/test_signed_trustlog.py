@@ -726,6 +726,10 @@ def test_s3_object_lock_mirror_backend(monkeypatch, tmp_path):
     assert "ObjectLockRetainUntilDate" in fake_s3.calls[0]
     assert fake_s3.calls[0]["ObjectLockMode"] == "GOVERNANCE"
     assert fake_s3.calls[0]["ObjectLockRetainUntilDate"].tzinfo == timezone.utc
+    assert entry["mirror_receipt"]["retain_until_date"] == (
+        fake_s3.calls[0]["ObjectLockRetainUntilDate"].isoformat().replace("+00:00", "Z")
+    )
+    assert fake_s3.calls[0]["ObjectLockRetainUntilDate"].microsecond == 0
 
     verify_result = trustlog_signed.verify_trustlog_chain(path=log_path)
     assert verify_result["worm_mirror"]["backend"] == "s3_object_lock"
