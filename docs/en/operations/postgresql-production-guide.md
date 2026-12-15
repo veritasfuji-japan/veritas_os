@@ -105,6 +105,22 @@ database yields HTTP `503`, `decision_status=rejected`, and
 probe as `/readyz`. It measures connectivity at request admission. Use the
 separate persistence and publication results to assess individual writes.
 
+The emergency-halt check remains first; a halted system never reaches the
+storage probe or decision pipeline. File-only MemoryOS and TrustLog do
+not require a PostgreSQL connectivity check. A successful probe does not
+prove the database will remain available throughout the request or that a
+subsequent write will commit.
+
+The PostgreSQL CI explicitly stops and restarts its disposable PostgreSQL
+service, exercises the authenticated Decide route with the actual probe,
+and checks MemoryOS-only, TrustLog-only and combined PostgreSQL selection.
+A controlled pipeline sentinel distinguishes admission from rejection;
+the test does not claim successful downstream persistence or execution.
+The synthetic Decision-to-Bind proof substitutes only the network probe
+operation within its fixture request and records that controlled boundary.
+It is not evidence of live PostgreSQL availability. No production
+configuration switch bypasses the admission check.
+
 The process-wide async connection pool is managed by `psycopg_pool.AsyncConnectionPool`
 in `veritas_os/storage/db.py`.
 
