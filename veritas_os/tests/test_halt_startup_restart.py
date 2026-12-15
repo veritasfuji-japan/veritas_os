@@ -105,6 +105,7 @@ def test_operator_halt_survives_api_process_replacement():
     original = json.loads(previous.stdout)
     assert original["halted"] is True
     assert original["halt_id"]
+    assert original["halted_at"]
     assert original["halted_by"] == "synthetic-operator"
     assert original["reason"] == "operator stop"
     assert json.loads(replacement.stdout) == original
