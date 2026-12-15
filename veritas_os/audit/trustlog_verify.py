@@ -18,6 +18,7 @@ import hmac
 import os
 import re
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
 
@@ -66,6 +67,7 @@ _REASON_CODE_MAP = {
     "mirror_version_mismatch": "tamper_suspected",
     "mirror_etag_mismatch": "tamper_suspected",
     "mirror_retention_missing": "tamper_suspected",
+    "mirror_retention_date_mismatch": "tamper_suspected",
     "mirror_legal_hold_missing": "tamper_suspected",
     "mirror_receipt_malformed": "mirror_receipt_malformed",
     "segment_manifest_malformed": "schema_invalid",
@@ -300,6 +302,20 @@ def _verify_segment_manifest_receipt(receipt: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+def _parse_retention_instant(value: Any) -> Optional[datetime]:
+    """Normalize a receipt or S3 SDK timestamp to an aware UTC instant."""
+    try:
+        if isinstance(value, str):
+            value = datetime.fromisoformat(
+                value[:-1] + "+00:00" if value.endswith("Z") else value
+            )
+        if not isinstance(value, datetime) or value.utcoffset() is None:
+            return None
+        return value.astimezone(timezone.utc)
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
 def _verify_mirror_receipt(
     entry: Dict[str, Any],
     *,
@@ -371,7 +387,7 @@ def _verify_mirror_receipt(
     expected_version = receipt.get("version_id")
     if expected_version:
         actual_version = head.get("VersionId")
-        if actual_version is not None and str(actual_version) != str(expected_version):
+        if not isinstance(actual_version, str) or actual_version != expected_version:
             return "mirror_version_mismatch"
 
     expected_etag = receipt.get("etag")
@@ -380,7 +396,7 @@ def _verify_mirror_receipt(
         if _normalize_etag(actual_etag) != _normalize_etag(expected_etag):
             return "mirror_etag_mismatch"
 
-    needs_retention = bool(receipt.get("retention_mode") or receipt.get("retain_until_date"))
+    needs_retention = bool(receipt.get("retention_mode") or "retain_until_date" in receipt)
     if needs_retention:
         retention_kwargs: Dict[str, Any] = {"Bucket": bucket, "Key": key}
         if receipt.get("version_id"):
@@ -394,8 +410,14 @@ def _verify_mirror_receipt(
             return "mirror_retention_missing"
         if receipt.get("retention_mode") and retention_obj.get("Mode") != receipt.get("retention_mode"):
             return "mirror_retention_missing"
-        if receipt.get("retain_until_date") and retention_obj.get("RetainUntilDate") is None:
-            return "mirror_retention_missing"
+        if "retain_until_date" in receipt:
+            actual_date = retention_obj.get("RetainUntilDate")
+            if actual_date is None:
+                return "mirror_retention_missing"
+            expected_instant = _parse_retention_instant(receipt["retain_until_date"])
+            actual_instant = _parse_retention_instant(actual_date)
+            if expected_instant is None or actual_instant is None or actual_instant != expected_instant:
+                return "mirror_retention_date_mismatch"
 
     if require_legal_hold:
         legal_hold_kwargs: Dict[str, Any] = {"Bucket": bucket, "Key": key}
