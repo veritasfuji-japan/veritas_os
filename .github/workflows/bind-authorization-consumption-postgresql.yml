@@ -89,8 +89,40 @@ jobs:
           done
           exit 1
 
-      - name: Verify signed resume across two API processes
-        run: python -m pytest -q veritas_os/tests/test_pg_shared_halt.py
+      - name: Verify signed resume and durable halt across API processes
+        run: |
+          set -euxo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -p test-reports
+          python -m pytest -q \
+            veritas_os/tests/test_pg_shared_halt.py \
+            veritas_os/tests/test_halt_startup_restart.py::test_operator_halt_survives_api_process_replacement \
+            --junitxml=test-reports/shared-halt-restart.xml
+          python - <<'PYTHON'
+          from xml.etree import ElementTree
+
+          cases = list(ElementTree.parse("test-reports/shared-halt-restart.xml").iter("testcase"))
+          expected = {
+              "test_operator_halt_survives_api_process_replacement",
+              "test_operator_halt_blocks_decide_after_api_replacement",
+              "test_two_processes_share_halt_approval_and_single_commit[dev]",
+              "test_two_processes_share_halt_approval_and_single_commit[secure]",
+          }
+          for name in expected:
+              selected = [case for case in cases if case.get("name") == name]
+              if len(selected) != 1 or any(
+                  selected[0].find(tag) is not None for tag in ("skipped", "failure", "error")
+              ):
+                  raise SystemExit(f"Required shared-halt test did not pass: {name}")
+          PYTHON
+
+      - name: Upload shared halt restart report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shared-halt-restart-${{ github.run_id }}
+          path: test-reports/shared-halt-restart.xml
+          if-no-files-found: error
 
       - name: Prove atomic consume-once on real PostgreSQL
         run: |

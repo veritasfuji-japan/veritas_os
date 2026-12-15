@@ -420,3 +420,72 @@ def test_two_processes_share_halt_approval_and_single_commit(monkeypatch, tmp_pa
         code, response = _receive(a)
         assert code == 409, response
         assert request(a, "GET", "/v1/system/halt-status", executor)["halt_id"] == newer_halt["halt_id"]
+
+
+@pytest.mark.postgresql
+@pytest.mark.contention
+@pytest.mark.skipif(not os.getenv("VERITAS_DATABASE_URL"), reason="requires migrated PostgreSQL")
+def test_operator_halt_blocks_decide_after_api_replacement(monkeypatch, tmp_path):
+    """Stop the original API process and exercise the replacement's mounted routes."""
+    from veritas_os.api.auth import _derive_api_user_id
+    from veritas_os.logging.encryption import generate_key
+    from veritas_os.security.signing import store_keypair
+
+    executor, reviewer = uuid4().hex, uuid4().hex
+    private, public = store_keypair(tmp_path / "approval.key", tmp_path / "approval.pub")
+    for name, value in {
+        "VERITAS_ENV": "test", "VERITAS_POSTURE": "dev",
+        "VERITAS_DATA_DIR": str(tmp_path), "VERITAS_ENCRYPTION_KEY": generate_key(),
+        "VERITAS_DEPLOYMENT_ID": uuid4().hex, "VERITAS_HALT_BACKEND": "postgresql",
+        "VERITAS_SYSTEM_RESUME_PUBLIC_KEY": public.read_text().strip(),
+        "VERITAS_SYSTEM_RESUME_SIGNING_KEY_FILE": str(private),
+        "VERITAS_SYSTEM_RESUME_APPROVER_ID": _derive_api_user_id(reviewer),
+        "VERITAS_API_KEY": executor, "VERITAS_API_KEYS": json.dumps([
+            {"key": key, "role": "admin"} for key in (executor, reviewer)
+        ]),
+    }.items():
+        monkeypatch.setenv(name, value)
+
+    ctx = multiprocessing.get_context("spawn")
+    barrier, release_audit, release_key = ctx.Barrier(2), ctx.Event(), ctx.Event()
+
+    @contextmanager
+    def api_process():
+        parent, child = ctx.Pipe()
+        proc = ctx.Process(
+            target=_worker, args=(child, barrier, release_audit, release_key),
+            kwargs={"use_lifespan": True},
+        )
+        proc.start()
+        child.close()
+        try:
+            assert _receive(parent) == proc.pid
+            yield proc, parent
+        finally:
+            _stop(proc, parent)
+
+    def request(worker, method, path, body=None, expected=200):
+        worker.send((method, path, executor, body))
+        code, response = _receive(worker)
+        assert code == expected, response
+        return response
+
+    with api_process() as (original, worker):
+        request(worker, "POST", "/v1/system/halt",
+                {"operator": "fixture", "reason": "persistent operator halt"})
+        halt = request(worker, "GET", "/v1/system/halt-status")
+        assert halt["halted"] is True
+        assert halt["halt_id"] and halt["halted_at"]
+        assert halt["halted_by"] == _derive_api_user_id(executor)
+        assert halt["reason"] == "persistent operator halt"
+        assert request(worker, "POST", "/v1/decide", {"query": "blocked"},
+                       expected=503)["status"] == "HALTED"
+
+    assert not original.is_alive()
+    assert original.exitcode == 0
+    with api_process() as (replacement, worker):
+        assert replacement.pid != original.pid
+        assert request(worker, "GET", "/v1/system/halt-status") == halt
+        assert request(worker, "POST", "/v1/decide", {"query": "blocked"},
+                       expected=503)["status"] == "HALTED"
+        assert request(worker, "GET", "/v1/system/halt-status") == halt
