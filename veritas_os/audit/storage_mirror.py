@@ -199,14 +199,18 @@ class S3ObjectLockMirror(StorageMirror):
             put_kwargs["ObjectLockMode"] = self.object_lock_mode
         if self.retention_days and self.retention_days > 0:
             retain_until = datetime.now(timezone.utc) + timedelta(days=self.retention_days)
-            if create_only:
-                retain_until = retain_until.replace(microsecond=0)
+            retain_until = retain_until.replace(microsecond=0)
             if minimum_retention_until is not None:
                 retain_until = max(retain_until, minimum_retention_until)
             put_kwargs["ObjectLockRetainUntilDate"] = retain_until
         client = self.s3_client
         if not create_only:
-            return client.put_object(**put_kwargs)
+            response = client.put_object(**put_kwargs)
+            return {
+                **response,
+                "ObjectLockMode": put_kwargs.get("ObjectLockMode"),
+                "ObjectLockRetainUntilDate": put_kwargs.get("ObjectLockRetainUntilDate"),
+            }
         try:
             response = client.put_object(**put_kwargs, IfNoneMatch="*", ChecksumAlgorithm="SHA256")
             return {
@@ -430,10 +434,6 @@ class S3ObjectLockMirror(StorageMirror):
             prefix = f"{self.prefix}/" if self.prefix else ""
             key = f"{prefix}trustlog/entries/resume-v1/{sha256_hex(publication_id)}.jsonl"
         retain_until_date: Optional[str] = None
-        if publication_id is None and self.retention_days and self.retention_days > 0:
-            retain_until = datetime.now(timezone.utc) + timedelta(days=self.retention_days)
-            retain_until_date = retain_until.isoformat().replace("+00:00", "Z")
-
         try:
             response = self._put_object(
                 key=key,
@@ -452,12 +452,11 @@ class S3ObjectLockMirror(StorageMirror):
                 "error": f"{exc.__class__.__name__}: {exc}",
             }
 
-        if publication_id is not None and (self.object_lock_mode or minimum_retention_until):
-            retained_until = response.get("ObjectLockRetainUntilDate")
-            if retained_until is not None:
-                retain_until_date = retained_until.astimezone(timezone.utc).isoformat().replace(
-                    "+00:00", "Z",
-                )
+        retained_until = response.get("ObjectLockRetainUntilDate")
+        if retained_until is not None:
+            retain_until_date = retained_until.astimezone(timezone.utc).isoformat().replace(
+                "+00:00", "Z",
+            )
 
         return {
             "configured": True,

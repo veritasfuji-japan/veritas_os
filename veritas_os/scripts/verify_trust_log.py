@@ -47,7 +47,7 @@ def _print_human(result: dict) -> None:
         "chain_ok",
         "signature_ok",
         "linkage_ok",
-        "mirror_ok",
+        "mirror_verification",
         "last_hash",
     ):
         print(f"{key}: {result.get(key)}")

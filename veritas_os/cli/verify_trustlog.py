@@ -122,7 +122,9 @@ def _format_text_report(result: Dict[str, Any]) -> str:
         lines.append(f"  Chain OK:   {witness.get('chain_ok', 'N/A')}")
         lines.append(f"  Sigs OK:    {witness.get('signature_ok', 'N/A')}")
         lines.append(f"  Linkage OK: {witness.get('linkage_ok', 'N/A')}")
-        lines.append(f"  Mirror OK:  {witness.get('mirror_ok', 'N/A')}")
+        mirror = witness["mirror_verification"]
+        lines.append(f"  Mirror verification: {mirror['status']}")
+        lines.append(f"  Entries with verified S3 metadata: {mirror['s3_metadata_entries_verified']}")
         lines.append("")
 
     # Combined
