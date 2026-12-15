@@ -792,6 +792,10 @@ def verify_trust_log(max_entries: Optional[int] = None) -> Dict[str, Any]:
                 "signature_ok": True,
                 "linkage_ok": True,
                 "mirror_ok": True,
+                "mirror_verification": {
+                    "status": "unverified",
+                    "s3_metadata_entries_verified": 0,
+                },
                 "last_hash": None,
                 "detailed_errors": [
                     {"ledger": "full", "index": 0, "reason": "verification_exception"}
@@ -827,6 +831,7 @@ def verify_trust_log(max_entries: Optional[int] = None) -> Dict[str, Any]:
             "signature_ok": result["signature_ok"],
             "linkage_ok": result["linkage_ok"],
             "mirror_ok": result["mirror_ok"],
+            "mirror_verification": result["mirror_verification"],
             "last_hash": result["last_hash"],
             "detailed_errors": result["detailed_errors"],
         },

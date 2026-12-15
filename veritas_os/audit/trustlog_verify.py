@@ -18,6 +18,7 @@ import hmac
 import os
 import re
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
 
@@ -66,6 +67,7 @@ _REASON_CODE_MAP = {
     "mirror_version_mismatch": "tamper_suspected",
     "mirror_etag_mismatch": "tamper_suspected",
     "mirror_retention_missing": "tamper_suspected",
+    "mirror_retention_date_mismatch": "tamper_suspected",
     "mirror_legal_hold_missing": "tamper_suspected",
     "mirror_receipt_malformed": "mirror_receipt_malformed",
     "segment_manifest_malformed": "schema_invalid",
@@ -217,6 +219,10 @@ def verify_full_ledger(
         "signature_ok": True,
         "linkage_ok": True,
         "mirror_ok": True,
+        "mirror_verification": {
+            "status": "unverified",
+            "s3_metadata_entries_verified": 0,
+        },
         "last_hash": prev_hash,
         "detailed_errors": [_as_dict(err) for err in errors],
         "verification_notes": [],
@@ -296,6 +302,20 @@ def _verify_segment_manifest_receipt(receipt: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+def _parse_retention_instant(value: Any) -> Optional[datetime]:
+    """Normalize a receipt or S3 SDK timestamp to an aware UTC instant."""
+    try:
+        if isinstance(value, str):
+            value = datetime.fromisoformat(
+                value[:-1] + "+00:00" if value.endswith("Z") else value
+            )
+        if not isinstance(value, datetime) or value.utcoffset() is None:
+            return None
+        return value.astimezone(timezone.utc)
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
 def _verify_mirror_receipt(
     entry: Dict[str, Any],
     *,
@@ -367,7 +387,7 @@ def _verify_mirror_receipt(
     expected_version = receipt.get("version_id")
     if expected_version:
         actual_version = head.get("VersionId")
-        if actual_version is not None and str(actual_version) != str(expected_version):
+        if not isinstance(actual_version, str) or actual_version != expected_version:
             return "mirror_version_mismatch"
 
     expected_etag = receipt.get("etag")
@@ -376,7 +396,7 @@ def _verify_mirror_receipt(
         if _normalize_etag(actual_etag) != _normalize_etag(expected_etag):
             return "mirror_etag_mismatch"
 
-    needs_retention = bool(receipt.get("retention_mode") or receipt.get("retain_until_date"))
+    needs_retention = bool(receipt.get("retention_mode") or "retain_until_date" in receipt)
     if needs_retention:
         retention_kwargs: Dict[str, Any] = {"Bucket": bucket, "Key": key}
         if receipt.get("version_id"):
@@ -390,8 +410,14 @@ def _verify_mirror_receipt(
             return "mirror_retention_missing"
         if receipt.get("retention_mode") and retention_obj.get("Mode") != receipt.get("retention_mode"):
             return "mirror_retention_missing"
-        if receipt.get("retain_until_date") and retention_obj.get("RetainUntilDate") is None:
-            return "mirror_retention_missing"
+        if "retain_until_date" in receipt:
+            actual_date = retention_obj.get("RetainUntilDate")
+            if actual_date is None:
+                return "mirror_retention_missing"
+            expected_instant = _parse_retention_instant(receipt["retain_until_date"])
+            actual_instant = _parse_retention_instant(actual_date)
+            if expected_instant is None or actual_instant is None or actual_instant != expected_instant:
+                return "mirror_retention_date_mismatch"
 
     if require_legal_hold:
         legal_hold_kwargs: Dict[str, Any] = {"Bucket": bucket, "Key": key}
@@ -558,6 +584,9 @@ def verify_witness_ledger(
 ) -> Dict[str, Any]:
     """Verify witness ledger chain, payload hash, signature and metadata linkage.
 
+    The mirror verification summary reports coverage of live S3 metadata checks.
+    The legacy mirror_ok flag indicates whether the configured checks found errors.
+
     Legacy compatibility:
         Entries without ``full_payload_hash`` / ``mirror_receipt`` are treated
         as valid legacy rows.
@@ -570,6 +599,7 @@ def verify_witness_ledger(
     signature_ok = True
     linkage_ok = True
     mirror_ok = True
+    s3_metadata_entries_verified = 0
     remote_enabled = _env_flag("VERITAS_TRUSTLOG_VERIFY_MIRROR_REMOTE", default=False)
     strict_mode = _env_flag("VERITAS_TRUSTLOG_VERIFY_MIRROR_S3_STRICT", default=False)
     strict_s3 = strict_mode
@@ -623,6 +653,10 @@ def verify_witness_ledger(
         if mirror_error:
             mirror_ok = False
             errors.append(_make_error("witness", index, mirror_error))
+        elif remote_enabled:
+            receipt = entry.get("mirror_receipt")
+            if isinstance(receipt, dict) and _is_s3_receipt(receipt):
+                s3_metadata_entries_verified += 1
 
         signer_meta_error = _verify_signer_metadata(entry)
         if signer_meta_error:
@@ -649,6 +683,15 @@ def verify_witness_ledger(
 
         prev_hash = _entry_chain_hash(entry)
 
+    if not mirror_ok:
+        mirror_status = "failed"
+    elif s3_metadata_entries_verified == 0:
+        mirror_status = "unverified"
+    elif s3_metadata_entries_verified < len(entries):
+        mirror_status = "partial"
+    else:
+        mirror_status = "s3_metadata_verified"
+
     return {
         "ledger": "witness",
         "total_entries": len(entries),
@@ -658,6 +701,10 @@ def verify_witness_ledger(
         "signature_ok": signature_ok,
         "linkage_ok": linkage_ok,
         "mirror_ok": mirror_ok,
+        "mirror_verification": {
+            "status": mirror_status,
+            "s3_metadata_entries_verified": s3_metadata_entries_verified,
+        },
         "last_hash": prev_hash,
         "detailed_errors": [_as_dict(err) for err in errors],
         "verification_notes": notes,
@@ -692,6 +739,7 @@ def verify_trustlogs(
         "signature_ok": witness["signature_ok"],
         "linkage_ok": witness["linkage_ok"],
         "mirror_ok": witness["mirror_ok"],
+        "mirror_verification": witness["mirror_verification"],
         "last_hash": last_hash,
         "detailed_errors": full["detailed_errors"] + witness["detailed_errors"],
         "verification_notes": full.get("verification_notes", []) + witness.get("verification_notes", []),
