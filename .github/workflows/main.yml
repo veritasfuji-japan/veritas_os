@@ -1174,6 +1174,38 @@ jobs:
             test-reports/issuer-trust-epochs.xml
             test-reports/issuer-trust-epochs.commit
           if-no-files-found: error
+      - name: Verify Decide rejects real PostgreSQL outage and admits recovery
+        env:
+          VERITAS_TEST_DECIDE_POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          set -euxo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -n "$VERITAS_TEST_DECIDE_POSTGRES_CONTAINER"
+          mkdir -p test-reports
+          pytest -q veritas_os/tests/test_decide_e2e_reliability.py::TestDependencyUnavailable::test_real_postgresql_stop_restart_admission --tb=short --junitxml=test-reports/decide-postgresql-outage.xml
+          python - <<'PYTHON'
+          from xml.etree import ElementTree
+
+          cases = list(ElementTree.parse("test-reports/decide-postgresql-outage.xml").iter("testcase"))
+          if (
+              len(cases) != 1
+              or cases[0].get("name") != "test_real_postgresql_stop_restart_admission"
+              or any(cases[0].find(tag) is not None for tag in ("skipped", "failure", "error"))
+          ):
+              raise SystemExit("Required real PostgreSQL outage test did not pass")
+          PYTHON
+          git rev-parse HEAD > test-reports/decide-postgresql-outage.commit
+
+      - name: Upload Decide PostgreSQL outage evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: decide-postgresql-outage-${{ github.sha }}
+          path: |
+            test-reports/decide-postgresql-outage.xml
+            test-reports/decide-postgresql-outage.commit
+          if-no-files-found: error
+
       - name: Upload PostgreSQL parity test report
         if: always()
         uses: actions/upload-artifact@v4
