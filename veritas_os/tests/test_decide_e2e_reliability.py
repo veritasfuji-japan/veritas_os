@@ -19,6 +19,10 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import re
+import subprocess
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
@@ -112,6 +116,98 @@ class TestDependencyUnavailable:
         assert recovered.json()["failure_category"] == "timeout"
         pipeline.assert_awaited_once()
         assert probe.await_count == 2
+
+    def test_halt_precedes_postgresql_admission(self, monkeypatch):
+        from veritas_os.api import server
+        from veritas_os.storage import db
+
+        monkeypatch.setenv("VERITAS_HALT_BACKEND", "memory")
+        monkeypatch.setenv("VERITAS_TRUSTLOG_BACKEND", "postgresql")
+        monkeypatch.setattr(
+            server.SystemHaltController, "status",
+            lambda: {"halted": True, "reason": "operator stop"},
+        )
+        probe = AsyncMock(side_effect=AssertionError("halt must precede probe"))
+        monkeypatch.setattr(db, "probe_postgresql", probe)
+        pipeline = MagicMock(side_effect=AssertionError("halt must precede pipeline"))
+        monkeypatch.setattr(server, "get_decision_pipeline", pipeline)
+        response = _post_decide(_make_client(monkeypatch))
+        assert response.status_code == 503
+        assert response.json()["status"] == "HALTED"
+        assert response.json()["decision_status"] == "rejected"
+        probe.assert_not_awaited()
+        pipeline.assert_not_called()
+
+    @pytest.mark.postgresql
+    @pytest.mark.skipif(
+        not os.getenv("VERITAS_TEST_DECIDE_POSTGRES_CONTAINER"),
+        reason="requires dedicated disposable PostgreSQL CI service",
+    )
+    def test_real_postgresql_stop_restart_admission(self, monkeypatch):
+        """Exercise the unpatched database probe against a stopped service."""
+        import psycopg
+        from veritas_os.api import server
+        from veritas_os.storage import db
+
+        container = os.environ["VERITAS_TEST_DECIDE_POSTGRES_CONTAINER"]
+        assert re.fullmatch(r"[0-9a-f]{64}", container)
+        assert os.getenv("VERITAS_DATABASE_URL")
+        monkeypatch.setenv("VERITAS_HALT_BACKEND", "memory")
+        pipeline = AsyncMock(side_effect=TimeoutError("pipeline sentinel"))
+        monkeypatch.setattr(
+            server, "get_decision_pipeline",
+            lambda: SimpleNamespace(run_decide_pipeline=pipeline),
+        )
+
+        def wait_for_database():
+            deadline = time.monotonic() + 40
+            while time.monotonic() < deadline:
+                try:
+                    with psycopg.connect(db.build_conninfo(), connect_timeout=2) as conn:
+                        assert conn.execute("SELECT 1").fetchone() == (1,)
+                    return
+                except psycopg.OperationalError:
+                    time.sleep(0.5)
+            pytest.fail("dedicated PostgreSQL service did not recover")
+
+        def configure(memory, trustlog):
+            monkeypatch.setenv("VERITAS_MEMORY_BACKEND", memory)
+            monkeypatch.setenv("VERITAS_TRUSTLOG_BACKEND", trustlog)
+
+        def admitted(client):
+            response = _post_decide(client)
+            assert response.json()["failure_category"] == "timeout", response.text
+            pipeline.assert_awaited_once()
+            pipeline.reset_mock()
+
+        backends = [("postgresql", "jsonl"), ("json", "postgresql"), ("postgresql", "postgresql")]
+        wait_for_database()
+        client = _make_client(monkeypatch)
+        try:
+            for memory, trustlog in backends:
+                configure(memory, trustlog)
+                admitted(client)
+
+            try:
+                subprocess.run(["docker", "stop", "-t", "5", container],
+                               check=True, timeout=30, capture_output=True)
+                for memory, trustlog in backends:
+                    configure(memory, trustlog)
+                    rejected = _post_decide(client)
+                    assert rejected.status_code == 503
+                    assert rejected.json()["decision_status"] == "rejected"
+                    assert rejected.json()["failure_category"] == "postgresql_unavailable"
+                    pipeline.assert_not_awaited()
+            finally:
+                subprocess.run(["docker", "start", container],
+                               check=True, timeout=30, capture_output=True)
+                wait_for_database()
+
+            for memory, trustlog in backends:
+                configure(memory, trustlog)
+                admitted(client)
+        finally:
+            client.close()
 
     def test_pipeline_none_returns_503(self, monkeypatch):
         """When get_decision_pipeline() returns None, respond 503."""
