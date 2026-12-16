@@ -18,7 +18,8 @@ services:
     container_name: veritas-postgres
     restart: unless-stopped
     ports:
-      - "5432:5432"
+      # Host access is local-only; containers still use postgres:5432.
+      - "127.0.0.1:5432:5432"
     environment:
       POSTGRES_USER: ${VERITAS_DB_USER:-veritas}
       POSTGRES_PASSWORD: ${VERITAS_DB_PASSWORD:?Set VERITAS_DB_PASSWORD in .env before running docker compose}
@@ -47,7 +48,8 @@ services:
     container_name: veritas-backend
     restart: unless-stopped
     ports:
-      - "8000:8000"
+      # The BFF still reaches backend:8000 over the Compose network.
+      - "127.0.0.1:8000:8000"
     environment:
       VERITAS_API_KEY: "${VERITAS_API_KEY:?Set VERITAS_API_KEY in .env before running docker compose}"
       VERITAS_ENCRYPTION_KEY_PROVIDER: env
