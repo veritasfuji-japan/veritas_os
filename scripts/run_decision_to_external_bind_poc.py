@@ -444,6 +444,7 @@ def _decide(
     from veritas_os.security.signing import store_keypair
     from veritas_os.core import kernel as decision_kernel
     from veritas_os.core import llm_client
+    from veritas_os.storage import db
 
     transcript = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
     calls = 0
@@ -487,11 +488,16 @@ def _decide(
         ):
             with TestClient(server.app) as client:
                 _resume_for_proof(client, startup_api_key, reviewer_key)
-                response = client.post(
-                    "/v1/decide",
-                    headers={"X-API-Key": os.environ["VERITAS_API_KEY"]},
-                    json=_decision_request_fixture(policy_bundle_dir),
-                )
+                # This synthetic proof deliberately has no PostgreSQL service.
+                # Exercise admission and its real probe orchestration while
+                # substituting only the low-level network check for this request.
+                with patch.object(db, "_run_postgresql_probe", return_value=None) as probe:
+                    response = client.post(
+                        "/v1/decide",
+                        headers={"X-API-Key": os.environ["VERITAS_API_KEY"]},
+                        json=_decision_request_fixture(policy_bundle_dir),
+                    )
+                    probe.assert_awaited_once()
     response.raise_for_status()
     return (
         response.json(),
@@ -706,6 +712,7 @@ def run_proof(report_path: Path, *, invalid_authority: bool = False) -> int:
             ],
             "controlled_components": [
                 "model provider output",
+                "PostgreSQL admission network check (synthetic success)",
                 "ephemeral policy signing key",
                 "runtime-injected API secret",
                 "AWS KMS network client",

@@ -20,6 +20,8 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 
 from veritas_os.core import shared_halt
+from veritas_os.storage import db
+from veritas_os.storage.factory import get_backend_info
 from veritas_os.api.auth import require_permission
 from veritas_os.api.governance import get_policy
 from veritas_os.api.rbac import Permission
@@ -551,6 +553,18 @@ async def decide(req: DecideRequest, request: Request):
             blocked_by="Art.14(4)_system_halt",
             halt_status=halt_status,
         )
+    if "postgresql" in get_backend_info().values():
+        try:
+            await db.probe_postgresql()
+        except Exception as exc:
+            logger.warning("Decision PostgreSQL availability check failed (%s)", type(exc).__name__)
+            _record("unavailable")
+            return _svc.error_response(
+                503,
+                error="Decision storage unavailable",
+                decision_status="rejected",
+                failure_category="postgresql_unavailable",
+            )
     try:
         policy = get_policy()
     except RuntimeError as exc:
