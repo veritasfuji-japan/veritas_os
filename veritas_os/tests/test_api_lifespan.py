@@ -97,3 +97,51 @@ def test_run_lifespan_fails_fast_before_scheduler_start(monkeypatch):
 
     assert calls == ["validate"]
     assert server.app.state.security_startup_complete is False
+
+
+@pytest.mark.parametrize("posture", ["dev", "staging"])
+@pytest.mark.parametrize("fault", ["missing", "empty", "invalid_base64", "wrong_length", "provider_unavailable"])
+def test_encryption_key_failure_aborts_api_startup_before_resources(monkeypatch, posture, fault, caplog):
+    """Exercise the actual API lifespan and its real encryption posture gate."""
+    from fastapi.testclient import TestClient
+    from veritas_os.api import lifespan, server
+    from veritas_os.logging import encryption
+
+    monkeypatch.setenv("VERITAS_ENV", "test")
+    monkeypatch.setenv("VERITAS_POSTURE", posture)
+    monkeypatch.setenv("VERITAS_MEMORY_BACKEND", "json")
+    monkeypatch.setenv("VERITAS_TRUSTLOG_BACKEND", "jsonl")
+    monkeypatch.setenv("VERITAS_HALT_BACKEND", "memory")
+    monkeypatch.setenv("VERITAS_ENCRYPTION_KEY_PROVIDER", "env")
+    monkeypatch.delenv("VERITAS_REQUIRE_PRODUCTION_TRUSTLOG_POSTURE", raising=False)
+    monkeypatch.delenv("VERITAS_ENCRYPTION_ALLOW_ENV_FALLBACK", raising=False)
+    monkeypatch.delenv("VERITAS_ENCRYPTION_KEY", raising=False)
+    secret_marker = "synthetic-private-provider-detail"
+    if fault in {"empty", "invalid_base64", "wrong_length"}:
+        monkeypatch.setenv("VERITAS_ENCRYPTION_KEY", {
+            "empty": "", "invalid_base64": secret_marker + "!",
+            "wrong_length": "YWJjZA==",
+        }[fault])
+    if fault == "provider_unavailable":
+        monkeypatch.setenv("VERITAS_ENCRYPTION_KEY_PROVIDER", "aws_kms")
+        monkeypatch.setenv("VERITAS_ENCRYPTION_KEY", encryption.generate_key())
+        monkeypatch.setenv("VERITAS_ENCRYPTION_ALLOW_ENV_FALLBACK", "1")
+
+        def fail_provider(self):
+            raise OSError(secret_marker)
+
+        monkeypatch.setattr(encryption.AwsKmsEncryptionKeyProvider, "load_key", fail_provider)
+
+    def forbidden():
+        pytest.fail("storage allocated before encryption key validation")
+
+    monkeypatch.setattr(lifespan, "create_trust_log_store", forbidden)
+    monkeypatch.setattr(lifespan, "create_memory_store", forbidden)
+    with pytest.raises(RuntimeError, match="TrustLog encryption key required for API startup") as exc:
+        with TestClient(server.app):
+            pytest.fail("API lifespan admitted without a usable encryption key")
+
+    assert server.app.state.security_startup_complete is False
+    assert server.app.state.security_startup_pid is None
+    assert secret_marker not in str(exc.value)
+    assert secret_marker not in caplog.text
