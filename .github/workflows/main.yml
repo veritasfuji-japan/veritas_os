@@ -292,6 +292,9 @@ jobs:
           } | {
               "test_usable_managed_key_admits_development_api_lifespan",
               "test_compose_requires_encryption_key_only_for_backend",
+              "test_all_standard_compose_host_ports_are_ipv4_loopback_only",
+              "test_compose_keeps_internal_service_addresses_and_readiness",
+              "test_rendered_compose_model_rejects_exposure_mutations",
               "test_run_lifespan_calls_start_and_stop_in_order",
               "test_lifespan_shutdown_refuses_requests_without_leaking_state",
               "test_trustlog_export_accepts_key_in_deployment_tenant",
