@@ -3816,7 +3816,7 @@ class TestHealthEndpoint:
 
     def test_health_has_uptime(self):
         """Authorized health diagnostics retain uptime."""
-        resp = client.get("/v1/health/details", headers=_AUTH_HEADERS)
+        resp = client.get("/v1/health/details", headers={"X-API-Key": "test-api-key"})
         data = resp.json()
         assert "uptime" in data
         assert isinstance(data["uptime"], (int, float))
@@ -4666,7 +4666,7 @@ def test_v1_health_endpoint():
 
 
 def test_status_endpoint():
-    resp = client.get("/v1/status/details", headers=_AUTH_HEADERS)
+    resp = client.get("/v1/status/details", headers={"X-API-Key": "test-api-key"})
     assert resp.status_code == 200
     data = resp.json()
     assert "version" in data
