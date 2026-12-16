@@ -74,8 +74,11 @@ class TestRateLimitHeaders:
         remaining = int(r.headers["X-RateLimit-Remaining"])
         reset = int(r.headers["X-RateLimit-Reset"])
 
-        assert limit == server._RATE_LIMIT
-        assert remaining == server._RATE_LIMIT - 1
+        from veritas_os.api.rate_limiting import _RATE_READ_LIMIT
+
+        assert r.headers["X-RateLimit-Partition"] == "read"
+        assert limit == _RATE_READ_LIMIT
+        assert remaining == _RATE_READ_LIMIT - 1
         assert reset > 0
 
     def test_rate_limit_remaining_decreases(self):
