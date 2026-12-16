@@ -180,3 +180,46 @@ def test_compose_keeps_internal_service_addresses_and_readiness() -> None:
     assert frontend["depends_on"]["backend"]["condition"] == "service_healthy"
     assert "http://localhost:8000/readyz" in " ".join(backend["healthcheck"]["test"])
     assert "@postgres:5432/" in Path(".env.example").read_text()
+
+
+def test_rendered_compose_model_rejects_exposure_mutations() -> None:
+    from copy import deepcopy
+
+    import pytest
+
+    from scripts.validation.verify_compose_loopback_network import PORTS, verify_model
+
+    model = {"services": {
+        name: {"ports": [{
+            "host_ip": "127.0.0.1", "published": str(port),
+            "target": port, "protocol": "tcp",
+        }]}
+        for name, port in PORTS.items()
+    }}
+    verify_model(model)
+    for name in PORTS:
+        for host in (None, "0.0.0.0", "::", "::1", "192.0.2.10"):
+            unsafe = deepcopy(model)
+            unsafe["services"][name]["ports"][0]["host_ip"] = host
+            with pytest.raises(RuntimeError, match="rendered port publication"):
+                verify_model(unsafe)
+        for field, value in (
+            ("published", "9999"), ("target", 9999), ("protocol", "udp"),
+        ):
+            unsafe = deepcopy(model)
+            unsafe["services"][name]["ports"][0][field] = value
+            with pytest.raises(RuntimeError, match="rendered port publication"):
+                verify_model(unsafe)
+        unsafe = deepcopy(model)
+        unsafe["services"][name]["ports"].append({"host_ip": "0.0.0.0"})
+        with pytest.raises(RuntimeError, match="publication count"):
+            verify_model(unsafe)
+        for field, value in (("network_mode", "host"), ("privileged", True)):
+            unsafe = deepcopy(model)
+            unsafe["services"][name][field] = value
+            with pytest.raises(RuntimeError, match="host networking or privileged mode"):
+                verify_model(unsafe)
+    unsafe = deepcopy(model)
+    unsafe["services"]["unexpected"] = {"ports": []}
+    with pytest.raises(RuntimeError, match="unexpected Compose service"):
+        verify_model(unsafe)
