@@ -972,7 +972,7 @@ class TestServerMiscCoverage:
 
     def test_status_endpoint_debug_mode(self, monkeypatch):
         monkeypatch.setenv("VERITAS_DEBUG_MODE", "1")
-        resp = _client.get("/status")
+        resp = _client.get("/v1/status/details", headers=_AUTH)
         body = resp.json()
         assert "version" in body
 
@@ -1424,7 +1424,7 @@ class TestServerExtraCoverage:
         monkeypatch.setenv("VERITAS_DEBUG_MODE", "1")
         old_err = server._cfg_state.err
         server._cfg_state.err = "some error"
-        resp = _client.get("/status")
+        resp = _client.get("/v1/status/details", headers=_AUTH)
         server._cfg_state.err = old_err
         body = resp.json()
         assert "cfg_error" in body
