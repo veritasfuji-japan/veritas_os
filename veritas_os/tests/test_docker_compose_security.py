@@ -152,3 +152,31 @@ def test_compose_requires_encryption_key_only_for_backend() -> None:
     for service in ("postgres", "frontend"):
         assert "VERITAS_ENCRYPTION_KEY" not in services[service]["environment"]
     assert "VERITAS_ENCRYPTION_KEY=CHANGE_ME_" in Path(".env.example").read_text()
+
+
+def test_all_standard_compose_host_ports_are_ipv4_loopback_only() -> None:
+    import yaml
+
+    services = yaml.safe_load(Path("docker-compose.yml").read_text())["services"]
+    expected = {"postgres": 5432, "backend": 8000, "frontend": 3000}
+    assert set(services) == set(expected)
+    for name, port in expected.items():
+        service = services[name]
+        assert service["ports"] == [f"127.0.0.1:{port}:{port}"]
+        assert "network_mode" not in service
+        assert "privileged" not in service
+
+
+def test_compose_keeps_internal_service_addresses_and_readiness() -> None:
+    import yaml
+
+    services = yaml.safe_load(Path("docker-compose.yml").read_text())["services"]
+    backend = services["backend"]
+    frontend = services["frontend"]
+    assert frontend["environment"]["VERITAS_API_BASE_URL"] == (
+        "${VERITAS_API_BASE_URL:-http://backend:8000}"
+    )
+    assert backend["depends_on"]["postgres"]["condition"] == "service_healthy"
+    assert frontend["depends_on"]["backend"]["condition"] == "service_healthy"
+    assert "http://localhost:8000/readyz" in " ".join(backend["healthcheck"]["test"])
+    assert "@postgres:5432/" in Path(".env.example").read_text()
