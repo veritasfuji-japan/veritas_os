@@ -40,7 +40,7 @@ jobs:
         run: |
           set -euxo pipefail
           python -m pip install pytest==9.0.3
-          python -m pytest tests/governance/test_cage_phase5e_review_packet.py -q
+          python -m pytest tests/governance/test_cage_phase5e_review_packet.py tests/governance/test_cage_phase5_original_custody.py -q
 
       - name: Verify Phase 5A-5D GitHub artifact records
         env:
