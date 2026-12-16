@@ -41,6 +41,33 @@ The local Decision Pipeline PoC's `--omit-encryption-key` negative case exits no
 - Do not use local compose secrets in shared, staging, or production environments.
 - Do not commit `.env` or real secret values.
 
+## Local network publication boundary
+
+The standard Compose file publishes frontend 3000, backend 8000 and
+PostgreSQL 5432 only on IPv4 loopback (`127.0.0.1`). Use
+`http://127.0.0.1:3000`, `http://127.0.0.1:8000` and
+`127.0.0.1:5432` for host access. Inside the Compose network the BFF
+continues to use `http://backend:8000` and the backend continues to
+use `postgres:5432`. Container listeners and readiness checks are unchanged.
+
+Use Docker Engine 28.0.0 or newer. Docker documents that older releases
+can expose localhost-published ports to peers on the same L2 segment:
+[Port publishing and mapping](https://docs.docker.com/engine/network/port-publishing/).
+Loopback binding is not a substitute for firewall policy, network
+segmentation, TLS or API authorization. Do not restore wildcard bindings
+for remote demos; use a separately reviewed authenticated access path.
+
+The PR CI renders the standard model, then starts a disposable Compose
+project with real PostgreSQL and lightweight HTTP fixture listeners instead
+of the VERITAS backend and BFF. It checks the actual Docker port bindings,
+local TCP reachability, refusal/timeout at the runner's non-loopback IPv4
+addresses, and internal backend-to-PostgreSQL TCP and frontend-to-backend HTTP.
+The evidence includes the checked-out commit and Docker Engine version.
+This is not a full application smoke test, a remote L2 peer test, an IPv6
+packet-path proof, or an assurance for custom Compose overrides, host
+firewalls or direct routing. Existing full-stack and mTLS workflows retain
+their own scope.
+
 ## Production boundary
 
 Production should use managed secrets and a managed database where appropriate.
