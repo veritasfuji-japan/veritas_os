@@ -102,7 +102,7 @@ def get_trustlog_security_posture(
     else:
         if not encryption_enabled or not key_configured:
             reasons.append(
-                "Development posture allows unencrypted startup, but TrustLog writes will fail without a key."
+                "TrustLog encryption key is not configured; API startup and TrustLog writes require a key."
             )
             remediation.append(
                 "Set VERITAS_ENCRYPTION_KEY for encrypted TrustLog writes when validating production posture."
@@ -128,8 +128,16 @@ def get_trustlog_security_posture(
     }
 
 
+class TrustLogEncryptionStartupError(RuntimeError):
+    """API startup cannot resolve usable TrustLog encryption key material."""
+
+
 def validate_trustlog_secure_defaults() -> None:
-    """Fail closed when secure/prod posture violates TrustLog hardening baseline."""
+    """Require a usable encryption key for API startup in every posture.
+
+    Secure/prod retain their additional backend and production requirements.
+    Diagnostics remain available independently for offline recovery.
+    """
     posture_info = get_trustlog_security_posture()
     if posture_info["posture"] in {"secure", "prod"} and posture_info["status"] == "blocked":
         raise RuntimeError(
@@ -138,5 +146,13 @@ def validate_trustlog_secure_defaults() -> None:
             "VERITAS_TRUSTLOG_BACKEND=postgresql, VERITAS_DATABASE_URL, "
             "and configured encryption key. Set VERITAS_DATABASE_URL and "
             "VERITAS_ENCRYPTION_KEY or a supported KMS/Vault provider. "
+            f"Reasons: {'; '.join(posture_info['reasons'])}"
+        )
+    if not posture_info["encryption_enabled"] or not posture_info["key_configured"]:
+        # The diagnostics have already sanitized any provider exception.
+        # Do not propagate a raw provider error or log key material.
+        raise TrustLogEncryptionStartupError(
+            "TrustLog encryption key required for API startup. "
+            "Set VERITAS_ENCRYPTION_KEY or configure a supported KMS/Vault provider. "
             f"Reasons: {'; '.join(posture_info['reasons'])}"
         )

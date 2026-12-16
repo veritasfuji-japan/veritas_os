@@ -13,8 +13,8 @@ from veritas_os.security.trustlog_posture import (
 
 
 @pytest.mark.parametrize("posture", ["dev", "staging"])
-def test_non_strict_posture_jsonl_without_key_degrades(monkeypatch: pytest.MonkeyPatch, posture: str) -> None:
-    """dev/staging should not fail closed for file-based TrustLog without key."""
+def test_non_strict_posture_jsonl_without_key_degrades_but_startup_refuses(monkeypatch: pytest.MonkeyPatch, posture: str) -> None:
+    """Offline diagnostics remain available; API startup must fail closed."""
     monkeypatch.setenv("VERITAS_POSTURE", posture)
     monkeypatch.setenv("VERITAS_TRUSTLOG_BACKEND", "jsonl")
     monkeypatch.delenv("VERITAS_DATABASE_URL", raising=False)
@@ -27,7 +27,8 @@ def test_non_strict_posture_jsonl_without_key_degrades(monkeypatch: pytest.Monke
     assert result["status"] == "degraded"
     assert result["reasons"]
     assert result["remediation"]
-    validate_trustlog_secure_defaults()
+    with pytest.raises(RuntimeError, match="TrustLog encryption key required for API startup"):
+        validate_trustlog_secure_defaults()
 
 
 @pytest.mark.parametrize("posture", ["secure", "prod"])

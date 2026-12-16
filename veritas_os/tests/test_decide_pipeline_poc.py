@@ -80,12 +80,30 @@ def test_proof_fails_after_http_200_when_ledger_verification_fails(
 
 @pytest.mark.integration
 def test_proof_fails_without_encryption_material(tmp_path: Path) -> None:
-    """Missing encryption material must never yield reviewer PASS evidence."""
+    """Missing encryption material must stop before HTTP admission."""
     result = _run(tmp_path, "--omit-encryption-key")
 
-    assert result.returncode != 0
-    assert "TRUSTLOG                 FAIL" in result.stdout
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert f"{'API_STARTUP':<24} REFUSED" in result.stdout
+    assert f"{'STARTUP_REFUSAL_VERIFIED':<24} PASS" in result.stdout
+    for label in ("HTTP_ROUTE", "PIPELINE_KERNEL", "CONTROLLED_PROVIDER", "TRUSTLOG"):
+        assert f"{label:<24} NOT RUN" in result.stdout
+    assert f"{'RESULT':<24} FAIL" in result.stdout
     assert not (tmp_path / "report.json").exists()
+    refusal = json.loads((tmp_path / "report.startup-refusal.json").read_text(encoding="utf-8"))
+    assert refusal["result"] == "FAIL"
+    assert refusal["failure_stage"] == "api_startup"
+    assert refusal["failure_category"] == "trustlog_encryption_key_unavailable"
+    assert refusal["startup_refusal_verified"] is True
+    for name in (
+        "security_startup_complete", "security_startup_pid_present",
+        "lifespan_entered", "authenticated_http_route_exercised",
+        "trustlog_record_written", "trustlog_append_verified", "positive_proof_generated",
+    ):
+        assert refusal[name] is False
+    for name in ("http_requests_attempted", "kernel_decide_calls",
+                 "kernel_decide_successful_calls", "controlled_provider_calls"):
+        assert refusal[name] == 0
 
 
 @pytest.mark.integration

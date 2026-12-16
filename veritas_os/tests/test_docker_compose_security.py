@@ -140,3 +140,15 @@ def test_bff_and_backend_require_the_same_server_api_key() -> None:
             "${VERITAS_API_KEY:?"
         )
     assert "VERITAS_API_KEY=" in Path(".env.example").read_text().splitlines()
+
+
+def test_compose_requires_encryption_key_only_for_backend() -> None:
+    import yaml
+
+    services = yaml.safe_load(Path("docker-compose.yml").read_text())["services"]
+    backend = services["backend"]["environment"]
+    assert backend["VERITAS_ENCRYPTION_KEY_PROVIDER"] == "env"
+    assert backend["VERITAS_ENCRYPTION_KEY"].startswith("${VERITAS_ENCRYPTION_KEY:?")
+    for service in ("postgres", "frontend"):
+        assert "VERITAS_ENCRYPTION_KEY" not in services[service]["environment"]
+    assert "VERITAS_ENCRYPTION_KEY=CHANGE_ME_" in Path(".env.example").read_text()

@@ -227,6 +227,7 @@ def run_proof(
         from veritas_os.core import kernel as decision_kernel
         from veritas_os.core import llm_client
         from veritas_os.logging import trust_log
+        from veritas_os.security.trustlog_posture import TrustLogEncryptionStartupError
 
         call_count = 0
         original_kernel_decide = decision_kernel.decide
@@ -245,20 +246,81 @@ def run_proof(
             force_failure=force_kernel_failure,
         )
 
-        with patch.object(llm_client, "chat", controlled_chat), patch.object(
-            decision_kernel, "decide", observed_kernel_decide
-        ):
-            with TestClient(server.app) as client:
-                invalid = client.post(
-                    "/v1/decide",
-                    headers={"X-API-Key": "invalid-local-proof-key"},
-                    json=request_fixture,
-                )
-                response = client.post(
-                    "/v1/decide",
-                    headers={"X-API-Key": api_key},
-                    json=request_fixture,
-                )
+        http_requests_attempted = 0
+        lifespan_entered = False
+        try:
+            with patch.object(llm_client, "chat", controlled_chat), patch.object(
+                decision_kernel, "decide", observed_kernel_decide
+            ):
+                with TestClient(server.app) as client:
+                    lifespan_entered = True
+                    http_requests_attempted += 1
+                    invalid = client.post(
+                        "/v1/decide",
+                        headers={"X-API-Key": "invalid-local-proof-key"},
+                        json=request_fixture,
+                    )
+                    http_requests_attempted += 1
+                    response = client.post(
+                        "/v1/decide",
+                        headers={"X-API-Key": api_key},
+                        json=request_fixture,
+                    )
+        except TrustLogEncryptionStartupError:
+            # Only classify the actual encryption startup refusal; never
+            # disguise an unrelated exception or a later runtime failure.
+            if not omit_encryption_key or lifespan_entered:
+                raise
+            startup_complete = server.app.state.security_startup_complete
+            startup_pid = server.app.state.security_startup_pid
+            ledger_written = (
+                trust_log.LOG_JSONL.exists() and trust_log.LOG_JSONL.stat().st_size > 0
+            )
+            refusal_verified = (
+                startup_complete is False
+                and startup_pid is None
+                and http_requests_attempted == 0
+                and kernel_counters["calls"] == 0
+                and kernel_counters["successful_calls"] == 0
+                and call_count == 0
+                and not ledger_written
+            )
+            refusal = {
+                "format_version": 1,
+                "proof_name": "VERITAS Decision Pipeline PoC startup refusal",
+                "result": "FAIL",
+                "failure_stage": "api_startup",
+                "failure_category": "trustlog_encryption_key_unavailable",
+                "startup_refusal_verified": refusal_verified,
+                "security_startup_complete": startup_complete,
+                "security_startup_pid_present": startup_pid is not None,
+                "lifespan_entered": lifespan_entered,
+                "http_requests_attempted": http_requests_attempted,
+                "authenticated_http_route_exercised": False,
+                "kernel_decide_calls": kernel_counters["calls"],
+                "kernel_decide_successful_calls": kernel_counters["successful_calls"],
+                "controlled_provider_calls": call_count,
+                "trustlog_record_written": ledger_written,
+                "trustlog_append_verified": False,
+                "positive_proof_generated": False,
+                "proof_non_claims": NON_CLAIMS,
+            }
+            # Distinguish negative startup evidence from the existing success
+            # report contract. Do not overwrite a previously retained proof.
+            refusal_path = report_path.with_suffix(".startup-refusal.json")
+            refusal_path.parent.mkdir(parents=True, exist_ok=True)
+            refusal_path.write_bytes(_canonical_bytes(refusal) + b"\n")
+            for label, status in (
+                ("API_STARTUP", "REFUSED"),
+                ("STARTUP_REFUSAL_VERIFIED", "PASS" if refusal_verified else "FAIL"),
+                ("HTTP_ROUTE", "NOT RUN"),
+                ("PIPELINE_KERNEL", "NOT RUN"),
+                ("CONTROLLED_PROVIDER", "NOT RUN"),
+                ("TRUSTLOG", "NOT RUN"),
+                ("RESULT", "FAIL"),
+            ):
+                print(f"{label:<24} {status}")
+            return 1
 
         statuses["authentication"] = invalid.status_code == 401
         statuses["http_route"] = response.status_code == 200
