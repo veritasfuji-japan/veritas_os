@@ -128,6 +128,10 @@ def get_trustlog_security_posture(
     }
 
 
+class TrustLogEncryptionStartupError(RuntimeError):
+    """API startup cannot resolve usable TrustLog encryption key material."""
+
+
 def validate_trustlog_secure_defaults() -> None:
     """Require a usable encryption key for API startup in every posture.
 
@@ -147,7 +151,7 @@ def validate_trustlog_secure_defaults() -> None:
     if not posture_info["encryption_enabled"] or not posture_info["key_configured"]:
         # The diagnostics have already sanitized any provider exception.
         # Do not propagate a raw provider error or log key material.
-        raise RuntimeError(
+        raise TrustLogEncryptionStartupError(
             "TrustLog encryption key required for API startup. "
             "Set VERITAS_ENCRYPTION_KEY or configure a supported KMS/Vault provider. "
             f"Reasons: {'; '.join(posture_info['reasons'])}"
