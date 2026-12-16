@@ -75,6 +75,13 @@ def test_actual_metered_route_inventory_is_complete_and_disjoint():
     assert not (rl._READ_ROUTES & rl._GOVERNANCE_ROUTES)
     assert actual == rl._READ_ROUTES | rl._GOVERNANCE_ROUTES
     assert len(actual) == 20
+    for route in server.app.routes:
+        if isinstance(route, APIRoute) and any(
+            dep.call is rl.enforce_partition_rate_limit for dep in route.dependant.dependencies
+        ):
+            dependencies = [dep.call for dep in route.dependant.dependencies]
+            assert dependencies.count(rl.enforce_partition_rate_limit) == 1
+            assert dependencies.index(auth.require_api_key) < dependencies.index(rl.enforce_partition_rate_limit)
     assert rl._RATE_READ_LIMIT + rl._RATE_GOVERNANCE_LIMIT == rl._RATE_LIMIT == 60
     # Never add a dependency to the emergency halt/resume or public probes.
     for route in server.app.routes:
