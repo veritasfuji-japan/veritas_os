@@ -539,7 +539,7 @@ class TestMetricsEndpointIntegration:
         metrics_resp = client.get(
             "/v1/metrics", headers={"X-API-Key": "test-key"}
         )
-        health_resp = client.get("/health")
+        health_resp = client.get("/v1/health/details", headers={"X-API-Key": "test-key"})
 
         assert metrics_resp.status_code == 200
         assert health_resp.status_code == 200
