@@ -33,6 +33,8 @@ Generate the separate TrustLog encryption key using `python -c 'import secrets; 
 
 API lifespan refuses startup in every posture if the configured encryption key is missing, malformed or unavailable, before storage allocation and background schedulers. The check establishes current key availability, not successful decryption of historical records or continuing provider availability after startup. Offline diagnostics remain available; key migration and recovery must preserve existing ciphertext.
 
+The local Decision Pipeline PoC's `--omit-encryption-key` negative case exits nonzero before the HTTP route is called. It writes a separate `report.startup-refusal.json` (for `--report report.json`), not a successful decision proof. The refusal report records the startup stage and observed zero HTTP/kernel/provider activity, with `result=FAIL` and `startup_refusal_verified` distinguishing verified rejection from a successful decision. The CI gate retains this report alongside its JUnit results and checked-out commit.
+
 ## What not to do
 
 - Do not restore default DB passwords or fixed admin session tokens.
