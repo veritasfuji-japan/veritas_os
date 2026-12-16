@@ -129,6 +129,47 @@ jobs:
           name: cage-rebaseline-verification-${{ github.sha }}
           path: reports/
           if-no-files-found: error
+      - name: Rehearse offline transition on the seven exact archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json
+          import os
+          import subprocess
+          from pathlib import Path
+          from scripts.governance.verify_cage_baseline_transition import load_transition
+
+          transition, _, _, _ = load_transition()
+          root = Path("private-candidate-archives")
+          for record in transition["artifacts"].values():
+              endpoint = f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/artifacts/{record['artifact_id']}"
+              actual = json.loads(subprocess.check_output(["gh", "api", endpoint], text=True))
+              if (actual["id"] != record["artifact_id"]
+                  or actual["name"] != record["name"]
+                  or actual["digest"] != record["digest"]
+                  or actual["expired"] is not False
+                  or actual["size_in_bytes"] != record["size_in_bytes"]
+                  or actual["workflow_run"] != record["workflow_run"]):
+                  raise SystemExit("supporting artifact live metadata mismatch")
+              with (root / record["filename"]).open("wb") as output:
+                  subprocess.run(["gh", "api", endpoint + "/zip"], stdout=output, check=True)
+          PY
+          unset GH_TOKEN
+          mkdir -p transition-rehearsal-reports
+          python -m scripts.governance.verify_cage_baseline_transition --archive-dir private-candidate-archives --report transition-rehearsal-reports/integrity.json --check-integrity-only
+          rc=0
+          python -m scripts.governance.verify_cage_baseline_transition --archive-dir private-candidate-archives --report transition-rehearsal-reports/activation.json || rc=$?
+          test "$rc" -eq 1
+          cmp transition-rehearsal-reports/integrity.json transition-rehearsal-reports/activation.json
+          git rev-parse HEAD > transition-rehearsal-reports/source.commit
+      - name: Upload transition rehearsal result only
+        uses: actions/upload-artifact@v4
+        with:
+          name: cage-transition-rehearsal-${{ github.sha }}
+          path: transition-rehearsal-reports/
+          if-no-files-found: error
       - name: Remove temporary archive copies
         if: always()
         run: rm -rf private-candidate-archives
