@@ -1,10 +1,6 @@
 export interface HealthResponse {
   ok: boolean;
-  uptime: number;
-  checks: {
-    pipeline: string;
-    memory: string;
-  };
+  status: "ok" | "degraded" | "unavailable";
 }
 
 export interface ApiError {
@@ -22,17 +18,14 @@ export function isHealthResponse(value: unknown): value is HealthResponse {
 
   const response = value as Record<string, unknown>;
 
-  if (typeof response.ok !== "boolean" || typeof response.uptime !== "number") {
-    return false;
-  }
-
-  if (typeof response.checks !== "object" || response.checks === null) {
-    return false;
-  }
-
-  const checks = response.checks as Record<string, unknown>;
-
-  return typeof checks.pipeline === "string" && typeof checks.memory === "string";
+  return (
+    Object.keys(response).length === 2 &&
+    typeof response.ok === "boolean" &&
+    (response.status === "ok" ||
+      response.status === "degraded" ||
+      response.status === "unavailable") &&
+    response.ok === (response.status === "ok")
+  );
 }
 
 export {
