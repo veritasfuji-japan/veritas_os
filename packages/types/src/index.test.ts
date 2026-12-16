@@ -67,50 +67,18 @@ import type {
 
 describe("types", () => {
   it("accepts a valid health response shape", () => {
-    const response: HealthResponse = {
-      ok: true,
-      uptime: 120,
-      checks: {
-        pipeline: "ok",
-        memory: "ok",
-      },
-    };
-
+    const response: HealthResponse = { ok: true, status: "ok" };
     expect(response.ok).toBe(true);
   });
 
   it("validates health response payloads at runtime", () => {
-    expect(
-      isHealthResponse({
-        ok: true,
-        uptime: 120,
-        checks: {
-          pipeline: "ok",
-          memory: "ok",
-        },
-      })
-    ).toBe(true);
-
-    expect(
-      isHealthResponse({
-        ok: true,
-        uptime: "not-a-number",
-        checks: {
-          pipeline: "ok",
-          memory: "ok",
-        },
-      })
-    ).toBe(false);
-
-    expect(
-      isHealthResponse({
-        ok: true,
-        uptime: 120,
-        checks: {
-          pipeline: "ok",
-        },
-      })
-    ).toBe(false);
+    expect(isHealthResponse({ ok: true, status: "ok" })).toBe(true);
+    expect(isHealthResponse({ ok: false, status: "degraded" })).toBe(true);
+    expect(isHealthResponse({ ok: false, status: "unavailable" })).toBe(true);
+    expect(isHealthResponse({ ok: true, status: "degraded" })).toBe(false);
+    expect(isHealthResponse({ ok: true, status: "unknown" })).toBe(false);
+    expect(isHealthResponse({ ok: true, status: "ok", uptime: 120 })).toBe(false);
+    expect(isHealthResponse({ ok: true, status: "ok", checks: {} })).toBe(false);
   });
 
   it("accepts a backend-aligned decide response shape", () => {

@@ -349,6 +349,42 @@ jobs:
             test-reports/encryption-startup-refusal.json
           if-no-files-found: error
 
+      - name: "[Tier 1] Require health disclosure boundary proof"
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          pytest -q veritas_os/tests/test_health_disclosure_boundary.py veritas_os/tests/test_api_backend_improvements.py veritas_os/tests/test_production_smoke.py veritas_os/tests/test_production_compose_governance.py --tb=short --junitxml=test-reports/health-disclosure.xml
+          python - <<'PYTHON'
+          from xml.etree import ElementTree
+          cases = list(ElementTree.parse("test-reports/health-disclosure.xml").iter("testcase"))
+          expected = {
+              "test_public_aliases_never_return_diagnostic_fields",
+              "test_public_degraded_and_unavailable_are_aggregate_only",
+              "test_public_exception_is_generic",
+              "test_diagnostics_reject_missing_invalid_query_only_and_forged_authority",
+              "test_authorized_diagnostics_preserve_existing_details",
+              "test_strict_startup_refuses_diagnostics_before_handler",
+              "test_readiness_keeps_postgresql_failure_and_recovery_contract",
+          }
+          for name in expected:
+              selected = [case for case in cases if case.get("name") == name]
+              if len(selected) != 1 or any(
+                  selected[0].find(tag) is not None for tag in ("skipped", "failure", "error")
+              ):
+                  raise SystemExit(f"Required health disclosure test did not pass: {name}")
+          PYTHON
+          git rev-parse HEAD > test-reports/health-disclosure.commit
+
+      - name: Upload health disclosure evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: health-disclosure-${{ github.sha }}
+          path: |
+            test-reports/health-disclosure.xml
+            test-reports/health-disclosure.commit
+          if-no-files-found: error
+
       - name: "[Tier 1] Guard governance policy against test mutation"
         run: git diff --exit-code -- veritas_os/api/governance.json
 

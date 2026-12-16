@@ -49,6 +49,8 @@ BIND_COVERAGE_REGISTRY: tuple[BindCoverageEntry, ...] = (
     BindCoverageEntry("/status", "GET", BindCoverageClass.NON_EFFECT),
     BindCoverageEntry("/v1/status", "GET", BindCoverageClass.NON_EFFECT),
     BindCoverageEntry("/api/status", "GET", BindCoverageClass.NON_EFFECT),
+    BindCoverageEntry("/v1/health/details", "GET", BindCoverageClass.READ_ONLY),
+    BindCoverageEntry("/v1/status/details", "GET", BindCoverageClass.READ_ONLY),
     BindCoverageEntry("/v1/metrics", "GET", BindCoverageClass.READ_ONLY),
     BindCoverageEntry("/v1/events", "GET", BindCoverageClass.READ_ONLY),
     BindCoverageEntry("/v1/decide", "POST", BindCoverageClass.AUDITED_EXEMPTION,

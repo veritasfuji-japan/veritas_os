@@ -330,7 +330,7 @@ class TestHealthErrorHandling:
         assert "health check failed" in body["error"]
 
     def test_health_normal_response(self, _auth_env):
-        resp = _client.get("/health")
+        resp = _client.get("/v1/health/details", headers={"X-API-Key": _FIXED_KEY})
         assert resp.status_code == 200
         body = resp.json()
         assert "ok" in body

@@ -364,12 +364,14 @@ jobs:
           password = secrets.token_urlsafe(32)
           session = secrets.token_urlsafe(32)
           encryption_key = secrets.token_urlsafe(32) + "="
-          for secret in (password, session, encryption_key):
+          api_key = secrets.token_urlsafe(32)
+          for secret in (password, session, encryption_key, api_key):
               print(f"::add-mask::{secret}")
 
           database_url = f"postgresql://veritas:{password}@postgres:5432/veritas"
           bff_tokens = json.dumps({session: "admin"}, separators=(",", ":"))
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
+              env_file.write(f"VERITAS_API_KEY={api_key}\n")
               env_file.write(f"VERITAS_ENCRYPTION_KEY={encryption_key}\n")
               env_file.write(f"VERITAS_DB_PASSWORD={password}\n")
               env_file.write(f"VERITAS_DATABASE_URL={database_url}\n")
@@ -406,7 +408,7 @@ jobs:
       - name: Verify PostgreSQL backend selection
         run: |
           set -euxo pipefail
-          HEALTH=$(curl -sf http://localhost:8000/health)
+          HEALTH=$(curl -sf -H "X-API-Key: ${VERITAS_API_KEY}" http://127.0.0.1:8000/v1/health/details)
           echo "$HEALTH" | python3 -c "
           import json, sys
           health = json.load(sys.stdin)

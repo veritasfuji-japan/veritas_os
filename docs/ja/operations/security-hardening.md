@@ -25,10 +25,10 @@ VERITAS の secure/prod 運用に向けたハードニング観点を日本語�
 - [docs/en/operations/security-hardening.md](../../en/operations/security-hardening.md)
 
 ## Type B Summary: TrustLog Secure-Default Posture Gate（英語正本準拠）
-- `dev`: `jsonl` + encryption key未設定はローカル用途として許容。ただし `/v1/health` と `/v1/status` では `security_posture.trustlog_secure_default.status=degraded` として表示されます。
+- `dev`: `jsonl` は許容。ただし有効な暗号鍵は全 posture の API 起動時に必須です。
 - `staging`: 診断上は `degraded`（非PostgreSQL backend、暗号キー未設定など）を表示します。なお `VERITAS_TRUSTLOG_BACKEND=postgresql` を選んだ状態で `VERITAS_DATABASE_URL` が未設定の場合は、既存の backend validation（`validate_backend_config()`）により起動失敗します。
 - `secure/prod`: PostgreSQL TrustLog + `VERITAS_DATABASE_URL` + encryption key が必須で、未充足時は fail-closed で起動停止します。
-- 現在の判定結果は `/v1/health` と `/v1/status` の `security_posture.trustlog_secure_default` で確認できます。
+- 現在の判定結果は認証・権限確認済みの `/v1/health/details` と `/v1/status/details` の `security_posture.trustlog_secure_default` で確認できます。
 
 ## Type B Summary: Bind Coverage reviewer evidence（英語正本準拠）
 
@@ -48,3 +48,7 @@ VERITAS の secure/prod 運用に向けたハードニング観点を日本語�
 - 外部LLMプロバイダや顧客インフラ環境の遅延は含みません。
 - PoC / 顧客環境では再測定が必要です。
 - 再生成コマンド: `python -m scripts.performance.export_performance_evidence`
+
+## Health / Status の情報公開境界
+
+公開の `/health`、`/v1/health`、`/status`、`/v1/status`、`/api/status` は正常な応答時に `ok` と総合 `status` のみ返す。degraded / unavailable では `ok=false`。内部情報や詳細なエラーは公開しない。詳細診断は `X-API-Key` による認証、`compliance_read` 権限（admin / auditor）、設定済みの場合はサーバー側のテナント一致を要求する。既存監視で個別 checks、alert_policy、storage_backends 等を使用する場合は `/v1/health/details` または `/v1/status/details` に移行する。 `/livez` と `/readyz` の応答と判定条件は変更しない。

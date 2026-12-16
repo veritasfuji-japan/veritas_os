@@ -70,8 +70,8 @@ class TestComposeGovernanceCriticalPath:
         )
 
     def test_health_includes_subsystem_checks(self, api_client) -> None:
-        """GET /health must report pipeline, memory, trust_log subsystems."""
-        r = api_client.get("/health")
+        """Authorized health diagnostics report pipeline, memory, trust_log."""
+        r = api_client.get("/v1/health/details", headers=_headers())
         assert r.status_code == 200
         body = r.json()
         checks = body.get("checks", {})
