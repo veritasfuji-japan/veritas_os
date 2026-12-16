@@ -145,3 +145,30 @@ def test_encryption_key_failure_aborts_api_startup_before_resources(monkeypatch,
     assert server.app.state.security_startup_pid is None
     assert secret_marker not in str(exc.value)
     assert secret_marker not in caplog.text
+
+
+def test_usable_managed_key_admits_development_api_lifespan(monkeypatch):
+    """A managed provider's actual key lookup remains supported outside local Compose."""
+    from fastapi.testclient import TestClient
+    from veritas_os.api import server
+    from veritas_os.logging import encryption
+    from unittest.mock import Mock
+
+    monkeypatch.setenv("VERITAS_ENV", "test")
+    monkeypatch.setenv("VERITAS_POSTURE", "dev")
+    monkeypatch.setenv("VERITAS_MEMORY_BACKEND", "json")
+    monkeypatch.setenv("VERITAS_TRUSTLOG_BACKEND", "jsonl")
+    monkeypatch.setenv("VERITAS_HALT_BACKEND", "memory")
+    monkeypatch.setenv("VERITAS_ENCRYPTION_KEY_PROVIDER", "aws_kms")
+    monkeypatch.delenv("VERITAS_ENCRYPTION_KEY", raising=False)
+    monkeypatch.delenv("VERITAS_ENCRYPTION_ALLOW_ENV_FALLBACK", raising=False)
+    monkeypatch.delenv("VERITAS_REQUIRE_PRODUCTION_TRUSTLOG_POSTURE", raising=False)
+    key = os.urandom(32)
+    load_key = Mock(return_value=key)
+    monkeypatch.setattr(encryption.AwsKmsEncryptionKeyProvider, "load_key", load_key)
+
+    with TestClient(server.app):
+        assert server.app.state.security_startup_complete is True
+        assert server.app.state.security_startup_pid == os.getpid()
+        assert load_key.called
+    assert server.app.state.security_startup_complete is False
