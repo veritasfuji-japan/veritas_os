@@ -91,7 +91,7 @@ def test_health_and_status_and_metrics(monkeypatch):
         assert r.status_code == 200
         data = r.json()
         assert data.get("ok") is True
-        assert "uptime" in data
+        assert set(data) == {"ok", "status"}
 
     # status 系
     for path in ("/status", "/v1/status", "/api/status"):
@@ -99,8 +99,7 @@ def test_health_and_status_and_metrics(monkeypatch):
         assert r.status_code == 200
         data = r.json()
         assert data.get("ok") is True
-        assert "uptime" in data
-        assert "version" in data
+        assert set(data) == {"ok", "status"}
 
     # metrics (ファイルが無くても 200 が返ることだけ確認)
     r = client.get("/v1/metrics", headers=_AUTH_HEADERS)
@@ -3816,8 +3815,8 @@ class TestHealthEndpoint:
         assert resp.status_code == 200
 
     def test_health_has_uptime(self):
-        """Health response includes uptime."""
-        resp = client.get("/health")
+        """Authorized health diagnostics retain uptime."""
+        resp = client.get("/v1/health/details", headers=_AUTH_HEADERS)
         data = resp.json()
         assert "uptime" in data
         assert isinstance(data["uptime"], (int, float))
@@ -4667,7 +4666,7 @@ def test_v1_health_endpoint():
 
 
 def test_status_endpoint():
-    resp = client.get("/status")
+    resp = client.get("/v1/status/details", headers=_AUTH_HEADERS)
     assert resp.status_code == 200
     data = resp.json()
     assert "version" in data
