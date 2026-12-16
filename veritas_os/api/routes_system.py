@@ -20,6 +20,7 @@ from uuid import uuid4
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, TypeAdapter
 from starlette.concurrency import run_in_threadpool
@@ -472,7 +473,7 @@ def health() -> Dict[str, Any] | JSONResponse:
 
 def _no_store_response(snapshot: Dict[str, Any] | JSONResponse) -> JSONResponse:
     """Prevent caching of health and diagnostic payloads."""
-    response = snapshot if isinstance(snapshot, JSONResponse) else JSONResponse(snapshot)
+    response = snapshot if isinstance(snapshot, JSONResponse) else JSONResponse(jsonable_encoder(snapshot))
     response.headers["Cache-Control"] = "no-store"
     return response
 
