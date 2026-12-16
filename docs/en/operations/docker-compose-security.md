@@ -17,6 +17,7 @@ At minimum, set:
 
 - `VERITAS_API_KEY` (generate a separate random key for BFF-to-backend requests)
 - `VERITAS_DB_PASSWORD`
+- `VERITAS_ENCRYPTION_KEY` (stable base64-encoded 32-byte TrustLog key)
 - `VERITAS_DATABASE_URL`
 - `VERITAS_BFF_SESSION_TOKEN`
 - `VERITAS_BFF_AUTH_TOKENS_JSON`
@@ -27,6 +28,10 @@ Do not commit `.env`.
 
 Use locally generated random values for database passwords and BFF session tokens.
 Keep them machine-local and rotate when sharing demos between operators.
+
+Generate the separate TrustLog encryption key using `python -c 'import secrets; print(secrets.token_urlsafe(32) + "=")'` and save it securely in `.env`. Do not generate a new key at each restart; retain the key needed to decrypt existing records. Standard local Compose requires the env key and injects it into the backend only. Other deployment configurations can use supported managed providers, subject to existing posture requirements.
+
+API lifespan refuses startup in every posture if the configured encryption key is missing, malformed or unavailable, before storage allocation and background schedulers. The check establishes current key availability, not successful decryption of historical records or continuing provider availability after startup. Offline diagnostics remain available; key migration and recovery must preserve existing ciphertext.
 
 ## What not to do
 
