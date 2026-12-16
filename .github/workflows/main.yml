@@ -280,7 +280,7 @@ jobs:
           set -euxo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           mkdir -p test-reports
-          pytest -q tests/test_trustlog_posture.py veritas_os/tests/test_api_lifespan.py veritas_os/tests/test_docker_compose_security.py veritas_os/tests/test_decide_pipeline_poc.py --tb=short --junitxml=test-reports/encryption-startup.xml
+          pytest -q tests/test_trustlog_posture.py veritas_os/tests/test_api_lifespan.py veritas_os/tests/test_governance_authenticated_scope.py veritas_os/tests/test_policy_promotion_verification.py veritas_os/tests/test_production_governance.py veritas_os/tests/test_docker_compose_security.py veritas_os/tests/test_decide_pipeline_poc.py --tb=short --junitxml=test-reports/encryption-startup.xml
           python - <<'PYTHON'
           from xml.etree import ElementTree
 
@@ -293,6 +293,10 @@ jobs:
               "test_usable_managed_key_admits_development_api_lifespan",
               "test_compose_requires_encryption_key_only_for_backend",
               "test_run_lifespan_calls_start_and_stop_in_order",
+              "test_lifespan_shutdown_refuses_requests_without_leaking_state",
+              "test_trustlog_export_accepts_key_in_deployment_tenant",
+              "test_http_promotion_accepts_verified_ed25519_bundle",
+              "test_get_current_policy",
               "test_proof_fails_without_encryption_material",
               "test_real_decide_route_generates_strict_evidence",
               "test_proof_fails_after_http_200_when_ledger_verification_fails",
