@@ -138,3 +138,84 @@ def test_full_git_diff_detects_renamed_evidence_and_more_than_300_paths(tmp_path
     assert len(paths) == 307
     assert "artifacts/cage/old.json" in paths
     assert route.classify(paths)["historical_review_required"] is True
+
+
+@pytest.fixture
+def source_bound_repo(tmp_path, monkeypatch):
+    # Build a real local Git graph. Fixture commits are not historical proof.
+    originals = {p: route.show(route.ANCHOR, p) for p in route.FROZEN + (route.LEGACY,)}
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(tmp_path), *args]).decode().strip()
+
+    git("init", "-q", "-b", "main")
+    git("config", "user.email", "scope-fixture@example.invalid")
+    git("config", "user.name", "scope-fixture")
+    for name, content in originals.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+    git("add", ".")
+    git("commit", "-qm", "historical fixture")
+    anchor = git("rev-parse", "HEAD")
+    (tmp_path / route.LEGACY).write_bytes(route.normalized_legacy(originals[route.LEGACY]))
+    git("add", ".")
+    git("commit", "-qm", "routing fixture")
+    base = git("rev-parse", "HEAD")
+    monkeypatch.setattr(route, "ROOT", tmp_path)
+    monkeypatch.setattr(route, "ANCHOR", anchor)
+    return git, base
+
+
+@pytest.mark.parametrize("changed_path,required", [
+    ("veritas_os/api/routes_system.py", False),
+    ("artifacts/cage/phase5e-baseline-transition-v1.json", True),
+    ("requirements.txt", True),
+])
+def test_real_merge_graph_routes_product_and_review_changes(source_bound_repo, tmp_path, changed_path, required):
+    git, base = source_bound_repo
+    git("checkout", "-qb", "candidate")
+    path = tmp_path / changed_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("fixture")
+    git("add", ".")
+    git("commit", "-qm", "candidate")
+    head = git("rev-parse", "HEAD")
+    git("checkout", "-q", "main")
+    git("merge", "--no-ff", "-qm", "synthetic merge", "candidate")
+    source = git("rev-parse", "HEAD")
+    result = route.evaluate({"pull_request": {"head": {"sha": head}, "base": {"sha": base}}}, source)
+    assert result["historical_review_required"] is required
+    assert result["source_sha"] == source
+    assert result["phase5e_review_ready"] is False
+    assert result["legacy_live_gate_satisfied"] is None
+    with pytest.raises(ValueError, match="parents"):
+        route.evaluate({"pull_request": {"head": {"sha": base}, "base": {"sha": base}}}, source)
+
+
+def test_missing_push_history_cannot_earn_exemption(source_bound_repo):
+    git, base = source_bound_repo
+    with pytest.raises(ValueError, match="prior commit unavailable"):
+        route.evaluate({"before": "0" * 40, "after": base}, base)
+
+
+def test_real_pr_2679_paths_remain_review_scoped():
+    paths = [
+        ".github/workflows/veritas-cage-baseline-transition.yml",
+        ".github/workflows/veritas-cage-phase5a-reproduction.yml",
+        ".github/workflows/veritas-cage-phase5e-rebaseline.yml",
+        ".github/workflows/veritas-cage-phase5e.yml",
+        "artifacts/cage/phase5-custody-observation-2026-12-16.json",
+        "artifacts/cage/phase5e-baseline-transition-v1.json",
+        "artifacts/cage/phase5e-rebaseline-candidate-v1.json",
+        "docs/en/validation/veritas-cage-evidence-baseline-transition-v1.md",
+        "docs/en/validation/veritas-cage-phase5-original-evidence-custody.md",
+        "scripts/governance/verify_cage_baseline_transition.py",
+        "scripts/governance/verify_cage_phase5_original_custody.py",
+        "scripts/governance/verify_cage_phase5_rebaseline.py",
+        "tests/governance/test_cage_baseline_transition.py",
+        "tests/governance/test_cage_phase5_original_custody.py",
+        "tests/governance/test_cage_phase5_rebaseline.py",
+    ]
+    assert route.classify(paths)["historical_review_required"] is True
+    assert route.classify(paths + HEALTH_PR_PATHS)["historical_review_required"] is True
