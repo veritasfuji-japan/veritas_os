@@ -1,0 +1,63 @@
+name: CAGE Historical Evidence Scope
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  scope-policy:
+    name: cage-historical-scope-policy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      historical_review_required: ${{ steps.route.outputs.historical_review_required }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Exercise scope counterexamples and unchanged audit contract
+        run: |
+          set -euo pipefail
+          python -m pip install pytest==9.0.3
+          python -m pytest tests/governance/test_cage_historical_review_scope.py tests/governance/test_cage_phase5e_review_packet.py -q --junitxml=reports/cage-scope-tests.xml
+      - name: Determine scope from complete source-bound Git diff
+        id: route
+        run: |
+          set -euo pipefail
+          python -m scripts.governance.route_cage_historical_review --event "$GITHUB_EVENT_PATH" --source "$GITHUB_SHA" --report reports/cage-historical-scope.json --github-output "$GITHUB_OUTPUT"
+          git rev-parse HEAD > reports/source.commit
+      - name: Retain routing report and test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cage-historical-scope-${{ github.sha }}
+          path: reports/
+          if-no-files-found: error
+      - name: Explain scope, not historical evidence success
+        if: success()
+        run: |
+          if test '${{ steps.route.outputs.historical_review_required }}' = true; then
+            echo 'Historical review required; live audit must run.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'PRODUCT_ONLY: historical live audit not invoked by this router. No Phase 5E review readiness or legacy audit success is asserted.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  historical-review:
+    # This is a separately named caller, not a replacement PASS status for
+    # the original job. Existing required checks must be reviewed by admins.
+    needs: scope-policy
+    if: needs.scope-policy.outputs.historical_review_required == 'true'
+    uses: ./.github/workflows/veritas-cage-phase5e.yml
+    permissions:
+      contents: read
+      actions: read
