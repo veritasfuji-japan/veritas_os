@@ -590,6 +590,7 @@ from veritas_os.api.rate_limiting import (  # noqa: E402,F401
     _cleanup_rate_bucket_unsafe,
     _cleanup_rate_bucket,
     enforce_rate_limit,
+    enforce_partition_rate_limit,
     _NONCE_MAX,
     _nonce_store,
     _nonce_lock,
@@ -947,7 +948,7 @@ from veritas_os.api.routes_wat import (  # noqa: E402,F401 -- backward compat
 
 # Include routers with appropriate auth dependencies.
 # Auth functions are defined above this point, so no circular import occurs.
-_auth_deps = [Depends(require_api_key), Depends(enforce_rate_limit)]
+_auth_deps = [Depends(require_api_key), Depends(enforce_partition_rate_limit)]
 _gov_deps = [Depends(require_api_key), Depends(require_governance_access)]
 
 app.include_router(_system_public_router)  # health, status, root — no auth
