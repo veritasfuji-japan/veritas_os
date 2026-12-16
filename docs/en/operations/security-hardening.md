@@ -188,14 +188,14 @@ sha256sum -c security/sbom/baseline/node.cdx.sha256
 
 ## 12. TrustLog Secure-Default Posture Gate
 
-- `dev`: `VERITAS_TRUSTLOG_BACKEND=jsonl` and missing encryption key are allowed for local workflows, but `/v1/health` and `/v1/status` report `security_posture.trustlog_secure_default.status=degraded` with remediation.
+- `dev`: `VERITAS_TRUSTLOG_BACKEND=jsonl` is allowed; a usable encryption key is required at API startup in all postures.
 - `staging`: diagnostics report `degraded` when TrustLog is non-PostgreSQL and/or encryption key is missing so operators can close production-parity gaps.
   - If `VERITAS_TRUSTLOG_BACKEND=postgresql` is selected without `VERITAS_DATABASE_URL`, startup still aborts in staging via existing backend fail-fast validation (`validate_backend_config()`).
 - `secure` and `prod`: fail-closed startup is enforced. The process raises a `RuntimeError` unless all of the following are configured:
   - `VERITAS_TRUSTLOG_BACKEND=postgresql`
   - `VERITAS_DATABASE_URL` is set
   - TrustLog encryption key is configured (`VERITAS_ENCRYPTION_KEY` or a supported KMS/Vault provider)
-- Operators can verify current gate status in `/v1/health` and `/v1/status` under `security_posture.trustlog_secure_default`.
+- Authorized administrators and auditors can verify current gate status in `/v1/health/details` and `/v1/status/details` under `security_posture.trustlog_secure_default`.
 
 ## 13. Bind Coverage Reviewer Evidence
 
@@ -217,3 +217,9 @@ sha256sum -c security/sbom/baseline/node.cdx.sha256
   - `python -m scripts.performance.export_performance_evidence`
 - These artifacts are operational review aids, not security guarantees or production SLA evidence.
 - External provider and customer infrastructure latency remain out of scope.
+
+## Health and status disclosure boundary
+
+The public aliases `/health`, `/v1/health`, `/status`, `/v1/status`, and `/api/status` return only `ok` and aggregate `status` (ok/degraded/unavailable) on HTTP 200. Unexpected health evaluation errors return a generic HTTP 500. The public status aliases now share health semantics: `ok` is false for degraded or unavailable. No public uptime, backend inventory, runtime checks, paths, alert details or security posture. Headers and query parameters do not opt into detailed output.
+
+Use `/v1/health/details` or `/v1/status/details` with an `X-API-Key` authorized for `compliance_read` (admin/auditor), and a matching server-configured tenant if deployment tenant enforcement is configured. Operator-only keys cannot retrieve those diagnostics. Do not share diagnostic responses publicly; they may contain operationally sensitive details. Both diagnostic and aggregate responses disable caching. `/livez` and `/readyz` keep their existing unauthenticated probe contracts, including the bounded PostgreSQL readiness probe. Docker healthchecks do not need a credential. This change addresses response disclosure, not the security of logs, other diagnostic surfaces, or full production monitoring deployments.
