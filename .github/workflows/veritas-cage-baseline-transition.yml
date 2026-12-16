@@ -1,0 +1,78 @@
+name: CAGE Baseline Transition Offline Policy
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/veritas-cage-baseline-transition.yml'
+      - 'artifacts/cage/phase5*.json'
+      - 'scripts/governance/verify_cage_phase5*'
+      - 'scripts/governance/verify_cage_baseline_transition.py'
+      - 'tests/governance/test_cage_phase5*'
+      - 'tests/governance/test_cage_baseline_transition.py'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/veritas-cage-baseline-transition.yml'
+      - 'artifacts/cage/phase5*.json'
+      - 'scripts/governance/verify_cage_phase5*'
+      - 'scripts/governance/verify_cage_baseline_transition.py'
+      - 'tests/governance/test_cage_phase5*'
+      - 'tests/governance/test_cage_baseline_transition.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline-policy-counterexamples:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install pytest==9.0.3
+      - name: Verify frozen inputs, counterexamples and locked activation
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python -m pytest tests/governance/test_cage_phase5e_review_packet.py tests/governance/test_cage_phase5_original_custody.py tests/governance/test_cage_phase5_rebaseline.py tests/governance/test_cage_baseline_transition.py -q --junitxml=reports/transition-policy.xml
+          python - <<'PY'
+          from xml.etree import ElementTree
+          cases = list(ElementTree.parse("reports/transition-policy.xml").iter("testcase"))
+          names = {(case.get("classname"), case.get("name")) for case in cases}
+          assert len(cases) == len(names) == 59
+          assert all(case.find(tag) is None for case in cases for tag in ("failure", "error", "skipped"))
+          assert sum("test_cage_baseline_transition" in (case.get("classname") or "") for case in cases) == 23
+          PY
+          git rev-parse HEAD > reports/source.commit
+      - name: Confirm missing private archive set cannot pass integrity or activation
+        run: |
+          set -euo pipefail
+          mkdir -p empty-archive-dir
+          for mode in default integrity; do
+            args=()
+            if test "$mode" = integrity; then args+=(--check-integrity-only); fi
+            rc=0
+            python -m scripts.governance.verify_cage_baseline_transition --archive-dir empty-archive-dir --report "reports/missing-${mode}.json" "${args[@]}" || rc=$?
+            test "$rc" -eq 1
+          done
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          for path in Path("reports").glob("missing-*.json"):
+              result = json.loads(path.read_bytes())
+              assert result["integrity_status"] == "INCOMPLETE_OR_INVALID"
+              assert result["activation_status"] == "BLOCKED_PENDING_VERIFIED_DUAL_APPROVAL"
+              assert result["phase5e_review_ready"] is False
+              assert result["execution_authority"] is False
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cage-transition-policy-${{ github.sha }}
+          path: reports/
+          if-no-files-found: error
