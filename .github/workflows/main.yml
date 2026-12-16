@@ -280,7 +280,7 @@ jobs:
           set -euxo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           mkdir -p test-reports
-          pytest -q tests/test_trustlog_posture.py veritas_os/tests/test_api_lifespan.py veritas_os/tests/test_docker_compose_security.py --tb=short --junitxml=test-reports/encryption-startup.xml
+          pytest -q tests/test_trustlog_posture.py veritas_os/tests/test_api_lifespan.py veritas_os/tests/test_docker_compose_security.py veritas_os/tests/test_decide_pipeline_poc.py --tb=short --junitxml=test-reports/encryption-startup.xml
           python - <<'PYTHON'
           from xml.etree import ElementTree
 
@@ -293,6 +293,10 @@ jobs:
               "test_usable_managed_key_admits_development_api_lifespan",
               "test_compose_requires_encryption_key_only_for_backend",
               "test_run_lifespan_calls_start_and_stop_in_order",
+              "test_proof_fails_without_encryption_material",
+              "test_real_decide_route_generates_strict_evidence",
+              "test_proof_fails_after_http_200_when_ledger_verification_fails",
+              "test_kernel_exception_and_pipeline_fallback_cannot_pass",
           }
           for name in expected:
               selected = [case for case in cases if case.get("name") == name]
@@ -301,6 +305,30 @@ jobs:
               ):
                   raise SystemExit(f"Required encryption startup test did not pass: {name}")
           PYTHON
+          refusal_dir="$(mktemp -d)"
+          rc=0
+          python scripts/run_decide_pipeline_poc.py --omit-encryption-key --report "$refusal_dir/report.json" || rc=$?
+          test "$rc" -eq 1
+          test ! -e "$refusal_dir/report.json"
+          python - "$refusal_dir/report.startup-refusal.json" <<'PYTHON'
+          import json
+          import sys
+          from pathlib import Path
+
+          report = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          if (
+              report["result"] != "FAIL"
+              or report["startup_refusal_verified"] is not True
+              or report["positive_proof_generated"] is not False
+              or report["failure_stage"] != "api_startup"
+              or report["http_requests_attempted"] != 0
+              or report["kernel_decide_calls"] != 0
+              or report["controlled_provider_calls"] != 0
+              or report["trustlog_record_written"] is not False
+          ):
+              raise SystemExit("Invalid PoC startup refusal evidence")
+          PYTHON
+          cp "$refusal_dir/report.startup-refusal.json" test-reports/encryption-startup-refusal.json
           git rev-parse HEAD > test-reports/encryption-startup.commit
 
       - name: Upload encryption startup evidence
@@ -311,6 +339,7 @@ jobs:
           path: |
             test-reports/encryption-startup.xml
             test-reports/encryption-startup.commit
+            test-reports/encryption-startup-refusal.json
           if-no-files-found: error
 
       - name: "[Tier 1] Guard governance policy against test mutation"
