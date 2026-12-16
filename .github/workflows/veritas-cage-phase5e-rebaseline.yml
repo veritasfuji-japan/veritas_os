@@ -58,6 +58,8 @@ jobs:
         run: |
           set -euo pipefail
           python - <<'PY'
+          import base64
+          import hashlib
           import json
           import os
           import subprocess
@@ -70,6 +72,22 @@ jobs:
           validate_candidate(candidate, old, observation)
           root = Path("private-candidate-archives")
           root.mkdir()
+          repo = os.environ["GITHUB_REPOSITORY"]
+          a = candidate["phases"]["5A"]
+          historical = json.loads(subprocess.check_output(
+              ["gh", "api", f"repos/{repo}/contents/.github/workflows/veritas-cage-phase5a.yml?ref={a['pr_head_sha']}"],
+              text=True,
+          ))
+          historical_bytes = base64.b64decode(historical["content"])
+          if hashlib.sha256(historical_bytes).hexdigest() != a["historical_workflow_sha256"]:
+              raise SystemExit("historical workflow digest mismatch")
+          executed = json.loads(subprocess.check_output(
+              ["gh", "api", f"repos/{repo}/contents/.github/workflows/veritas-cage-phase5a-reproduction.yml?ref={a['workflow_execution_sha']}"],
+              text=True,
+          ))
+          if executed["sha"] != "47d24c56dcf33290dfd3c021b7d1a64a20692f82":
+              raise SystemExit("reproduction workflow source mismatch")
+          observed = {}
           for phase, expected in candidate["phases"].items():
               artifact_id = expected["artifact_id"]
               metadata = json.loads(subprocess.check_output(
@@ -79,6 +97,10 @@ jobs:
               actual = {"artifact_id": metadata["id"], **metadata}
               head = expected["workflow_head_sha"] if phase == "5A" else expected["pr_head_sha"]
               verify_metadata(actual, expected, head)
+              observed[phase] = {key: actual[key] for key in (
+                  "artifact_id", "name", "digest", "expired", "size_in_bytes",
+                  "created_at", "expires_at", "workflow_run",
+              )}
               filename = (f"CAGE-Phase-5A-REPRODUCED-{artifact_id}.zip"
                           if phase == "5A" else f"CAGE-Phase-{phase}-{artifact_id}.zip")
               with (root / filename).open("wb") as output:
@@ -86,6 +108,16 @@ jobs:
                       ["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/artifacts/{artifact_id}/zip"],
                       stdout=output, check=True,
                   )
+          Path("reports").mkdir(exist_ok=True)
+          Path("reports/live-metadata-observation.json").write_text(json.dumps({
+              "format_version": "veritas-cage-candidate-live-observation/v1",
+              "github_run_id": os.environ["GITHUB_RUN_ID"],
+              "github_sha": os.environ["GITHUB_SHA"],
+              "historical_workflow_sha256": a["historical_workflow_sha256"],
+              "reproduction_workflow_git_blob": executed["sha"],
+              "observed_metadata": observed,
+              "phase5e_review_ready": False,
+          }, indent=2, sort_keys=True) + "\n", encoding="utf-8")
           PY
       - name: Verify actual archives, without approving a baseline
         run: |
