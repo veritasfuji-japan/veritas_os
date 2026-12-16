@@ -58,7 +58,7 @@ class TestHealthEndpoint:
         body = r.json()
         assert "ok" in body
         assert "status" in body
-        assert "checks" in body
+        assert set(body) == {"ok", "status"}
 
     def test_health_v1_alias(self, api_client):
         r = api_client.get("/v1/health")
@@ -70,7 +70,7 @@ class TestHealthEndpoint:
         assert "X-Response-Time" in r.headers
 
     def test_health_checks_sections(self, api_client):
-        body = api_client.get("/health").json()
+        body = api_client.get("/v1/health/details", headers={"X-API-Key": _TEST_API_KEY}).json()
         checks = body.get("checks", {})
         # Core subsystems must be reported
         for key in ("pipeline", "memory", "trust_log"):
@@ -190,7 +190,7 @@ class TestStorageBackendVisibility:
     """Verify /health and /status expose storage_backends field."""
 
     def test_health_reports_storage_backends(self, api_client):
-        r = api_client.get("/health")
+        r = api_client.get("/v1/health/details", headers={"X-API-Key": _TEST_API_KEY})
         assert r.status_code == 200
         body = r.json()
         backends = body.get("storage_backends")
@@ -199,7 +199,7 @@ class TestStorageBackendVisibility:
         assert "trustlog" in backends
 
     def test_status_reports_storage_backends(self, api_client):
-        r = api_client.get("/status")
+        r = api_client.get("/v1/status/details", headers={"X-API-Key": _TEST_API_KEY})
         assert r.status_code == 200
         body = r.json()
         backends = body.get("storage_backends")
@@ -264,7 +264,7 @@ class TestBackendSelectionWithEnv:
         from veritas_os.api.server import app
 
         client = TestClient(app, raise_server_exceptions=False)
-        r = client.get("/health")
+        r = client.get("/v1/health/details", headers={"X-API-Key": _TEST_API_KEY})
         assert r.status_code == 200
         backends = r.json().get("storage_backends", {})
         assert backends.get("memory") == "postgresql"
@@ -280,7 +280,7 @@ class TestBackendSelectionWithEnv:
         from veritas_os.api.server import app
 
         client = TestClient(app, raise_server_exceptions=False)
-        r = client.get("/health")
+        r = client.get("/v1/health/details", headers={"X-API-Key": _TEST_API_KEY})
         assert r.status_code == 200
         backends = r.json().get("storage_backends", {})
         assert backends.get("memory") == "json"
@@ -347,7 +347,7 @@ class TestPostgresqlBackendReadWrite:
         Catches the scenario where compose sets postgresql but the app
         silently falls back to file backends.
         """
-        r = api_client.get("/health")
+        r = api_client.get("/v1/health/details", headers={"X-API-Key": _TEST_API_KEY})
         assert r.status_code == 200
         backends = r.json().get("storage_backends", {})
         expected_memory = os.getenv("VERITAS_MEMORY_BACKEND", "json").strip().lower()
