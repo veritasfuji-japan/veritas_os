@@ -1,10 +1,35 @@
 """Negative scope tests; never simulate a successful live artifact audit."""
-from pathlib import Path
+import hashlib
 import subprocess
 
 import pytest
 
 from scripts.governance import route_cage_historical_review as route
+
+
+# Exact Git blob identities independently fetched from the frozen main anchor.
+# Ordinary test shards must not require objects omitted by depth-one checkout.
+# The dedicated routing job still checks the actual anchor commit and full
+# Git graph in production; this helper only supplies unit-test inputs.
+ANCHOR_BLOBS = {
+    "artifacts/cage/phase5e-review-manifest.json": "f6e63a3d0ac48f2b054ba60e49240f2abb071ed5",
+    "docs/en/validation/veritas-cage-phase5e-review-packet.md": "0227144197d1f6db438ad00598522d6095b043f4",
+    "tests/governance/test_cage_phase5e_review_packet.py": "164f0fb6aacd4d6dc79d5fd1e6f6d938f89709ff",
+    route.LEGACY: "d0f9d428c6773034253db6f00db62b1de3f1a701",
+}
+
+
+def frozen_test_inputs(root=route.ROOT):
+    data = {p: (root / p).read_bytes() for p in ANCHOR_BLOBS}
+    workflow = data[route.LEGACY]
+    assert workflow.count(route.NEW_TRIGGER.encode()) == 1
+    workflow = workflow.replace(route.NEW_TRIGGER.encode(), route.OLD_TRIGGER.encode())
+    workflow = workflow.replace(route.ADDITIVE_CUSTODY_TEST.encode(), route.LEGACY_TEST.encode())
+    data[route.LEGACY] = workflow
+    for path, content in data.items():
+        blob = b"blob " + str(len(content)).encode() + b"\x00" + content
+        assert hashlib.sha1(blob).hexdigest() == ANCHOR_BLOBS[path], path
+    return data
 
 
 HEALTH_PR_PATHS = [
@@ -78,15 +103,16 @@ def test_empty_diff_not_exempt():
 
 
 def test_current_frozen_contract_is_exact():
+    anchor = frozen_test_inputs()
     route.check_frozen(
         lambda p: (route.ROOT / p).read_bytes(),
-        lambda p: route.show(route.ANCHOR, p),
+        anchor.__getitem__,
     )
 
 
 @pytest.mark.parametrize("path", route.FROZEN + (route.LEGACY,))
 def test_changed_frozen_input_rejected(path):
-    anchor = {p: route.show(route.ANCHOR, p) for p in route.FROZEN + (route.LEGACY,)}
+    anchor = frozen_test_inputs()
     current = dict(anchor)
     current[route.LEGACY] = route.normalized_legacy(anchor[route.LEGACY])
     current[path] += b"\n# unauthorized mutation\n"
@@ -95,7 +121,7 @@ def test_changed_frozen_input_rejected(path):
 
 
 def test_additive_custody_test_is_allowed_without_changing_original_audit():
-    anchor = {p: route.show(route.ANCHOR, p) for p in route.FROZEN + (route.LEGACY,)}
+    anchor = frozen_test_inputs()
     current = dict(anchor)
     current[route.LEGACY] = route.normalized_legacy(anchor[route.LEGACY]).replace(
         route.LEGACY_TEST.encode(), route.ADDITIVE_CUSTODY_TEST.encode()
@@ -104,7 +130,7 @@ def test_additive_custody_test_is_allowed_without_changing_original_audit():
 
 
 def test_no_continue_on_error_or_api_gate_removal():
-    anchor = {p: route.show(route.ANCHOR, p) for p in route.FROZEN + (route.LEGACY,)}
+    anchor = frozen_test_inputs()
     current = dict(anchor)
     current[route.LEGACY] = route.normalized_legacy(anchor[route.LEGACY]).replace(
         b"    timeout-minutes: 10", b"    timeout-minutes: 10\n    continue-on-error: true"
@@ -143,7 +169,7 @@ def test_full_git_diff_detects_renamed_evidence_and_more_than_300_paths(tmp_path
 @pytest.fixture
 def source_bound_repo(tmp_path, monkeypatch):
     # Build a real local Git graph. Fixture commits are not historical proof.
-    originals = {p: route.show(route.ANCHOR, p) for p in route.FROZEN + (route.LEGACY,)}
+    originals = frozen_test_inputs()
 
     def git(*args):
         return subprocess.check_output(["git", "-C", str(tmp_path), *args]).decode().strip()
@@ -219,3 +245,32 @@ def test_real_pr_2679_paths_remain_review_scoped():
     ]
     assert route.classify(paths)["historical_review_required"] is True
     assert route.classify(paths + HEALTH_PR_PATHS)["historical_review_required"] is True
+
+
+def test_shallow_checkout_unit_inputs_and_runtime_refusal(source_bound_repo, tmp_path, monkeypatch):
+    git, base = source_bound_repo
+    shallow = tmp_path / "shallow"
+    subprocess.check_call(["git", "clone", "--quiet", "--depth=1", tmp_path.as_uri(), str(shallow)])
+    assert subprocess.check_output(
+        ["git", "-C", str(shallow), "rev-parse", "--is-shallow-repository"],
+        text=True,
+    ).strip() == "true"
+    anchor = frozen_test_inputs(shallow)
+    route.check_frozen(lambda p: (shallow / p).read_bytes(), anchor.__getitem__)
+    monkeypatch.setattr(route, "ROOT", shallow)
+    # The real routing gate must still refuse to evaluate without the
+    # pinned historical commit. A test fixture is never a runtime fallback.
+    with pytest.raises(subprocess.CalledProcessError):
+        route.evaluate({"before": route.ANCHOR, "after": base}, base)
+
+
+def test_shallow_compatible_inputs_reject_mutated_frozen_bytes(tmp_path):
+    for path in ANCHOR_BLOBS:
+        target = tmp_path / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes((route.ROOT / path).read_bytes())
+    assert frozen_test_inputs(tmp_path) == frozen_test_inputs()
+    target = tmp_path / route.FROZEN[0]
+    target.write_bytes(target.read_bytes() + b"\n")
+    with pytest.raises(AssertionError):
+        frozen_test_inputs(tmp_path)
