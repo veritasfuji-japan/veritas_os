@@ -50,6 +50,8 @@ services:
       - "8000:8000"
     environment:
       VERITAS_API_KEY: "${VERITAS_API_KEY:?Set VERITAS_API_KEY in .env before running docker compose}"
+      VERITAS_ENCRYPTION_KEY_PROVIDER: env
+      VERITAS_ENCRYPTION_KEY: "${VERITAS_ENCRYPTION_KEY:?Set VERITAS_ENCRYPTION_KEY in .env before running docker compose}"
       VERITAS_HALT_BACKEND: ${VERITAS_HALT_BACKEND:-memory}
       VERITAS_DEPLOYMENT_ID: ${VERITAS_DEPLOYMENT_ID:-}
       VERITAS_API_KEYS: "${VERITAS_API_KEYS:-}"
