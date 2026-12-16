@@ -161,7 +161,7 @@ class TestHealthProbes:
 class TestEnhancedHealth:
     def test_health_includes_checks(self):
         """Health endpoint should include dependency checks."""
-        r = client.get("/v1/health")
+        r = client.get("/v1/health/details", headers=_AUTH_HEADERS)
         assert r.status_code == 200
         data = r.json()
         assert "uptime" in data
@@ -222,7 +222,7 @@ class TestEnhancedHealth:
 
         monkeypatch.setattr(server, "get_memory_store", lambda: FakeMemoryStore())
 
-        r = client.get("/health")
+        r = client.get("/v1/health/details", headers=_AUTH_HEADERS)
         assert r.status_code == 200
         data = r.json()
         assert data["ok"] is False
@@ -243,7 +243,7 @@ class TestEnhancedHealth:
             "_pipeline_state",
             server._LazyState(obj=None, err="forced", attempted=True),
         )
-        r = client.get("/health")
+        r = client.get("/v1/health/details", headers=_AUTH_HEADERS)
         data = r.json()
         assert data["checks"]["pipeline"] == "unavailable"
 
@@ -251,7 +251,7 @@ class TestEnhancedHealth:
         """Top-level health status should distinguish unavailable dependencies."""
         monkeypatch.setattr(server, "get_decision_pipeline", lambda: None)
 
-        r = client.get("/health")
+        r = client.get("/v1/health/details", headers=_AUTH_HEADERS)
         assert r.status_code == 200
         data = r.json()
         assert data["ok"] is False
@@ -263,7 +263,7 @@ class TestEnhancedHealth:
         monkeypatch.setattr(server, "_HAS_SANITIZE", False)
         monkeypatch.setattr(server, "_HAS_ATOMIC_IO", False)
 
-        r = client.get("/health")
+        r = client.get("/v1/health/details", headers=_AUTH_HEADERS)
 
         assert r.status_code == 200
         data = r.json()
@@ -276,7 +276,7 @@ class TestEnhancedHealth:
         """Health endpoint should embed runbook-aligned alert priority hints."""
         monkeypatch.setattr(server, "_HAS_SANITIZE", False)
 
-        r = client.get("/health")
+        r = client.get("/v1/health/details", headers=_AUTH_HEADERS)
 
         assert r.status_code == 200
         data = r.json()
@@ -306,7 +306,7 @@ class TestEnhancedHealth:
             },
         )
 
-        r = client.get("/health")
+        r = client.get("/v1/health/details", headers=_AUTH_HEADERS)
 
         assert r.status_code == 200
         data = r.json()
@@ -332,7 +332,7 @@ class TestEnhancedHealth:
             },
         )
 
-        r = client.get("/health")
+        r = client.get("/v1/health/details", headers=_AUTH_HEADERS)
 
         assert r.status_code == 200
         data = r.json()
@@ -362,7 +362,7 @@ class TestEnhancedHealth:
         monkeypatch.setattr(server, "get_memory_store", lambda: FakeMemoryStore())
         monkeypatch.setattr(server, "_HAS_SANITIZE", False)
 
-        r = client.get("/status")
+        r = client.get("/v1/status/details", headers=_AUTH_HEADERS)
 
         assert r.status_code == 200
         data = r.json()
@@ -394,7 +394,7 @@ class TestEnhancedHealth:
 
         monkeypatch.setattr(server, "_trust_log_runtime", FakeTrustLogRuntime())
 
-        r = client.get("/health")
+        r = client.get("/v1/health/details", headers=_AUTH_HEADERS)
 
         assert r.status_code == 200
         data = r.json()
