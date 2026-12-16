@@ -11,3 +11,9 @@
 - local compose secrets を staging / production で使い回さない
 - 本番では managed secrets / managed database を使う
 - これは本番SLAではない、また本番ハードニング完了を意味しない
+
+## TrustLog 暗号鍵の必須化
+
+標準のローカル Compose では `VERITAS_ENCRYPTION_KEY` に Base64 形式の32バイト鍵を設定する。鍵はバックエンドにのみ渡し、再起動時も同じ鍵を保持する。既存の暗号化記録の復号に必要な鍵を失わないこと。鍵を毎回生成し直してはいけない。
+
+API は dev / staging を含め、鍵が未設定・不正・取得不能の場合にストレージ初期化前に起動を拒否する。既存の secure / prod の追加要件は変更しない。これは起動時の鍵取得可否の検証であり、過去の記録の復号可能性や起動後の鍵プロバイダーの継続可用性を保証するものではない。
