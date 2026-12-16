@@ -83,3 +83,53 @@ its new GitHub digest before using it as supplemental evidence.
 The original frozen manifest and Phase 5E live verification are unchanged.
 A successful reproduction cannot restore the lost original or mark Phase
 5E review ready. A new review baseline requires explicit approval.
+
+## Re-baseline candidate v1 (proposed, not approved)
+
+The separately versioned `artifacts/cage/phase5e-rebaseline-candidate-v1.json`
+pins a mixed evidence set: reproduced 5A artifact 16966087139, and preserved
+original 5B/5C/5D. Original 5A artifact 10478654845 remains unavailable. The
+original manifest and custody observation are frozen; both are checked against
+their Git blob identities before candidate verification. The candidate does not
+replace the old manifest, satisfy the old live gate, or alter any claim boundary.
+
+On 2026-12-16, the four ZIPs were independently hashed, CRC-checked, and checked
+against embedded file hashes and source pins. The reproduced archive was saved
+in the maintainer's private Library and private Drive; Library readback bytes
+and Drive's SHA-256 metadata match the downloaded bytes. These are mutable
+access-controlled stores, not WORM or independent notarization. The repository
+does not contain raw private ZIPs or storage account identifiers.
+
+To verify from private retained copies, place all four archives in one directory
+using the existing original filenames for 5B-5D and
+`CAGE-Phase-5A-REPRODUCED-16966087139.zip` for 5A. Run:
+
+```bash
+python -m scripts.governance.verify_cage_phase5_rebaseline \
+  --archive-dir /path/to/private/evidence --report /path/to/candidate-verification.json
+```
+
+The verifier checks the independently pinned ZIP digests before decompression,
+exact ZIP member sets, inner digests, historical and reproduction run identities,
+both source pins, reproduction provenance, the three 5A negative runtime checks,
+verdict boundary, and the historical malformed-JSON gap. 5B-5D remain tied to
+their original metadata and ZIP digests. Missing or invalid evidence fails the
+command. Success means `CANDIDATE_BYTES_VERIFIED_NOT_APPROVED`, not historical
+original recovery, current API availability, or Phase 5E review readiness.
+
+The separate candidate workflow runs counterexample tests and a point-in-time
+live retrieval job that checks GitHub metadata, historical workflow digest,
+and reproduction workflow Git blob before downloading and checking exact ZIPs.
+Live metadata observations and the candidate verification report are distinct
+evidence. The live job must fail if artifacts expire or cannot be obtained;
+the offline verifier remains available for preserved copies. A future
+archive-based policy must explicitly document the replacement of live
+availability with historical metadata plus retained bytes. Do not mark that
+policy equivalent to continuous live metadata access or independently attested
+custody. No silent fallback is allowed.
+
+Formal adoption remains pending explicit VERITAS maintainer and CAGE-side
+technical-review acceptance of the mixed evidence baseline and its limitations.
+The existing Phase 5E workflow still fails when original 5A cannot be retrieved.
+No approval, endorsement, production readiness, external effect, or new execution
+authority is implied by the candidate or its verification.
