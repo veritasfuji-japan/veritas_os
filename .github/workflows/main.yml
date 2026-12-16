@@ -275,6 +275,44 @@ jobs:
             --durations=10 \
             --junitxml=test-reports/smoke.xml
 
+      - name: "[Tier 1] Require encryption startup enforcement proof"
+        run: |
+          set -euxo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -p test-reports
+          pytest -q tests/test_trustlog_posture.py veritas_os/tests/test_api_lifespan.py veritas_os/tests/test_docker_compose_security.py --tb=short --junitxml=test-reports/encryption-startup.xml
+          python - <<'PYTHON'
+          from xml.etree import ElementTree
+
+          cases = list(ElementTree.parse("test-reports/encryption-startup.xml").iter("testcase"))
+          expected = {
+              f"test_encryption_key_failure_aborts_api_startup_before_resources[{fault}-{posture}]"
+              for fault in ("missing", "empty", "invalid_base64", "wrong_length", "provider_unavailable")
+              for posture in ("dev", "staging")
+          } | {
+              "test_usable_managed_key_admits_development_api_lifespan",
+              "test_compose_requires_encryption_key_only_for_backend",
+              "test_run_lifespan_calls_start_and_stop_in_order",
+          }
+          for name in expected:
+              selected = [case for case in cases if case.get("name") == name]
+              if len(selected) != 1 or any(
+                  selected[0].find(tag) is not None for tag in ("skipped", "failure", "error")
+              ):
+                  raise SystemExit(f"Required encryption startup test did not pass: {name}")
+          PYTHON
+          git rev-parse HEAD > test-reports/encryption-startup.commit
+
+      - name: Upload encryption startup evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: encryption-startup-${{ github.sha }}
+          path: |
+            test-reports/encryption-startup.xml
+            test-reports/encryption-startup.commit
+          if-no-files-found: error
+
       - name: "[Tier 1] Guard governance policy against test mutation"
         run: git diff --exit-code -- veritas_os/api/governance.json
 
