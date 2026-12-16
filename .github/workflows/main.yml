@@ -292,6 +292,9 @@ jobs:
           } | {
               "test_usable_managed_key_admits_development_api_lifespan",
               "test_compose_requires_encryption_key_only_for_backend",
+              "test_all_standard_compose_host_ports_are_ipv4_loopback_only",
+              "test_compose_keeps_internal_service_addresses_and_readiness",
+              "test_rendered_compose_model_rejects_exposure_mutations",
               "test_run_lifespan_calls_start_and_stop_in_order",
               "test_lifespan_shutdown_refuses_requests_without_leaking_state",
               "test_trustlog_export_accepts_key_in_deployment_tenant",
@@ -936,9 +939,31 @@ jobs:
   # Preserve the existing required check names while the implementation runs
   # as a shard matrix. Both compatibility checks fail closed if any shard or
   # the combined Python 3.12 coverage gate fails.
+  compose-network-boundary:
+    name: Compose loopback network boundary
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Prove rendered and live loopback publications
+        run: |
+          set -euo pipefail
+          python scripts/validation/verify_compose_loopback_network.py --report test-reports/compose-network.json
+      - name: Upload Compose network evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: compose-network-${{ github.sha }}
+          path: test-reports/compose-network.json
+          if-no-files-found: error
+
   test-result:
     name: test (py${{ matrix.python-version }})
-    needs: [test, coverage, heavy-case-reconcile]
+    needs: [test, coverage, heavy-case-reconcile, compose-network-boundary]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -954,11 +979,13 @@ jobs:
           TEST_RESULT: ${{ needs.test.result }}
           COVERAGE_RESULT: ${{ needs.coverage.result }}
           HEAVY_RESULT: ${{ needs.heavy-case-reconcile.result }}
+          NETWORK_RESULT: ${{ needs.compose-network-boundary.result }}
         run: |
           set -euxo pipefail
           test "${TEST_RESULT}" = "success"
           test "${COVERAGE_RESULT}" = "success"
           test "${HEAVY_RESULT}" = "success"
+          test "${NETWORK_RESULT}" = "success"
 
 
   # ============================================================

@@ -775,10 +775,12 @@ docker compose up --build
 
 | Component | Address |
 |---|---|
-| Mission Control | `http://localhost:3000` |
-| API | `http://localhost:8000` |
-| Swagger UI | `http://localhost:8000/docs` |
-| PostgreSQL | `localhost:5432` |
+| Mission Control | `http://127.0.0.1:3000` |
+| API | `http://127.0.0.1:8000` |
+| Swagger UI | `http://127.0.0.1:8000/docs` |
+| PostgreSQL | `127.0.0.1:5432` |
+
+All three host port publications are IPv4 loopback-only. Use Docker Engine 28 or newer; see the Docker Compose Security notes for the scope and remote-access limitations.
 
 Stop:
 
