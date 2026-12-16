@@ -66,3 +66,20 @@ and fail-closed.
 
 No external business effect, certification, production deployment, commercial
 integration or endorsement is asserted by this custody procedure.
+
+## Separate historical-source reproduction
+
+If the original 5A ZIP cannot be located, the dedicated
+`.github/workflows/veritas-cage-phase5a-reproduction.yml` workflow checks out
+VERITAS `d40cca76dc4b146dc3bc36d3a9ca89cc17c5d3df` and CAGE
+`5f54d5e3403d67101e028ed14fa8dade853fb221`. It retains the historical focused
+tests, real Provider03 loopback HTTP proof and negative runtime checks.
+The artifact name includes the new run ID and attempt, and a separate
+reproduction-provenance manifest records original identity, new run
+identity, source pins, historical workflow digest, actual dependencies
+and per-file hashes. No claim is made that the historical execution
+environment is identical. Archive the new ZIP and independently check
+its new GitHub digest before using it as supplemental evidence.
+The original frozen manifest and Phase 5E live verification are unchanged.
+A successful reproduction cannot restore the lost original or mark Phase
+5E review ready. A new review baseline requires explicit approval.
