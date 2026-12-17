@@ -35,6 +35,11 @@ jobs:
       - name: Verify image and exercise isolated runtime boundaries
         run: |
           bash scripts/ci/verify_cpu_image.sh "veritas-cpu-ci:$GITHUB_SHA" "veritas-cpu-tests:$GITHUB_SHA" cpu-image-reports
+      - name: Audit CPU dependency profile including Redis
+        run: |
+          set -euo pipefail
+          python -m pip install pip-audit==2.8.0
+          pip-audit -r veritas_os/requirements-cpu.txt --desc --format json --output cpu-image-reports/pip-audit-cpu.json
       - name: Scan the verified CPU runtime for fixable critical vulnerabilities
         uses: aquasecurity/trivy-action@0.35.0
         with:
@@ -65,6 +70,7 @@ jobs:
           expected = {
               "runtime-image.json", "test-image.json", "pip-check.txt", "package-inventory.json",
               "startup-refusals.json", "cpu-tests.xml", "http-healthy.json",
+              "compose-contract.json", "pip-audit-cpu.json",
               "http-postgres-down.json", "http-postgres-restored.json",
               "http-redis-down.json", "http-redis-restored.json",
               "source.commit", "trivy-critical.json",
