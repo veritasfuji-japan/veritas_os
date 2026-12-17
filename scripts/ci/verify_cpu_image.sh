@@ -13,9 +13,11 @@ api="cpu-api-$suffix"
 pg="cpu-pg-$suffix"
 redis="cpu-redis-$suffix"
 tests="cpu-tests-$suffix"
+ml_refusal="cpu-ml-refusal-$suffix"
+key_refusal="cpu-key-refusal-$suffix"
 scratch="$(mktemp -d)"
 cleanup() {
-  docker rm -f "$api" "$pg" "$redis" "$tests" >/dev/null 2>&1 || true
+  docker rm -f "$api" "$pg" "$redis" "$tests" "$ml_refusal" "$key_refusal" >/dev/null 2>&1 || true
   docker network rm "$network" >/dev/null 2>&1 || true
   rm -rf "$scratch"
 }
@@ -53,12 +55,12 @@ docker run --rm --network none --entrypoint python "$image" -m pip check > "$rep
 docker run --rm -i --network none --entrypoint python "$image" - < scripts/ci/inspect_cpu_runtime.py > "$reports/package-inventory.json"
 # Real process exits, not mocked startup checks. A timeout is not a refusal.
 rc=0
-timeout 60 docker run --rm --network none "${common[@]}" -e VERITAS_ENCRYPTION_KEY \
+timeout 60 docker run --rm --name "$ml_refusal" --network none "${common[@]}" -e VERITAS_ENCRYPTION_KEY \
   -e VERITAS_CAP_MEMORY_SENTENCE_TRANSFORMERS=1 "$image" > "$scratch/ml.log" 2>&1 || rc=$?
 test "$rc" -eq 78
 grep -q 'CPU_IMAGE_CAPABILITY_REFUSED' "$scratch/ml.log"
 rc=0
-timeout 60 docker run --rm --network none "${common[@]}" -e VERITAS_ENCRYPTION_KEY= \
+timeout 60 docker run --rm --name "$key_refusal" --network none "${common[@]}" -e VERITAS_ENCRYPTION_KEY= \
   -e VERITAS_MEMORY_BACKEND=json -e VERITAS_TRUSTLOG_BACKEND=jsonl \
   "$image" > "$scratch/encryption.log" 2>&1 || rc=$?
 test "$rc" -eq 3
@@ -134,7 +136,8 @@ docker run -d --name "$api" --network "$network" "${common[@]}" \
   -e VERITAS_AUTH_SECURITY_STORE=redis -e VERITAS_AUTH_REDIS_URL=redis://redis:6379/0 \
   -e VERITAS_AUTH_STORE_FAILURE_MODE=closed "$image" >/dev/null
 test "$(docker inspect --format '{{.Image}}' "$api")" = "$(docker image inspect --format '{{.Id}}' "$image")"
-test "$(docker inspect --format '{{json .HostConfig.PortBindings}}' "$api")" = '{}'
+bindings="$(docker inspect --format '{{json .HostConfig.PortBindings}}' "$api")"
+test "$bindings" = "{}" || test "$bindings" = "null"
 wait_ready() {
   for _ in $(seq 1 30); do
     if timeout 8 docker exec "$api" python -c 'from urllib.request import urlopen; assert urlopen("http://127.0.0.1:8000/readyz",timeout=5).status == 200' >/dev/null 2>&1; then return 0; fi
