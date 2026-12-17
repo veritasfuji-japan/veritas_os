@@ -15,9 +15,11 @@ redis="cpu-redis-$suffix"
 tests="cpu-tests-$suffix"
 ml_refusal="cpu-ml-refusal-$suffix"
 key_refusal="cpu-key-refusal-$suffix"
+bind_refusal="cpu-bind-refusal-$suffix"
+loopback_api="cpu-loopback-$suffix"
 scratch="$(mktemp -d)"
 cleanup() {
-  docker rm -f "$api" "$pg" "$redis" "$tests" "$ml_refusal" "$key_refusal" >/dev/null 2>&1 || true
+  docker rm -f "$api" "$pg" "$redis" "$tests" "$ml_refusal" "$key_refusal" "$bind_refusal" "$loopback_api" >/dev/null 2>&1 || true
   docker network rm "$network" >/dev/null 2>&1 || true
   rm -rf "$scratch"
 }
@@ -53,9 +55,10 @@ assert backend["build"].pop("target") == "runtime"
 assert backend["build"]["dockerfile"] == "Dockerfile.cpu"
 backend["build"]["dockerfile"] = "Dockerfile"
 assert backend["environment"].pop("VERITAS_CAP_MEMORY_SENTENCE_TRANSFORMERS") == "0"
+assert backend["environment"].pop("VERITAS_CPU_BIND_HOST") == "0.0.0.0"
 assert full == cpu, "CPU override changes an unrelated Compose boundary"
 PY
-printf '%s\n' '{"only_image_build_target_and_ml_flag_changed":true,"result":"PASS"}' > "$reports/compose-contract.json"
+printf '%s\n' '{"only_image_build_target_ml_flag_and_bind_host_changed":true,"result":"PASS"}' > "$reports/compose-contract.json"
 # Record only non-secret image identity fields.
 docker image inspect --format '{"id":{{json .Id}},"size_bytes":{{.Size}},"architecture":{{json .Architecture}},"os":{{json .Os}},"user":{{json .Config.User}},"revision":{{json (index .Config.Labels "org.opencontainers.image.revision")}},"layers":{{json .RootFS.Layers}}}' "$image" > "$reports/runtime-image.json"
 docker image inspect --format '{"id":{{json .Id}},"revision":{{json (index .Config.Labels "org.opencontainers.image.revision")}},"layers":{{json .RootFS.Layers}}}' "$test_image" > "$reports/test-image.json"
@@ -75,6 +78,12 @@ assert len(test["layers"]) > len(runtime["layers"])
 PY
 docker run --rm --network none --entrypoint python "$image" -m pip check > "$reports/pip-check.txt"
 docker run --rm -i --network none --entrypoint python "$image" - < scripts/ci/inspect_cpu_runtime.py > "$reports/package-inventory.json"
+# Bind fixture must be the exact tracked source; it must not inflate the runtime.
+vector="docs/en/architecture/test-vectors/decision-to-bind-handoff-v1/vector-01.json"
+vector_hash="$(sha256sum "$vector" | cut -d' ' -f1)"
+test "$(docker run --rm --network none --entrypoint python "$test_image" -c 'import hashlib,sys; from pathlib import Path; print(hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest())' "$vector")" = "$vector_hash"
+docker run --rm --network none --entrypoint python "$image" -c 'from pathlib import Path; assert not Path("/app/docs").exists()'
+printf '{"vector_sha256":"%s","runtime_docs_absent":true,"result":"PASS"}\n' "$vector_hash" > "$reports/test-fixture-contract.json"
 # Real process exits, not mocked startup checks. A timeout is not a refusal.
 rc=0
 timeout 60 docker run --rm --name "$ml_refusal" --network none "${common[@]}" -e VERITAS_ENCRYPTION_KEY \
@@ -87,7 +96,12 @@ timeout 60 docker run --rm --name "$key_refusal" --network none "${common[@]}" -
   "$image" > "$scratch/encryption.log" 2>&1 || rc=$?
 test "$rc" -eq 3
 grep -q 'TrustLog encryption key required for API startup' "$scratch/encryption.log"
-printf '%s\n' '{"ml_requested_exit":78,"missing_encryption_key_exit":3,"result":"PASS"}' > "$reports/startup-refusals.json"
+rc=0
+timeout 60 docker run --rm --name "$bind_refusal" --network none "${common[@]}" -e VERITAS_ENCRYPTION_KEY \
+  -e VERITAS_CPU_BIND_HOST=:: "$image" > "$scratch/bind.log" 2>&1 || rc=$?
+test "$rc" -eq 78
+grep -q 'CPU_IMAGE_BIND_HOST_REFUSED' "$scratch/bind.log"
+printf '%s\n' '{"ml_requested_exit":78,"missing_encryption_key_exit":3,"invalid_bind_host_exit":78,"result":"PASS"}' > "$reports/startup-refusals.json"
 
 # Run existing regression suites against the test layer derived from the CPU
 # runtime. No provider or external network. Test tools are not in runtime.
@@ -117,6 +131,8 @@ required = {
     "test_cpu_compose_override_changes_only_image_selection_and_capability",
     "test_cpu_entrypoint_refuses_custom_command_before_launch",
     "test_cpu_entrypoint_preserves_default_lifespan_launch",
+    "test_cpu_bind_host_default_and_explicit_network",
+    "test_cpu_entrypoint_explicit_network_preserves_lifespan",
     "test_real_decide_route_generates_strict_evidence",
     "test_proof_fails_without_encryption_material",
     "test_four_parallel_consumers_have_one_winner",
@@ -128,6 +144,7 @@ required = {
 }
 assert all(counts[name] == 1 for name in required), "missing or duplicate required proof"
 assert sum(name.startswith("test_cpu_image_refuses_enabled_or_invalid_capability[") for name in counts) == 6
+assert sum(name.startswith("test_cpu_entrypoint_refuses_invalid_bind_host[") for name in counts) == 8
 assert sum(name.startswith("test_encryption_key_failure_aborts_api_startup_before_resources[") for name in counts) == 10
 PY
 # Pull before network isolation; no host ports and no external traffic.
@@ -135,6 +152,32 @@ docker pull postgres:16-bookworm
 docker pull redis:7.4
 docker network create --internal "$network" >/dev/null
 test "$(docker network inspect --format '{{.Internal}}' "$network")" = true
+# Default runtime listener is usable from inside its own namespace but not a peer.
+docker run -d --name "$loopback_api" --network "$network" --network-alias cpu-loopback "${common[@]}" \
+  -e VERITAS_ENCRYPTION_KEY -e VERITAS_MEMORY_BACKEND=json -e VERITAS_TRUSTLOG_BACKEND=jsonl "$image" >/dev/null
+live=0
+for _ in $(seq 1 30); do
+  if timeout 8 docker exec "$loopback_api" python -c 'from urllib.request import urlopen; assert urlopen("http://127.0.0.1:8000/livez",timeout=5).status == 200' >/dev/null 2>&1; then
+    live=1
+    break
+  fi
+  test "$(docker inspect --format '{{.State.Running}}' "$loopback_api")" = true
+  sleep 2
+done
+test "$live" -eq 1
+bindings="$(docker inspect --format '{{json .HostConfig.PortBindings}}' "$loopback_api")"
+test "$bindings" = "{}" || test "$bindings" = "null"
+docker run --rm -i --network "$network" --entrypoint python "$image" - <<'PY'
+import socket
+# Resolve first: DNS failure/timeout is not proof of loopback-only listening.
+address = socket.gethostbyname("cpu-loopback")
+try:
+    with socket.create_connection((address, 8000), timeout=5):
+        raise AssertionError("default loopback listener was reachable by peer")
+except ConnectionRefusedError:
+    pass
+PY
+docker rm -f "$loopback_api" >/dev/null
 docker run -d --name "$pg" --network "$network" --network-alias postgres \
   -e POSTGRES_USER=veritas -e POSTGRES_DB=veritas -e POSTGRES_PASSWORD postgres:16-bookworm >/dev/null
 docker run -d --name "$redis" --network "$network" --network-alias redis redis:7.4 >/dev/null
@@ -157,7 +200,8 @@ wait_redis
 # Initialize the fresh synthetic database using the actual runtime image.
 docker run --rm --network "$network" -e VERITAS_DATABASE_URL --entrypoint python "$image" \
   -c 'from veritas_os.storage.migrations import main; main()'
-docker run -d --name "$api" --network "$network" "${common[@]}" \
+docker run -d --name "$api" --network "$network" --network-alias cpu-api "${common[@]}" \
+  -e VERITAS_CPU_BIND_HOST=0.0.0.0 \
   -e VERITAS_ENCRYPTION_KEY -e VERITAS_DATABASE_URL \
   -e VERITAS_MEMORY_BACKEND=postgresql -e VERITAS_TRUSTLOG_BACKEND=postgresql \
   -e VERITAS_DB_AUTO_MIGRATE=true -e VERITAS_HALT_BACKEND=memory \
@@ -178,6 +222,10 @@ probe() {
   timeout 60 docker exec -i "$api" python - "$1" < scripts/ci/probe_cpu_runtime.py
 }
 wait_ready
+# Explicit container-network binding must support peer/BFF-style HTTP access.
+# No host port is published; the internal network was checked above.
+docker run --rm --network "$network" --entrypoint python "$image" -c 'from urllib.request import urlopen; assert urlopen("http://cpu-api:8000/livez",timeout=5).status == 200'
+printf '%s\n' '{"default_loopback_live":true,"default_peer_refused":true,"explicit_network_peer_live":true,"host_ports_published":false,"internal_network":true,"result":"PASS"}' > "$reports/network-contract.json"
 probe healthy > "$reports/http-healthy.json"
 docker stop --time 5 "$pg" >/dev/null
 probe postgres-down > "$reports/http-postgres-down.json"
