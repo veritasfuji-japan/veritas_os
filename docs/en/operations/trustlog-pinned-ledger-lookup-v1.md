@@ -18,14 +18,14 @@ freshness. A report is linkage-only and explicitly denies authority and
 all other verification claims. Bounds: 16 MiB ciphertext, 1 MiB physical
 row, 16,384 physical rows, 4,096 references. The input bytes are already
 allocated by the caller. Invalid encrypted rows, key errors, plaintext,
-malformed or duplicate JSON members and digest mismatch refuse the
+malformed or duplicate JSON members, non-finite numbers and digest mismatch refuse the
 snapshot. Only explicit structured full-ledger references by sha256 or
 request_id are supported. Duplicate matching locators, missing artifacts,
 mismatched hashes and legacy or other backend references refuse linkage.
 This is deliberately stricter than legacy first-match/fallback behavior;
 it is not a drop-in live replacement.
 
-The dedicated CI runs 25 counterexamples and a same-fixture benchmark
+The dedicated CI runs 26 counterexamples and a same-fixture benchmark
 using real encryption and the existing linkage verifier. 64, 128 and 256
 unique structured references are measured three times each per method.
 Exact ordered linkage results and expected decryption counts must match

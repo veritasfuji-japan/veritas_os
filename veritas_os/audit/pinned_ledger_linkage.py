@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import re
 from typing import Any
 
@@ -44,6 +45,13 @@ def _unique_object(pairs):
 
 def _reject_constant(_value):
     raise ValueError("non-finite JSON constant")
+
+
+def _finite_float(value):
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError("non-finite JSON number")
+    return result
 
 
 def _reference(entry: Any) -> tuple[tuple[str, str] | None, str | None]:
@@ -113,6 +121,7 @@ def verify_pinned_ledger_linkages(
                 decrypt(token),
                 object_pairs_hook=_unique_object,
                 parse_constant=_reject_constant,
+                parse_float=_finite_float,
             )
             if type(row) is not dict:
                 raise ValueError("not a JSON object")

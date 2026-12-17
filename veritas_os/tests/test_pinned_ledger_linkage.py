@@ -115,7 +115,7 @@ def test_reference_failures(case, reason):
 
 @pytest.mark.parametrize("case", ["wrong_pin", "tampered", "wrong_key", "no_key",
                                   "plaintext", "invalid_utf8", "non_object",
-                                  "duplicate_json", "nan", "blank"])
+                                  "duplicate_json", "nan", "overflow_float", "blank"])
 def test_bad_snapshot_never_returns_verdict(case, monkeypatch):
     row = _row(1)
     raw = _snapshot([row])
@@ -138,6 +138,8 @@ def test_bad_snapshot_never_returns_verdict(case, monkeypatch):
         raw += (encrypt('{"x":1,"x":2}') + "\n").encode()
     elif case == "nan":
         raw += (encrypt('{"x":NaN}') + "\n").encode()
+    elif case == "overflow_float":
+        raw += (encrypt('{"x":1e999}') + "\n").encode()
     elif case == "blank":
         raw = b"\n"
     if case not in {"wrong_pin", "tampered"}:

@@ -35,7 +35,7 @@ jobs:
           python - <<'PY'
           from xml.etree import ElementTree
           cases = list(ElementTree.parse("reports/pinned-lookup.xml").iter("testcase"))
-          assert len(cases) == len({(c.get("classname"), c.get("name")) for c in cases}) == 25
+          assert len(cases) == len({(c.get("classname"), c.get("name")) for c in cases}) == 26
           assert all(c.find(t) is None for c in cases for t in ("failure", "error", "skipped"))
           PY
           PYTHONPATH="$PWD" python scripts/benchmarks/trustlog_pinned_ledger_lookup.py --source-commit "$GITHUB_SHA" --output reports/benchmark.json
