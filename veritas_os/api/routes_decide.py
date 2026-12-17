@@ -60,6 +60,7 @@ from veritas_os.api.utils import (
 )
 from veritas_os.api.constants import DECISION_REJECTED
 from veritas_os.api import decide_service as _svc
+from veritas_os.api.decide_response_profile import apply_response_profile
 from veritas_os.api.decide_operator_assembly import (
     attach_bind_operator_surface as _attach_bind_operator_surface,
     attach_wat_contract_fields as _attach_wat_contract_fields,
@@ -655,12 +656,13 @@ async def decide(req: DecideRequest, request: Request):
     set_telos_score(user_id=user_id or "anonymous", score=coerced.get("telos_score"))
     _record(status)
 
-    return _svc.validate_and_respond(
+    response = _svc.validate_and_respond(
         DecideResponse, coerced,
         publish_fn=srv._publish_event,
         errstr_fn=_errstr,
         is_debug_fn=_is_debug_mode,
     )
+    return apply_response_profile(response, request)
 
 
 # ------------------------------------------------------------------
