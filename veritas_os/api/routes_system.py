@@ -20,6 +20,7 @@ from uuid import uuid4
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, TypeAdapter
 from starlette.concurrency import run_in_threadpool
@@ -403,10 +404,8 @@ def _pipeline_available(srv: Any) -> bool:
     return False
 
 
-@public_router.get("/health")
-@public_router.get("/v1/health")
-def health() -> Dict[str, Any]:
-    """Return lightweight health information with explicit degraded status."""
+def _health_snapshot(*, include_details: bool = True) -> Dict[str, Any] | JSONResponse:
+    """Evaluate health; collect sensitive diagnostic details only when requested."""
     srv = _get_server()
     try:
         pipeline_ok = _pipeline_available(srv)
@@ -436,6 +435,8 @@ def health() -> Dict[str, Any]:
             health_status = "degraded"
 
         all_ok = health_status == "ok"
+        if not include_details:
+            return {"ok": all_ok, "status": health_status}
         checks = {
             "pipeline": pipeline_status,
             "memory": memory_status,
@@ -458,11 +459,42 @@ def health() -> Dict[str, Any]:
             result["memory_health"] = memory_health
         return result
     except Exception as e:
-        logger.error("[Health] check failed: %s", e)
+        logger.error("[Health] check failed (%s)", type(e).__name__)
         return JSONResponse(
             status_code=500,
             content={"ok": False, "error": "health check failed"},
         )
+
+
+def health() -> Dict[str, Any] | JSONResponse:
+    """Internal detailed health snapshot (also used by readiness)."""
+    return _health_snapshot()
+
+
+def _no_store_response(snapshot: Dict[str, Any] | JSONResponse) -> JSONResponse:
+    """Prevent caching of health and diagnostic payloads."""
+    response = snapshot if isinstance(snapshot, JSONResponse) else JSONResponse(jsonable_encoder(snapshot))
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@public_router.get("/health")
+@public_router.get("/v1/health")
+def public_health() -> JSONResponse:
+    """Return only overall health; never return internal diagnostic fields."""
+    return _no_store_response(_health_snapshot(include_details=False))
+
+
+@router.get(
+    "/v1/health/details",
+    dependencies=[
+        Depends(require_permission(Permission.compliance_read)),
+        Depends(require_deployment_tenant),
+    ],
+)
+def health_details() -> JSONResponse:
+    """Authorized operational diagnostics, without execution authority."""
+    return _no_store_response(health())
 
 
 @public_router.get("/livez")
@@ -555,10 +587,8 @@ def _system_status_snapshot(srv: Any) -> Dict[str, Any]:
     return result
 
 
-@public_router.get("/status")
-@public_router.get("/v1/status")
-@public_router.get("/api/status")
 def status() -> Dict[str, Any]:
+    """Internal detailed status snapshot."""
     srv = _get_server()
     result = _system_status_snapshot(srv)
 
@@ -569,6 +599,32 @@ def status() -> Dict[str, Any]:
         result["cfg_error"] = bool(srv._cfg_state.err)
         result["pipeline_error"] = bool(srv._pipeline_state.err)
     return result
+
+
+@public_router.get("/status")
+@public_router.get("/v1/status")
+@public_router.get("/api/status")
+def public_status() -> JSONResponse:
+    """Return the same minimal aggregate status on every public alias."""
+    return public_health()
+
+
+@router.get(
+    "/v1/status/details",
+    dependencies=[
+        Depends(require_permission(Permission.compliance_read)),
+        Depends(require_deployment_tenant),
+    ],
+)
+def status_details() -> JSONResponse:
+    """Authorized operational status; never expose errors to public callers."""
+    try:
+        return _no_store_response(status())
+    except Exception as exc:  # noqa: BLE001
+        logger.error("[Status] check failed (%s)", type(exc).__name__)
+        return _no_store_response(JSONResponse(
+            status_code=500, content={"ok": False, "error": "status check failed"},
+        ))
 
 
 # ------------------------------------------------------------------

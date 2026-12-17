@@ -2,13 +2,15 @@
 """Rate bucket, nonce replay prevention, and scheduled cleanup."""
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import threading
 import time
+from functools import lru_cache
 from typing import Dict, Optional, Tuple
 
-from fastapi import Header, HTTPException
+from fastapi import Header, HTTPException, Request
 
 from veritas_os.api.auth import (
     _auth_store_increment_rate_limit,
@@ -32,6 +34,38 @@ def _env_int_safe(key: str, default: int) -> int:
 _RATE_LIMIT = 60
 _RATE_WINDOW = 60.0
 _RATE_BUCKET_MAX = 5000
+# Static partition budgets: no borrowing and no increase in the nominal
+# combined quota. Each bucket retains the existing first-use fixed window.
+_RATE_READ_LIMIT = 20
+_RATE_GOVERNANCE_LIMIT = _RATE_LIMIT - _RATE_READ_LIMIT
+_PARTITION_PREFIX = "http-partition-v2:"
+_PARTITION_KDF_SALT = b"veritas:http-rate-partition:v2"
+_PARTITION_KDF_ITERATIONS = 600_000
+_PARTITION_KDF_CACHE_MAX = 128
+_READ_ROUTES = frozenset({
+    ("POST", "/v1/memory/search"),
+    ("POST", "/v1/memory/get"),
+    ("GET", "/v1/trust/logs"),
+    ("GET", "/v1/trust/stats"),
+    ("GET", "/v1/trust/{request_id}/prov"),
+    ("GET", "/v1/trust/{request_id}"),
+    ("GET", "/v1/trustlog/verify"),
+    ("GET", "/v1/trustlog/export"),
+    ("GET", "/v1/wat/events"),
+    ("GET", "/v1/wat/{wat_id}"),
+})
+_GOVERNANCE_ROUTES = frozenset({
+    ("POST", "/v1/decide"),
+    ("POST", "/v1/replay/{decision_id}"),
+    ("POST", "/v1/decision/replay/{decision_id}"),
+    ("POST", "/v1/fuji/validate"),
+    ("POST", "/v1/memory/put"),
+    ("POST", "/v1/memory/erase"),
+    ("POST", "/v1/trust/feedback"),
+    ("POST", "/v1/wat/issue-shadow"),
+    ("POST", "/v1/wat/validate-shadow"),
+    ("POST", "/v1/wat/revocation/{wat_id}"),
+})
 _rate_bucket: Dict[str, Tuple[int, float]] = {}
 _rate_lock = threading.Lock()
 
@@ -42,10 +76,101 @@ def _cleanup_rate_bucket_unsafe() -> None:
     expired_keys = [k for k, (_, start) in _rate_bucket.items() if now - start > (_RATE_WINDOW * 4)]
     for k in expired_keys:
         _rate_bucket.pop(k, None)
-    if len(_rate_bucket) > _RATE_BUCKET_MAX:
-        overflow = len(_rate_bucket) - _RATE_BUCKET_MAX
-        for k in list(_rate_bucket.keys())[:overflow]:
+    # Legacy direct-helper entries retain their old bounded cleanup. Live
+    # partition entries cannot be evicted by another class or new key.
+    legacy = [k for k in _rate_bucket if _partition_of_key(k) is None]
+    if len(legacy) > _RATE_BUCKET_MAX:
+        for k in legacy[:len(legacy) - _RATE_BUCKET_MAX]:
             _rate_bucket.pop(k, None)
+
+
+def _partition_of_key(key: str) -> str | None:
+    for partition in ("read", "governance"):
+        if key.startswith(f"{_PARTITION_PREFIX}{partition}:"):
+            return partition
+    return None
+
+
+def _partition_capacity_available_unsafe(key: str, now: float) -> bool:
+    """Called under the memory store lock; reserve capacity per class."""
+    partition = _partition_of_key(key)
+    if partition is None or key in _rate_bucket:
+        return True
+    # Expired entries are not live quotas; reclaim only the same class.
+    members = [k for k in _rate_bucket if _partition_of_key(k) == partition]
+    for member in members:
+        if now - _rate_bucket[member][1] > _RATE_WINDOW:
+            _rate_bucket.pop(member, None)
+    capacity = _RATE_BUCKET_MAX // 2
+    return sum(member in _rate_bucket for member in members) < capacity
+
+
+def partition_for_route(method: str, route_path: str) -> str:
+    """Classify only resolved route templates, never client-supplied hints."""
+    identity = (method, route_path)
+    if identity in _READ_ROUTES:
+        return "read"
+    if identity in _GOVERNANCE_ROUTES:
+        return "governance"
+    raise ValueError("Unclassified rate-limited route")
+
+
+@lru_cache(maxsize=_PARTITION_KDF_CACHE_MAX)
+def _partition_key_digest(normalized_api_key: str) -> str:
+    """Deterministic, domain-separated KDF for distributed quota identifiers.
+
+    This is not a password verifier. The public salt ensures consistent
+    identifiers across workers; it is not a secret. A bounded process-local
+    cache amortizes KDF cost for authenticated keys. Cache entries are never
+    persisted or used to authorize requests.
+    """
+    return hashlib.pbkdf2_hmac(
+        "sha256", normalized_api_key.encode("utf-8"), _PARTITION_KDF_SALT,
+        _PARTITION_KDF_ITERATIONS, dklen=32,
+    ).hex()
+
+
+def partition_rate_key(api_key: str, partition: str) -> str:
+    if partition not in ("read", "governance"):
+        raise ValueError("Unknown rate partition")
+    digest = _partition_key_digest(api_key.strip())
+    return f"{_PARTITION_PREFIX}{partition}:{digest}"
+
+
+def partition_rate_limit(partition: str) -> int:
+    if partition == "read":
+        return _RATE_READ_LIMIT
+    if partition == "governance":
+        return _RATE_GOVERNANCE_LIMIT
+    raise ValueError("Unknown rate partition")
+
+
+def enforce_partition_rate_limit(request: Request) -> bool:
+    """HTTP dependency, installed after require_api_key on existing routers."""
+    api_key = (request.headers.get("X-API-Key") or "").strip()
+    if not api_key:
+        _record_auth_reject_reason("rate_limit_missing_api_key")
+        raise HTTPException(status_code=401, detail="Missing API key")
+    try:
+        partition = partition_for_route(
+            request.method, getattr(request.scope.get("route"), "path", ""),
+        )
+    except ValueError as exc:
+        _record_auth_reject_reason("rate_limit_unclassified_route")
+        raise HTTPException(status_code=503, detail="Rate limit policy unavailable") from exc
+    key = partition_rate_key(api_key, partition)
+    limit = partition_rate_limit(partition)
+    request.state.rate_limit_partition = partition
+    request.state.rate_limit_bucket_key = key
+    exceeded = _auth_store_increment_rate_limit(
+        api_key=key, limit=limit, window_sec=_RATE_WINDOW,
+    )
+    if exceeded:
+        _record_auth_reject_reason("rate_limit_exceeded")
+        raise HTTPException(status_code=429, detail="Rate limit exceeded")
+    return True
+
+
 
 
 def _cleanup_rate_bucket() -> None:

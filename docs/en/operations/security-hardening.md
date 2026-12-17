@@ -188,14 +188,14 @@ sha256sum -c security/sbom/baseline/node.cdx.sha256
 
 ## 12. TrustLog Secure-Default Posture Gate
 
-- `dev`: `VERITAS_TRUSTLOG_BACKEND=jsonl` and missing encryption key are allowed for local workflows, but `/v1/health` and `/v1/status` report `security_posture.trustlog_secure_default.status=degraded` with remediation.
+- `dev`: `VERITAS_TRUSTLOG_BACKEND=jsonl` is allowed; a usable encryption key is required at API startup in all postures.
 - `staging`: diagnostics report `degraded` when TrustLog is non-PostgreSQL and/or encryption key is missing so operators can close production-parity gaps.
   - If `VERITAS_TRUSTLOG_BACKEND=postgresql` is selected without `VERITAS_DATABASE_URL`, startup still aborts in staging via existing backend fail-fast validation (`validate_backend_config()`).
 - `secure` and `prod`: fail-closed startup is enforced. The process raises a `RuntimeError` unless all of the following are configured:
   - `VERITAS_TRUSTLOG_BACKEND=postgresql`
   - `VERITAS_DATABASE_URL` is set
   - TrustLog encryption key is configured (`VERITAS_ENCRYPTION_KEY` or a supported KMS/Vault provider)
-- Operators can verify current gate status in `/v1/health` and `/v1/status` under `security_posture.trustlog_secure_default`.
+- Authorized administrators and auditors can verify current gate status in `/v1/health/details` and `/v1/status/details` under `security_posture.trustlog_secure_default`.
 
 ## 13. Bind Coverage Reviewer Evidence
 
@@ -217,3 +217,75 @@ sha256sum -c security/sbom/baseline/node.cdx.sha256
   - `python -m scripts.performance.export_performance_evidence`
 - These artifacts are operational review aids, not security guarantees or production SLA evidence.
 - External provider and customer infrastructure latency remain out of scope.
+
+## Health and status disclosure boundary
+
+The public aliases `/health`, `/v1/health`, `/status`, `/v1/status`, and `/api/status` return only `ok` and aggregate `status` (ok/degraded/unavailable) on HTTP 200. Unexpected health evaluation errors return a generic HTTP 500. The public status aliases now share health semantics: `ok` is false for degraded or unavailable. No public uptime, backend inventory, runtime checks, paths, alert details or security posture. Headers and query parameters do not opt into detailed output.
+
+Use `/v1/health/details` or `/v1/status/details` with an `X-API-Key` authorized for `compliance_read` (admin/auditor), and a matching server-configured tenant if deployment tenant enforcement is configured. Operator-only keys cannot retrieve those diagnostics. Do not share diagnostic responses publicly; they may contain operationally sensitive details. Both diagnostic and aggregate responses disable caching. `/livez` and `/readyz` keep their existing unauthenticated probe contracts, including the bounded PostgreSQL readiness probe. Docker healthchecks do not need a credential. This change addresses response disclosure, not the security of logs, other diagnostic surfaces, or full production monitoring deployments.
+
+
+## Authenticated HTTP rate-limit partitioning
+
+The existing rate-limited Decide, Memory, Trust and WAT routers use
+two fixed quotas per authenticated API key and per class: 40 governance/update
+requests and 20 read requests, each in the existing 60-second first-use
+window. The sum of the nominal budgets remains 60; the windows are independent,
+not a single aligned or sliding aggregate window. No borrowing is permitted.
+Read-only exhaustion does not consume the governance quota, and vice versa.
+
+Classification uses the resolved FastAPI route template and HTTP method, not
+client-selected headers, query values, tenant identifiers or raw URL text.
+Memory search/get are reads despite POST; replay, feedback, WAT issue/validate/
+revoke and memory mutation stay in the governance/update class. Unknown
+rate-limited routes fail closed (503) until explicitly classified. Existing
+authentication, RBAC, tenant, HMAC, nonce and execution authority checks remain
+in force. The quota is admission control, not authorization.
+
+This change is deliberately scoped to the four previously metered routers.
+The previously unmetered governance policy, system halt/resume, diagnostics,
+public probes, SSE and WebSocket routes retain their existing controls.
+In particular emergency halt is not made dependent on these quotas.
+No new Bind execution endpoint or execution permission is introduced.
+
+The rate counter key is a versioned class namespace plus PBKDF2-HMAC-SHA256
+of the normalized API key (600,000 iterations, 32-byte output, fixed public
+domain salt, v2). This is a deterministic quota identifier, not a password
+verifier or a keyed confidentiality guarantee. The KDF slows offline guessing
+compared with plain SHA-256; strong random API keys remain necessary.
+Raw keys are not persisted in the new HTTP counter names. A process-local
+128-entry LRU cache retains recently used normalized keys and their derived
+digests in memory to amortize the KDF cost; it is not an authorization cache,
+is not persisted, and never bypasses fresh authentication. Cache misses incur
+KDF work; performance under high key-cardinality churn is not guaranteed.
+Memory-mode partition capacity is reserved independently (2,500 live key
+entries per class by default); new keys exceeding that capacity are denied,
+not admitted by evicting another live quota. Legacy internal direct-helper
+behavior is unchanged. Redis uses the existing atomic increment/expiry
+transaction and shared store/failure policy; no local fallback is added.
+Strict profiles continue to reject store failure. Explicit existing
+non-production fail-open configuration is unchanged.
+
+Memory-mode rate headers describe only the charged partition:
+`X-RateLimit-Partition`, `X-RateLimit-Limit`, `X-RateLimit-Remaining`,
+`X-RateLimit-Reset`. Unmetered requests have no partition headers;
+Redis continues to omit local count headers. Headers are advisory
+snapshots, not authorization or a reservation.
+
+**Migration:** counters are in a new namespace, so old live counters
+cannot be carried forward as a single partition count. Use a coordinated
+deployment (quiesce the old request path for at least a complete 60-second
+window, then start all new workers); do not run old and new quota versions
+concurrently against the same traffic and claim a common cap. Existing
+clients must adapt to per-class 429 and header limits rather than assuming
+60 for every class. No distributed global request, CPU, connection,
+bandwidth or per-tenant availability guarantee is made.
+
+The source-bound rate-partition JUnit artifact from the main governance-smoke
+job checks mounted HTTP quota isolation (decision body deliberately fails
+validation; no business action), route inventory, denied authentication/RBAC,
+memory capacity and concurrency, unknown routes and store outage. Existing
+real Redis process tests also assert shared class counts across workers,
+independent class exhaustion and outage rejection, without expanding
+their original persistence/production claims. Existing CAGE historical
+evidence and runtime control boundaries remain unchanged.

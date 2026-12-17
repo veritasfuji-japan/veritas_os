@@ -2317,10 +2317,55 @@ paths:
   /health:
     get:
       security: []
-      summary: Health check
+      summary: Aggregate health check
+      description: Public response contains only ok and aggregate status.
       responses:
         '200':
-          description: OK
+          description: Aggregate health
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [ok, status]
+                properties:
+                  ok:
+                    type: boolean
+                  status:
+                    type: string
+                    enum: [ok, degraded, unavailable]
+        '500':
+          description: Generic health evaluation failure
+  /v1/health/details:
+    get:
+      security:
+      - ApiKeyAuth: []
+      summary: Authorized health diagnostics
+      description: Requires compliance_read and server-configured tenant match when applicable.
+      responses:
+        '200':
+          description: Detailed health snapshot
+        '401':
+          description: Missing or invalid API key
+        '403':
+          description: Permission or tenant scope denied
+        '503':
+          description: Security startup incomplete
+  /v1/status/details:
+    get:
+      security:
+      - ApiKeyAuth: []
+      summary: Authorized status diagnostics
+      description: Requires compliance_read and server-configured tenant match when applicable.
+      responses:
+        '200':
+          description: Detailed system status
+        '401':
+          description: Missing or invalid API key
+        '403':
+          description: Permission or tenant scope denied
+        '503':
+          description: Security startup incomplete
   /livez:
     get:
       security: []

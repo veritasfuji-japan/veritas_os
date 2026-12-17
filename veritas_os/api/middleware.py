@@ -17,7 +17,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from veritas_os.api import sse_hub
 
-from veritas_os.api.rate_limiting import _rate_lock, _rate_bucket, _RATE_LIMIT, _RATE_WINDOW
+from veritas_os.api import auth, rate_limiting
 from veritas_os.logging.structured import reset_trace_id, set_trace_id
 from veritas_os.observability.tracing import set_span_attribute, start_span
 
@@ -180,25 +180,27 @@ async def add_response_time(request: Request, call_next):
 
 
 async def add_rate_limit_headers(request: Request, call_next):
-    """Expose rate limit state via standard X-RateLimit-* response headers.
-
-    When ``VERITAS_AUTH_SECURITY_STORE=redis`` the in-process ``_rate_bucket``
-    is never updated, so we skip emitting headers to avoid misleading clients.
-    """
+    """Expose only the partition actually charged by the authenticated request."""
     response = await call_next(request)
-    if _AUTH_STORE_MODE != "memory":
+    partition = getattr(request.state, "rate_limit_partition", None)
+    key = getattr(request.state, "rate_limit_bucket_key", None)
+    if partition is None or key is None or _AUTH_STORE_MODE != "memory":
         return response
-    api_key = (request.headers.get("X-API-Key") or "").strip()
-    if api_key:
-        with _rate_lock:
-            entry = _rate_bucket.get(api_key)
-        if entry is not None:
-            count, start = entry
-            remaining = max(0, _RATE_LIMIT - count)
-            reset_at = int(math.ceil(start + _RATE_WINDOW))
-            response.headers["X-RateLimit-Limit"] = str(_RATE_LIMIT)
-            response.headers["X-RateLimit-Remaining"] = str(remaining)
-            response.headers["X-RateLimit-Reset"] = str(reset_at)
+    # A runtime backend change must not expose a stale local count.
+    try:
+        if type(auth._get_effective_auth_store()) is not auth.InMemoryAuthSecurityStore:
+            return response
+    except Exception:
+        return response
+    with rate_limiting._rate_lock:
+        entry = rate_limiting._rate_bucket.get(key)
+    if entry is not None:
+        count, start = entry
+        limit = rate_limiting.partition_rate_limit(partition)
+        response.headers["X-RateLimit-Partition"] = partition
+        response.headers["X-RateLimit-Limit"] = str(limit)
+        response.headers["X-RateLimit-Remaining"] = str(max(0, limit - count))
+        response.headers["X-RateLimit-Reset"] = str(int(math.ceil(start + rate_limiting._RATE_WINDOW)))
     return response
 
 

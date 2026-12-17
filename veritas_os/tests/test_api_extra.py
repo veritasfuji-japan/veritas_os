@@ -48,14 +48,13 @@ class TestHealthAndStatus:
         
         # 必須フィールド確認
         assert body["ok"] is True
-        assert isinstance(body["uptime"], int)
-        assert body["uptime"] >= 0
+        assert set(body) == {"ok", "status"}
 
     def test_status_endpoint(self, client):
         """
         /v1/status エンドポイントが詳細なステータスを返すことを確認
         """
-        response = client.get("/v1/status")
+        response = client.get("/v1/status/details", headers={"X-API-Key": "test-key"})
         
         assert response.status_code == 200
         body = response.json()

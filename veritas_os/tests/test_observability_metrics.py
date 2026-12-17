@@ -172,7 +172,7 @@ def test_health_recovers_pipeline_boom_sentinel(monkeypatch):
 
     assert response.status_code == 200
     body = response.json()
-    assert body["checks"]["pipeline"] == "ok"
+    assert body["status"] in ("ok", "degraded")
 
 
 def test_health_keeps_forced_pipeline_unavailable(monkeypatch):
@@ -188,7 +188,7 @@ def test_health_keeps_forced_pipeline_unavailable(monkeypatch):
 
     assert response.status_code == 200
     body = response.json()
-    assert body["checks"]["pipeline"] == "unavailable"
+    assert body == {"ok": False, "status": "unavailable"}
 
 
 def test_memory_entry_observer_uses_count_only(monkeypatch):

@@ -158,10 +158,13 @@ class InMemoryAuthSecurityStore:
             _rate_lock,
             _rate_bucket,
             _cleanup_rate_bucket_unsafe,
+            _partition_capacity_available_unsafe,
         )
         now = time.time()
         with _rate_lock:
             _cleanup_rate_bucket_unsafe()
+            if not _partition_capacity_available_unsafe(api_key, now):
+                return True
             count, start = _rate_bucket.get(api_key, (0, now))
             if now - start > window_sec:
                 _rate_bucket[api_key] = (1, now)

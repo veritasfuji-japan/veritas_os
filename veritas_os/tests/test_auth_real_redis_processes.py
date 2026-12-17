@@ -21,7 +21,7 @@ _WORKER = r'''
 import json
 import os
 import sys
-from veritas_os.api import auth, server
+from veritas_os.api import auth, rate_limiting, server
 
 os.environ["VERITAS_ENV"] = os.environ.pop("VERITAS_TEST_AUTH_PROFILE", "production")
 os.environ["WEB_CONCURRENCY"] = "2"
@@ -36,6 +36,13 @@ for line in sys.stdin:
         result = auth._auth_store_register_nonce(command["key"], ttl_sec=300)
     elif command["op"] == "rate":
         result = auth._auth_store_increment_rate_limit(command["key"], limit=2, window_sec=300)
+    elif command["op"] in {"partition-read", "partition-governance"}:
+        part = command["op"].split("-", 1)[1]
+        result = auth._auth_store_increment_rate_limit(
+            rate_limiting.partition_rate_key(command["key"], part),
+            limit=rate_limiting.partition_rate_limit(part),
+            window_sec=rate_limiting._RATE_WINDOW,
+        )
     elif command["op"] in {"factory", "guard"}:
         previous_profile = os.environ["VERITAS_ENV"]
         os.environ["VERITAS_ENV"] = "production"
@@ -179,6 +186,23 @@ def test_real_redis_replay_and_rate_limit_are_shared(real_redis):
         assert second.command("rate", "shared-rate") is False
         assert first.command("rate", "shared-rate") is True
 
+        # The same API key is shared across two independent worker processes.
+        # New partition keys must be distributed, not per-process fallbacks.
+        from veritas_os.api import rate_limiting
+        workers = (first, second)
+        for i in range(rate_limiting._RATE_READ_LIMIT):
+            assert workers[i % 2].command("partition-read", "shared-partition") is False
+        assert second.command("partition-read", "shared-partition") is True
+        for i in range(rate_limiting._RATE_GOVERNANCE_LIMIT):
+            assert workers[i % 2].command("partition-governance", "shared-partition") is False
+        assert first.command("partition-governance", "shared-partition") is True
+        assert first.command("partition-read", "different-key") is False
+        for partition in ("read", "governance"):
+            key = rate_limiting.partition_rate_key("shared-partition", partition)
+            redis_key = f"veritas:rate:{key}"
+            assert int(client.get(redis_key)) == rate_limiting.partition_rate_limit(partition) + 1
+            assert 0 < client.pttl(redis_key) <= 60000
+
 
 def test_real_redis_competing_processes_consume_nonce_once(real_redis):
     url, _, client = real_redis
@@ -213,6 +237,8 @@ def test_real_redis_outage_refuses_nonce_rate_and_factory(real_redis):
         assert worker.command("nonce", "before-outage") is False
         assert worker.command("nonce", "fresh-during-outage") is False
         assert worker.command("rate", "fresh-during-outage") is True
+        assert worker.command("partition-read", "fresh-during-outage") is True
+        assert worker.command("partition-governance", "fresh-during-outage") is True
         assert worker.command("factory") is True
 
 

@@ -69,7 +69,7 @@
 - `status=ok`: 通常運用。ただし長期傾向は metrics でも追跡する。
 - `status=degraded`: **許容放置しない**。`ok=true` でも安全機能・監査機能・永続化のどれかが劣化しているため、アラート対象にする。
 - `status=unavailable`: P0。依存喪失または主要機能停止として即時エスカレーションする。
-- `/status` のみを使う軽量監視でも、`status` と `checks` を必須収集項目にする。`ok=true` だけで正常判定してはいけない。
+- 公開 `/health` / `/status` は総合 `status` と `ok` のみ。詳細な `checks` / `alert_policy` は認証・権限付きの `/v1/health/details` / `/v1/status/details` で収集する。`ok=true` だけで正常判定してはいけない。
 
 ## 5. 障害対応 Runbook
 
@@ -112,7 +112,7 @@
 - JSONL 側に新規追記が残る可能性はあるため、監査時は aggregate JSON と JSONL の乖離有無を確認する。
 
 ### 初動確認手順
-1. `/health` や system status で `trust_json_status` を確認する。
+1. 認証済み `/v1/metrics` で `trust_json_status` を確認する。
 2. `trust_log.json` と `trust_log.jsonl` のサイズ・更新時刻・権限差分を確認する。
 3. backend log の warning `write trust_log.json skipped: aggregate log status=...` を確認し、`unreadable|invalid|too_large` のどれかを特定する。
 
