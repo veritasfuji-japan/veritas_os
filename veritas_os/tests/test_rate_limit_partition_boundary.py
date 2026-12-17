@@ -1,14 +1,16 @@
 """Bounded HTTP quota isolation tests. No real decision or external effect."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
-from fastapi.routing import APIRoute
+from fastapi.routing import APIRoute, iter_route_contexts
 from fastapi.testclient import TestClient
 from starlette.requests import Request
 
@@ -65,30 +67,102 @@ def decide_validation(client, key=KEY, **extra):
     return client.post("/v1/decide", headers=headers(key, **extra), json={"min_evidence": -1})
 
 
-def test_actual_metered_route_inventory_is_complete_and_disjoint():
-    actual = {
-        (method, route.path)
-        for route in server.app.routes if isinstance(route, APIRoute)
-        and any(dep.call is rl.enforce_partition_rate_limit for dep in route.dependant.dependencies)
-        for method in route.methods
-    }
+def _effective_http_inventory():
+    # FastAPI 0.137+ keeps router inclusions in a tree. The original
+    # APIRoute has only its own dependencies, not those of the inclusion.
+    return [
+        (method, context.path, tuple(dep.call for dep in context.dependant.dependencies))
+        for context in iter_route_contexts(server.app.routes)
+        if isinstance(context.route, APIRoute)
+        for method in (context.methods or set())
+    ]
+
+
+def _assert_partition_inventory(rows):
+    expected = rl._READ_ROUTES | rl._GOVERNANCE_ROUTES
     assert not (rl._READ_ROUTES & rl._GOVERNANCE_ROUTES)
-    assert actual == rl._READ_ROUTES | rl._GOVERNANCE_ROUTES
-    assert len(actual) == 20
-    for route in server.app.routes:
-        if isinstance(route, APIRoute) and any(
-            dep.call is rl.enforce_partition_rate_limit for dep in route.dependant.dependencies
-        ):
-            dependencies = [dep.call for dep in route.dependant.dependencies]
+    assert len(expected) == 20
+    metered = []
+    for method, path, dependencies in rows:
+        key = (method, path)
+        assert rl.enforce_rate_limit not in dependencies, f"legacy quota dependency: {key}"
+        if rl.enforce_partition_rate_limit in dependencies:
+            metered.append(key)
             assert dependencies.count(rl.enforce_partition_rate_limit) == 1
+            assert dependencies.count(auth.require_api_key) == 1
             assert dependencies.index(auth.require_api_key) < dependencies.index(rl.enforce_partition_rate_limit)
+        if path.startswith("/v1/system/") or path in ("/health", "/readyz", "/livez"):
+            assert rl.enforce_partition_rate_limit not in dependencies
+    assert Counter(metered) == Counter(expected)
+    # Also detect an unmetered duplicate that could shadow a metered route.
+    all_keys = Counter((method, path) for method, path, _ in rows)
+    assert all(all_keys[key] == 1 for key in expected)
     assert rl._RATE_READ_LIMIT + rl._RATE_GOVERNANCE_LIMIT == rl._RATE_LIMIT == 60
-    # Never add a dependency to the emergency halt/resume or public probes.
-    for route in server.app.routes:
-        if isinstance(route, APIRoute) and (
-            route.path.startswith("/v1/system/") or route.path in ("/health", "/readyz", "/livez")
-        ):
-            assert all(dep.call is not rl.enforce_partition_rate_limit for dep in route.dependant.dependencies)
+
+
+def test_actual_metered_route_inventory_is_complete_and_disjoint():
+    _assert_partition_inventory(_effective_http_inventory())
+
+
+def test_inventory_detector_refuses_route_and_dependency_drift():
+    rows = _effective_http_inventory()
+    _assert_partition_inventory(rows)
+    index = next(i for i, row in enumerate(rows) if row[:2] == ("POST", "/v1/decide"))
+    method, path, deps = rows[index]
+    limiter = rl.enforce_partition_rate_limit
+    authn = auth.require_api_key
+    variants = [
+        rows[:index] + rows[index + 1:],
+        rows + [rows[index]],
+        rows + [(method, path, (authn,))],
+        rows[:index] + [(method, path, tuple(d for d in deps if d is not limiter))] + rows[index + 1:],
+        rows[:index] + [(method, path, (limiter, authn))] + rows[index + 1:],
+        rows[:index] + [(method, path, (authn, limiter, limiter))] + rows[index + 1:],
+        rows + [("POST", "/v1/unknown", (authn, limiter))],
+        rows + [("POST", "/v1/system/halt", (authn, limiter))],
+        rows + [("POST", "/v1/unknown", (authn, rl.enforce_rate_limit))],
+    ]
+    for variant in variants:
+        with pytest.raises(AssertionError):
+            _assert_partition_inventory(variant)
+
+
+def test_partition_key_derivation_is_expensive_stable_and_domain_separated():
+    # Independent expected computation, not derived from production constants.
+    key = "synthetic-kdf-test-key"
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", key.encode(), b"veritas:http-rate-partition:v2", 600_000, dklen=32,
+    ).hex()
+    assert rl.partition_rate_key(key, "read") == "http-partition-v2:read:" + digest
+    assert rl.partition_rate_key(" " + key + " ", "governance") == "http-partition-v2:governance:" + digest
+    assert rl.partition_rate_key("different-key", "read") != rl.partition_rate_key(key, "read")
+    assert digest != hashlib.sha256(key.encode()).hexdigest()
+    assert key not in rl.partition_rate_key(key, "read")
+    with pytest.raises(ValueError):
+        rl.partition_rate_key(key, "unknown")
+
+
+def test_partition_kdf_cache_is_bounded_and_reuses_normalized_key(monkeypatch):
+    calls = []
+    def fake_kdf(algorithm, password, salt, iterations, *, dklen):
+        calls.append(password)
+        assert algorithm == "sha256" and iterations == 600_000 and dklen == 32
+        return b"x" * dklen
+    rl._partition_key_digest.cache_clear()
+    try:
+        monkeypatch.setattr(rl.hashlib, "pbkdf2_hmac", fake_kdf)
+        rl.partition_rate_key("cached-key", "read")
+        rl.partition_rate_key(" cached-key ", "governance")
+        assert calls == [b"cached-key"]
+        for i in range(129):
+            rl.partition_rate_key(f"synthetic-{i}", "read")
+        info = rl._partition_key_digest.cache_info()
+        assert info.maxsize == 128 and info.currsize == 128
+        assert len(calls) == 130
+        rl.partition_rate_key("cached-key", "read")
+        assert len(calls) == 131
+    finally:
+        rl._partition_key_digest.cache_clear()
 
 
 def test_http_read_exhaustion_does_not_consume_governance(partition_client):
