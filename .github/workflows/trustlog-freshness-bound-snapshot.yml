@@ -1,0 +1,50 @@
+name: TrustLog Freshness Bound Snapshot Evidence
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'veritas_os/audit/freshness_bound_snapshot.py'
+      - 'veritas_os/audit/pinned_ledger_linkage.py'
+      - 'veritas_os/audit/artifact_linkage.py'
+      - 'veritas_os/logging/encryption.py'
+      - 'veritas_os/tests/test_freshness_bound_snapshot.py'
+      - 'veritas_os/tests/test_pinned_ledger_linkage.py'
+      - '.github/workflows/trustlog-freshness-bound-snapshot.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  signed-snapshot-proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pytest==9.0.3 cryptography==50.0.0
+      - name: Signed head counterexamples and preserved linkage regression
+        env:
+          VERITAS_RUNTIME_NAMESPACE: test
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -p reports
+          python -m pytest --noconftest -q veritas_os/tests/test_freshness_bound_snapshot.py veritas_os/tests/test_pinned_ledger_linkage.py --junitxml=reports/snapshot-tests.xml
+          python - <<'PY'
+          from xml.etree import ElementTree
+          cases = list(ElementTree.parse("reports/snapshot-tests.xml").iter("testcase"))
+          assert len(cases) == len({(c.get("classname"), c.get("name")) for c in cases}) == 52
+          assert sum("test_freshness_bound_snapshot" in c.get("classname", "") for c in cases) == 26
+          assert sum("test_pinned_ledger_linkage" in c.get("classname", "") for c in cases) == 26
+          assert all(c.find(t) is None for c in cases for t in ("failure", "error", "skipped"))
+          PY
+          git rev-parse HEAD > reports/source.commit
+          sha256sum veritas_os/audit/freshness_bound_snapshot.py veritas_os/audit/pinned_ledger_linkage.py veritas_os/audit/artifact_linkage.py veritas_os/logging/encryption.py veritas_os/tests/test_freshness_bound_snapshot.py veritas_os/tests/test_pinned_ledger_linkage.py > reports/source.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: trustlog-freshness-bound-snapshot-${{ github.sha }}
+          path: reports/
+          if-no-files-found: error
