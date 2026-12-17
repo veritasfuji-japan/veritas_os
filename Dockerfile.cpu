@@ -39,7 +39,7 @@ RUN apt-get update \
 COPY --from=builder /build/deps /app/deps
 RUN python -m pip check
 
-# アプリケーションコードのみコピー（docs・tests・.git を除外）
+# Application tree mirrors the full image; dependency layers stay root-owned.
 RUN adduser --disabled-password --gecos "" appuser \
     && chown appuser:appuser /app
 COPY --chown=appuser:appuser veritas_os/ ./veritas_os/
@@ -62,7 +62,7 @@ USER root
 RUN python -m pip install --no-cache-dir --target /test-deps \
     "pytest==9.0.3" "pytest-asyncio==1.3.0"
 ENV PYTHONPATH=/app/deps:/test-deps
-COPY --chown=appuser:appuser pyproject.toml ./
+COPY --chown=appuser:appuser pyproject.toml Dockerfile Dockerfile.cpu docker-compose.yml ./
 COPY --chown=appuser:appuser scripts/ ./scripts/
 COPY --chown=appuser:appuser policies/ ./policies/
 COPY --chown=appuser:appuser tests/ ./tests/
