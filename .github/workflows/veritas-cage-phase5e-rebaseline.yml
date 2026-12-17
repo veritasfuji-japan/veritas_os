@@ -1,0 +1,188 @@
+name: CAGE Evidence Re-baseline Candidate Verification
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/veritas-cage-phase5e-rebaseline.yml'
+      - 'artifacts/cage/phase5e-rebaseline-candidate-v1.json'
+      - 'artifacts/cage/phase5e-review-manifest.json'
+      - 'artifacts/cage/phase5-custody-observation-2026-12-16.json'
+      - 'scripts/governance/verify_cage_phase5*'
+      - 'scripts/governance/observe_cage_phase5_live_availability.py'
+      - 'tests/governance/test_cage_phase5*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  candidate-counterexamples:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install pytest==9.0.3
+      - name: Verify legacy and candidate counterexamples
+        run: |
+          set -euo pipefail
+          python -m pytest tests/governance/test_cage_phase5e_review_packet.py tests/governance/test_cage_phase5_original_custody.py tests/governance/test_cage_phase5_rebaseline.py -q --junitxml=reports/cage-rebaseline.xml
+          git rev-parse HEAD > reports/source.commit
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cage-rebaseline-counterexamples-${{ github.sha }}
+          path: reports/
+          if-no-files-found: error
+
+  candidate-live-source-archives:
+    # Point-in-time live retrieval, not a permanent requirement for private
+    # preserved archives. Missing/expired evidence always fails this job.
+    # The offline verifier is the long-term path, and never claims live access.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify live metadata and download exact candidate archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import base64
+          import hashlib
+          import json
+          import os
+          import subprocess
+          from pathlib import Path
+          from scripts.governance.verify_cage_phase5_rebaseline import (
+              load_inputs, validate_candidate, verify_metadata,
+          )
+
+          candidate, old, observation = load_inputs()
+          validate_candidate(candidate, old, observation)
+          root = Path("private-candidate-archives")
+          root.mkdir()
+          repo = os.environ["GITHUB_REPOSITORY"]
+          a = candidate["phases"]["5A"]
+          historical = json.loads(subprocess.check_output(
+              ["gh", "api", f"repos/{repo}/contents/.github/workflows/veritas-cage-phase5a.yml?ref={a['pr_head_sha']}"],
+              text=True,
+          ))
+          historical_bytes = base64.b64decode(historical["content"])
+          if hashlib.sha256(historical_bytes).hexdigest() != a["historical_workflow_sha256"]:
+              raise SystemExit("historical workflow digest mismatch")
+          executed = json.loads(subprocess.check_output(
+              ["gh", "api", f"repos/{repo}/contents/.github/workflows/veritas-cage-phase5a-reproduction.yml?ref={a['workflow_execution_sha']}"],
+              text=True,
+          ))
+          if executed["sha"] != "47d24c56dcf33290dfd3c021b7d1a64a20692f82":
+              raise SystemExit("reproduction workflow source mismatch")
+          observed = {}
+          for phase, expected in candidate["phases"].items():
+              artifact_id = expected["artifact_id"]
+              metadata = json.loads(subprocess.check_output(
+                  ["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/artifacts/{artifact_id}"],
+                  text=True,
+              ))
+              actual = {"artifact_id": metadata["id"], **metadata}
+              head = expected["workflow_head_sha"] if phase == "5A" else expected["pr_head_sha"]
+              verify_metadata(actual, expected, head)
+              observed[phase] = {key: actual[key] for key in (
+                  "artifact_id", "name", "digest", "expired", "size_in_bytes",
+                  "created_at", "expires_at", "workflow_run",
+              )}
+              filename = (f"CAGE-Phase-5A-REPRODUCED-{artifact_id}.zip"
+                          if phase == "5A" else f"CAGE-Phase-{phase}-{artifact_id}.zip")
+              with (root / filename).open("wb") as output:
+                  subprocess.run(
+                      ["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/artifacts/{artifact_id}/zip"],
+                      stdout=output, check=True,
+                  )
+          Path("reports").mkdir(exist_ok=True)
+          Path("reports/live-metadata-observation.json").write_text(json.dumps({
+              "format_version": "veritas-cage-candidate-live-observation/v1",
+              "github_run_id": os.environ["GITHUB_RUN_ID"],
+              "github_sha": os.environ["GITHUB_SHA"],
+              "historical_workflow_sha256": a["historical_workflow_sha256"],
+              "reproduction_workflow_git_blob": executed["sha"],
+              "observed_metadata": observed,
+              "phase5e_review_ready": False,
+          }, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+          PY
+      - name: Verify actual archives, without approving a baseline
+        run: |
+          set -euo pipefail
+          python -m scripts.governance.verify_cage_phase5_rebaseline --archive-dir private-candidate-archives --report reports/candidate-verification.json
+          git rev-parse HEAD > reports/source.commit
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cage-rebaseline-verification-${{ github.sha }}
+          path: reports/
+          if-no-files-found: error
+      - name: Rehearse offline transition on the seven exact archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json
+          import os
+          import subprocess
+          from pathlib import Path
+          from scripts.governance.verify_cage_baseline_transition import load_transition
+
+          transition, _, _, _ = load_transition()
+          root = Path("private-candidate-archives")
+          for record in transition["artifacts"].values():
+              endpoint = f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/artifacts/{record['artifact_id']}"
+              actual = json.loads(subprocess.check_output(["gh", "api", endpoint], text=True))
+              if (actual["id"] != record["artifact_id"]
+                  or actual["name"] != record["name"]
+                  or actual["digest"] != record["digest"]
+                  or actual["expired"] is not False
+                  or actual["size_in_bytes"] != record["size_in_bytes"]
+                  or actual["workflow_run"] != record["workflow_run"]):
+                  raise SystemExit("supporting artifact live metadata mismatch")
+              with (root / record["filename"]).open("wb") as output:
+                  subprocess.run(["gh", "api", endpoint + "/zip"], stdout=output, check=True)
+          PY
+          unset GH_TOKEN
+          mkdir -p transition-rehearsal-reports
+          python -m scripts.governance.verify_cage_baseline_transition --archive-dir private-candidate-archives --report transition-rehearsal-reports/integrity.json --check-integrity-only
+          rc=0
+          python -m scripts.governance.verify_cage_baseline_transition --archive-dir private-candidate-archives --report transition-rehearsal-reports/activation.json || rc=$?
+          test "$rc" -eq 1
+          cmp transition-rehearsal-reports/integrity.json transition-rehearsal-reports/activation.json
+          git rev-parse HEAD > transition-rehearsal-reports/source.commit
+      - name: Upload transition rehearsal result only
+        uses: actions/upload-artifact@v4
+        with:
+          name: cage-transition-rehearsal-${{ github.sha }}
+          path: transition-rehearsal-reports/
+          if-no-files-found: error
+      - name: Observe all pinned live metadata independently (no fallback)
+        if: ${{ always() && !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -m scripts.governance.observe_cage_phase5_live_availability
+      - name: Upload metadata-only availability observation
+        if: ${{ always() && !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: cage-live-availability-${{ github.sha }}
+          path: live-availability-reports/observation.json
+          if-no-files-found: error
+      - name: Remove temporary archive copies
+        if: always()
+        run: rm -rf private-candidate-archives
