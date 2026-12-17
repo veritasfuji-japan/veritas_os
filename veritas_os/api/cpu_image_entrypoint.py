@@ -29,10 +29,14 @@ def main() -> int:
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 78
-    if len(sys.argv) < 2:
-        print("CPU_IMAGE_COMMAND_REQUIRED", file=sys.stderr)
+    if len(sys.argv) != 1:
+        print("CPU_IMAGE_CUSTOM_COMMAND_REFUSED", file=sys.stderr)
         return 78
-    os.execvp(sys.argv[1], sys.argv[1:])
+    # Fixed normal startup: do not permit accidental lifespan disabling via CMD.
+    os.execv(sys.executable, [
+        sys.executable, "-m", "uvicorn", "veritas_os.api.server:app",
+        "--host", "0.0.0.0", "--port", "8000",
+    ])
     return 1  # pragma: no cover
 
 
