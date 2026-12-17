@@ -34,6 +34,28 @@ fi
 common=(-e VERITAS_ENV=local -e VERITAS_POSTURE=dev -e VERITAS_API_KEY
         -e VERITAS_ENCRYPTION_KEY_PROVIDER=env -e OPENAI_API_KEY=CPU_CI_SYNTHETIC
         -e VERITAS_WEB_SEARCH_ENABLED=0)
+# Verify the effective Compose configuration without recording its secrets.
+export VERITAS_DB_PASSWORD="$POSTGRES_PASSWORD"
+export VERITAS_BFF_SESSION_TOKEN=cpu-ci-synthetic-session
+export VERITAS_BFF_AUTH_TOKENS_JSON='{"cpu-ci-synthetic-session":{"role":"admin"}}'
+export VERITAS_CAP_MEMORY_SENTENCE_TRANSFORMERS=0
+docker compose --env-file /dev/null --project-name cpu-image-contract -f docker-compose.yml config --format json > "$scratch/full-compose.json"
+docker compose --env-file /dev/null --project-name cpu-image-contract -f docker-compose.yml -f docker-compose.cpu.yml config --format json > "$scratch/cpu-compose.json"
+python - "$scratch" <<'PY'
+import json, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+full = json.loads((root / "full-compose.json").read_text())
+cpu = json.loads((root / "cpu-compose.json").read_text())
+backend = cpu["services"]["backend"]
+assert backend.pop("image") == "veritas-os:cpu-local"
+assert backend["build"].pop("target") == "runtime"
+assert backend["build"]["dockerfile"] == "Dockerfile.cpu"
+backend["build"]["dockerfile"] = "Dockerfile"
+assert backend["environment"].pop("VERITAS_CAP_MEMORY_SENTENCE_TRANSFORMERS") == "0"
+assert full == cpu, "CPU override changes an unrelated Compose boundary"
+PY
+printf '%s\n' '{"only_image_build_target_and_ml_flag_changed":true,"result":"PASS"}' > "$reports/compose-contract.json"
 # Record only non-secret image identity fields.
 docker image inspect --format '{"id":{{json .Id}},"size_bytes":{{.Size}},"architecture":{{json .Architecture}},"os":{{json .Os}},"user":{{json .Config.User}},"revision":{{json (index .Config.Labels "org.opencontainers.image.revision")}},"layers":{{json .RootFS.Layers}}}' "$image" > "$reports/runtime-image.json"
 docker image inspect --format '{"id":{{json .Id}},"revision":{{json (index .Config.Labels "org.opencontainers.image.revision")}},"layers":{{json .RootFS.Layers}}}' "$test_image" > "$reports/test-image.json"
@@ -92,6 +114,9 @@ counts = Counter(case.get("name") for case in cases)
 required = {
     "test_cpu_profile_retains_all_non_ml_runtime_pins",
     "test_cpu_image_does_not_replace_default_full_image",
+    "test_cpu_compose_override_changes_only_image_selection_and_capability",
+    "test_cpu_entrypoint_refuses_custom_command_before_launch",
+    "test_cpu_entrypoint_preserves_default_lifespan_launch",
     "test_real_decide_route_generates_strict_evidence",
     "test_proof_fails_without_encryption_material",
     "test_four_parallel_consumers_have_one_winner",
