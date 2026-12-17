@@ -49,13 +49,16 @@ def read_and_stage(path, pin, staged):
             return {**result, "status": "UNSAFE_FILE_TYPE"}
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
                      | getattr(os, "O_NONBLOCK", 0))
-        with os.fdopen(fd, "rb") as stream:
-            info = os.fstat(stream.fileno())
+        try:
+            info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode):
                 return {**result, "status": "UNSAFE_FILE_TYPE"}
             if info.st_size > tr.rb.MAX_BYTES:
                 return {**result, "status": "SIZE_LIMIT_EXCEEDED"}
-            data = stream.read(tr.rb.MAX_BYTES + 1)
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                data = stream.read(tr.rb.MAX_BYTES + 1)
+        finally:
+            os.close(fd)
     except FileNotFoundError:
         return {**result, "status": "MISSING_PRIVATE_COPY"}
     except OSError:

@@ -9,6 +9,7 @@ on:
       - 'artifacts/cage/phase5e-review-manifest.json'
       - 'artifacts/cage/phase5-custody-observation-2026-12-16.json'
       - 'scripts/governance/verify_cage_phase5*'
+      - 'scripts/governance/observe_cage_phase5_live_availability.py'
       - 'tests/governance/test_cage_phase5*'
   workflow_dispatch:
 
