@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+# No registry publication, host ports, real credentials or live model traffic.
+set -euo pipefail
+image="${1:?runtime image required}"
+test_image="${2:?test image required}"
+reports="${3:?report directory required}"
+source_sha="${GITHUB_SHA:?source identity required}"
+test "$(git rev-parse HEAD)" = "$source_sha"
+mkdir -p "$reports"
+suffix="${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}-$$"
+network="cpu-proof-$suffix"
+api="cpu-api-$suffix"
+pg="cpu-pg-$suffix"
+redis="cpu-redis-$suffix"
+tests="cpu-tests-$suffix"
+scratch="$(mktemp -d)"
+cleanup() {
+  docker rm -f "$api" "$pg" "$redis" "$tests" >/dev/null 2>&1 || true
+  docker network rm "$network" >/dev/null 2>&1 || true
+  rm -rf "$scratch"
+}
+trap cleanup EXIT
+export VERITAS_API_KEY="$(python -c 'import secrets; print(secrets.token_hex(32))')"
+export VERITAS_ENCRYPTION_KEY="$(python -c 'import base64,secrets; print(base64.b64encode(secrets.token_bytes(32)).decode())')"
+export POSTGRES_PASSWORD="$(python -c 'import secrets; print(secrets.token_hex(24))')"
+export VERITAS_DATABASE_URL="postgresql://veritas:$POSTGRES_PASSWORD@postgres:5432/veritas"
+if test -n "${GITHUB_ACTIONS:-}"; then
+  for value in "$VERITAS_API_KEY" "$VERITAS_ENCRYPTION_KEY" "$POSTGRES_PASSWORD" "$VERITAS_DATABASE_URL"; do
+    printf '::add-mask::%s\n' "$value"
+  done
+fi
+common=(-e VERITAS_ENV=local -e VERITAS_POSTURE=dev -e VERITAS_API_KEY
+        -e VERITAS_ENCRYPTION_KEY_PROVIDER=env -e OPENAI_API_KEY=CPU_CI_SYNTHETIC
+        -e VERITAS_WEB_SEARCH_ENABLED=0)
+# Record only non-secret image identity fields.
+docker image inspect --format '{"id":{{json .Id}},"size_bytes":{{.Size}},"architecture":{{json .Architecture}},"os":{{json .Os}},"user":{{json .Config.User}},"revision":{{json (index .Config.Labels "org.opencontainers.image.revision")}},"layers":{{json .RootFS.Layers}}}' "$image" > "$reports/runtime-image.json"
+docker image inspect --format '{"id":{{json .Id}},"revision":{{json (index .Config.Labels "org.opencontainers.image.revision")}},"layers":{{json .RootFS.Layers}}}' "$test_image" > "$reports/test-image.json"
+python - "$reports" "$source_sha" <<'PY'
+import json, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+runtime = json.loads((root / "runtime-image.json").read_text())
+test = json.loads((root / "test-image.json").read_text())
+assert runtime["revision"] == test["revision"] == sys.argv[2]
+assert runtime["os"] == "linux" and runtime["architecture"] == "amd64"
+assert runtime["user"] == "appuser"
+assert 0 < runtime["size_bytes"] <= 3 * 1024**3, "CPU image exceeds 3 GiB budget"
+assert runtime["id"] != test["id"]
+assert test["layers"][:len(runtime["layers"])] == runtime["layers"]
+assert len(test["layers"]) > len(runtime["layers"])
+PY
+docker run --rm --network none --entrypoint python "$image" -m pip check > "$reports/pip-check.txt"
+docker run --rm -i --network none --entrypoint python "$image" - < scripts/ci/inspect_cpu_runtime.py > "$reports/package-inventory.json"
+# Real process exits, not mocked startup checks. A timeout is not a refusal.
+rc=0
+timeout 60 docker run --rm --network none "${common[@]}" -e VERITAS_ENCRYPTION_KEY \
+  -e VERITAS_CAP_MEMORY_SENTENCE_TRANSFORMERS=1 "$image" > "$scratch/ml.log" 2>&1 || rc=$?
+test "$rc" -eq 78
+grep -q 'CPU_IMAGE_CAPABILITY_REFUSED' "$scratch/ml.log"
+rc=0
+timeout 60 docker run --rm --network none "${common[@]}" -e VERITAS_ENCRYPTION_KEY= \
+  -e VERITAS_MEMORY_BACKEND=json -e VERITAS_TRUSTLOG_BACKEND=jsonl \
+  "$image" > "$scratch/encryption.log" 2>&1 || rc=$?
+test "$rc" -eq 3
+grep -q 'TrustLog encryption key required for API startup' "$scratch/encryption.log"
+printf '%s\n' '{"ml_requested_exit":78,"missing_encryption_key_exit":3,"result":"PASS"}' > "$reports/startup-refusals.json"
+
+# Run existing regression suites against the test layer derived from the CPU
+# runtime. No provider or external network. Test tools are not in runtime.
+rc=0
+docker run --name "$tests" --network none --entrypoint python \
+  -e VERITAS_ENV=test -e VERITAS_POSTURE=dev -e OPENAI_API_KEY=CPU_CI_SYNTHETIC \
+  "$test_image" -m pytest -q --tb=short --junitxml=/tmp/cpu-tests.xml \
+  veritas_os/tests/test_cpu_image_profile.py \
+  veritas_os/tests/test_api_lifespan.py \
+  veritas_os/tests/test_decide_pipeline_poc.py \
+  veritas_os/tests/test_native_bind_authorization_consumption.py \
+  veritas_os/tests/test_health_disclosure_boundary.py \
+  veritas_os/tests/test_rate_limit_partition_boundary.py \
+  veritas_os/tests/test_replay_http_nonce_window.py || rc=$?
+docker cp "$tests:/tmp/cpu-tests.xml" "$reports/cpu-tests.xml"
+test "$rc" -eq 0
+python - "$reports/cpu-tests.xml" <<'PY'
+from collections import Counter
+from xml.etree import ElementTree
+import sys
+cases = list(ElementTree.parse(sys.argv[1]).iter("testcase"))
+assert cases and all(case.find(tag) is None for case in cases for tag in ("failure", "error", "skipped"))
+counts = Counter(case.get("name") for case in cases)
+required = {
+    "test_cpu_profile_retains_all_non_ml_runtime_pins",
+    "test_cpu_image_does_not_replace_default_full_image",
+    "test_real_decide_route_generates_strict_evidence",
+    "test_proof_fails_without_encryption_material",
+    "test_four_parallel_consumers_have_one_winner",
+    "test_memory_store_is_not_production_default",
+    "test_lost_store_acknowledgement_never_releases_consumption",
+    "test_http_read_exhaustion_does_not_consume_governance",
+    "test_partition_store_outage_fails_closed_for_both_classes",
+    "test_readiness_keeps_postgresql_failure_and_recovery_contract",
+}
+assert all(counts[name] == 1 for name in required), "missing or duplicate required proof"
+assert sum(name.startswith("test_cpu_image_refuses_enabled_or_invalid_capability[") for name in counts) == 6
+assert sum(name.startswith("test_encryption_key_failure_aborts_api_startup_before_resources[") for name in counts) == 10
+PY
+# Pull before network isolation; no host ports and no external traffic.
+docker pull postgres:16-bookworm
+docker pull redis:7.4
+docker network create --internal "$network" >/dev/null
+test "$(docker network inspect --format '{{.Internal}}' "$network")" = true
+docker run -d --name "$pg" --network "$network" --network-alias postgres \
+  -e POSTGRES_USER=veritas -e POSTGRES_DB=veritas -e POSTGRES_PASSWORD postgres:16-bookworm >/dev/null
+docker run -d --name "$redis" --network "$network" --network-alias redis redis:7.4 >/dev/null
+wait_pg() {
+  for _ in $(seq 1 30); do
+    if docker exec "$pg" pg_isready -U veritas -d veritas >/dev/null 2>&1; then return 0; fi
+    sleep 2
+  done
+  return 1
+}
+wait_redis() {
+  for _ in $(seq 1 30); do
+    if test "$(docker exec "$redis" redis-cli ping 2>/dev/null)" = PONG; then return 0; fi
+    sleep 2
+  done
+  return 1
+}
+wait_pg
+wait_redis
+docker run -d --name "$api" --network "$network" "${common[@]}" \
+  -e VERITAS_ENCRYPTION_KEY -e VERITAS_DATABASE_URL \
+  -e VERITAS_MEMORY_BACKEND=postgresql -e VERITAS_TRUSTLOG_BACKEND=postgresql \
+  -e VERITAS_DB_AUTO_MIGRATE=true -e VERITAS_HALT_BACKEND=memory \
+  -e VERITAS_AUTH_SECURITY_STORE=redis -e VERITAS_AUTH_REDIS_URL=redis://redis:6379/0 \
+  -e VERITAS_AUTH_STORE_FAILURE_MODE=closed "$image" >/dev/null
+test "$(docker inspect --format '{{.Image}}' "$api")" = "$(docker image inspect --format '{{.Id}}' "$image")"
+test "$(docker inspect --format '{{json .HostConfig.PortBindings}}' "$api")" = '{}'
+wait_ready() {
+  for _ in $(seq 1 30); do
+    if timeout 8 docker exec "$api" python -c 'from urllib.request import urlopen; assert urlopen("http://127.0.0.1:8000/readyz",timeout=5).status == 200' >/dev/null 2>&1; then return 0; fi
+    test "$(docker inspect --format '{{.State.Running}}' "$api")" = true || return 1
+    sleep 2
+  done
+  return 1
+}
+probe() {
+  timeout 60 docker exec -i "$api" python - "$1" < scripts/ci/probe_cpu_runtime.py
+}
+wait_ready
+probe healthy > "$reports/http-healthy.json"
+docker stop --time 5 "$pg" >/dev/null
+probe postgres-down > "$reports/http-postgres-down.json"
+docker start "$pg" >/dev/null
+wait_pg
+wait_ready
+probe healthy > "$reports/http-postgres-restored.json"
+docker stop --time 5 "$redis" >/dev/null
+probe redis-down > "$reports/http-redis-down.json"
+docker start "$redis" >/dev/null
+wait_redis
+wait_ready
+probe healthy > "$reports/http-redis-restored.json"
+printf '%s\n' "$source_sha" > "$reports/source.commit"
