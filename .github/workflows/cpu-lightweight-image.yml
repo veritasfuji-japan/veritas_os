@@ -71,6 +71,7 @@ jobs:
               "runtime-image.json", "test-image.json", "pip-check.txt", "package-inventory.json",
               "startup-refusals.json", "cpu-tests.xml", "http-healthy.json",
               "compose-contract.json", "pip-audit-cpu.json",
+              "test-fixture-contract.json", "network-contract.json",
               "http-postgres-down.json", "http-postgres-restored.json",
               "http-redis-down.json", "http-redis-restored.json",
               "source.commit", "trivy-critical.json",
