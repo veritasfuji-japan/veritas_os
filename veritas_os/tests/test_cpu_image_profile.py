@@ -14,6 +14,7 @@ EXCLUDED = {
     "pytest", "pytest-asyncio", "pytest-cov", "mypy",
 }
 FLAG = "VERITAS_CAP_MEMORY_SENTENCE_TRANSFORMERS"
+BIND_FLAG = "VERITAS_CPU_BIND_HOST"
 
 
 def _pins(path):
@@ -54,6 +55,8 @@ def test_cpu_image_does_not_replace_default_full_image():
                      "HEALTHCHECK", "cpu_image_entrypoint"):
         assert fragment in runtime
     assert "/test-deps" not in runtime
+    assert "COPY --chown=appuser:appuser docs/" not in runtime
+    assert "COPY --chown=appuser:appuser docs/ ./docs/" in cpu.split("FROM cpu-runtime AS cpu-evidence-tests", 1)[1]
     assert "dockerfile: Dockerfile\n" in (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
 
 
@@ -75,7 +78,10 @@ def test_cpu_compose_override_changes_only_image_selection_and_capability():
     assert override == {"services": {"backend": {
         "image": "veritas-os:cpu-local",
         "build": {"dockerfile": "Dockerfile.cpu", "target": "runtime"},
-        "environment": {FLAG: "${VERITAS_CAP_MEMORY_SENTENCE_TRANSFORMERS-0}"},
+        "environment": {
+            FLAG: "${VERITAS_CAP_MEMORY_SENTENCE_TRANSFORMERS-0}",
+            BIND_FLAG: "0.0.0.0",
+        },
     }}}
 
 
@@ -90,11 +96,40 @@ def test_cpu_entrypoint_refuses_custom_command_before_launch(monkeypatch):
 
 def test_cpu_entrypoint_preserves_default_lifespan_launch(monkeypatch):
     monkeypatch.setenv(FLAG, "0")
+    monkeypatch.delenv(BIND_FLAG, raising=False)
     monkeypatch.setattr(entrypoint.sys, "argv", ["entrypoint"])
     calls = []
     monkeypatch.setattr(entrypoint.os, "execv", lambda executable, args: calls.append((executable, args)))
     entrypoint.main()
     assert calls == [(entrypoint.sys.executable, [
         entrypoint.sys.executable, "-m", "uvicorn", "veritas_os.api.server:app",
-        "--host", "0.0.0.0", "--port", "8000",
+        "--host", "127.0.0.1", "--port", "8000",
     ])]
+
+
+def test_cpu_bind_host_default_and_explicit_network():
+    assert entrypoint.resolve_cpu_bind_host({}) == "127.0.0.1"
+    for host in ("127.0.0.1", "0.0.0.0"):
+        assert entrypoint.resolve_cpu_bind_host({BIND_FLAG: host}) == host
+
+
+@pytest.mark.parametrize("host", ["", "localhost", "::", "::1", "192.0.2.1", "127.0.0.2", "0.0.0.0 ", "--lifespan=off"])
+def test_cpu_entrypoint_refuses_invalid_bind_host(monkeypatch, host):
+    monkeypatch.setenv(FLAG, "0")
+    monkeypatch.setenv(BIND_FLAG, host)
+    monkeypatch.setattr(entrypoint.sys, "argv", ["entrypoint"])
+    def forbidden(*args):
+        pytest.fail("startup reached after invalid bind host")
+    monkeypatch.setattr(entrypoint.os, "execv", forbidden)
+    assert entrypoint.main() == 78
+
+
+def test_cpu_entrypoint_explicit_network_preserves_lifespan(monkeypatch):
+    monkeypatch.setenv(FLAG, "0")
+    monkeypatch.setenv(BIND_FLAG, "0.0.0.0")
+    monkeypatch.setattr(entrypoint.sys, "argv", ["entrypoint"])
+    calls = []
+    monkeypatch.setattr(entrypoint.os, "execv", lambda executable, args: calls.append(args))
+    entrypoint.main()
+    assert calls == [[entrypoint.sys.executable, "-m", "uvicorn",
+                      "veritas_os.api.server:app", "--host", "0.0.0.0", "--port", "8000"]]
