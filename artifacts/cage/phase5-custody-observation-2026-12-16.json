@@ -1,0 +1,97 @@
+{
+  "format_version": "veritas-cage-phase5-custody-observation/v1",
+  "observed_date_utc": "2026-12-16",
+  "repository": "veritasfuji-japan/veritas_os",
+  "reference_main_sha": "9b03feb46010220db5c7cbd2714ee83a332ab4e7",
+  "reference_manifest_blob": "f6e63a3d0ac48f2b054ba60e49240f2abb071ed5",
+  "overall_status": "INCOMPLETE_ORIGINAL_SET",
+  "ready_for_phase5e": false,
+  "live_metadata_is_historical_observation_not_current_api_availability": true,
+  "records": {
+    "5A": {
+      "status": "ORIGINAL_UNAVAILABLE",
+      "artifact_id": 10478654845,
+      "workflow_run_id": 35179717567,
+      "expected_digest": "sha256:637a282f2dbc3a0a86f5cff84c0c705df29487d76cc27548307a301b1f632335",
+      "expected_name": "veritas-cage-phase5a-d40cca76dc4b146dc3bc36d3a9ca89cc17c5d3df",
+      "expected_head_sha": "d40cca76dc4b146dc3bc36d3a9ca89cc17c5d3df",
+      "reason": "Artifact not listed; direct download returned HTTP 404; historical job log returned HTTP 410"
+    },
+    "5B": {
+      "status": "ORIGINAL_BYTES_VERIFIED_AND_PRIVATELY_PRESERVED",
+      "artifact_id": 10536845406,
+      "name": "veritas-cage-phase5b-ebc9a14de2a81b8269e17457720ab67df093996c",
+      "digest": "sha256:70e995a1412ec1be9dfb0f186a03f6c38a3ff2502e04e6bb9e8a848abd84d4d1",
+      "expired": false,
+      "created_at": "2026-09-18T07:27:38Z",
+      "expires_at": "2026-12-17T07:26:58Z",
+      "size_in_bytes": 2625,
+      "workflow_run": {
+        "id": 35319465545,
+        "repository_id": 1097218297,
+        "head_repository_id": 1097218297,
+        "head_sha": "ebc9a14de2a81b8269e17457720ab67df093996c"
+      },
+      "checks": {
+        "zip_sha256_matches_frozen_manifest": true,
+        "zip_crc_valid": true,
+        "inner_artifact_hashes_match": true,
+        "internal_source_pins_match": true,
+        "private_library_readback_byte_identical": true
+      }
+    },
+    "5C": {
+      "status": "ORIGINAL_BYTES_VERIFIED_AND_PRIVATELY_PRESERVED",
+      "artifact_id": 10540642551,
+      "name": "veritas-cage-phase5c-a185ef1e32c8e0a16b9f5b2e21a63c20af279dbb",
+      "digest": "sha256:e36dcc4a9d6d68a8e47c0c598dc54b96c85af37173ca893f6d71bf20e43ee792",
+      "expired": false,
+      "created_at": "2026-09-18T09:35:37Z",
+      "expires_at": "2026-12-17T09:35:12Z",
+      "size_in_bytes": 2473,
+      "workflow_run": {
+        "id": 35330302873,
+        "repository_id": 1097218297,
+        "head_repository_id": 1097218297,
+        "head_sha": "a185ef1e32c8e0a16b9f5b2e21a63c20af279dbb"
+      },
+      "checks": {
+        "zip_sha256_matches_frozen_manifest": true,
+        "zip_crc_valid": true,
+        "inner_artifact_hashes_match": true,
+        "internal_source_pins_match": true,
+        "private_library_readback_byte_identical": true
+      }
+    },
+    "5D": {
+      "status": "ORIGINAL_BYTES_VERIFIED_AND_PRIVATELY_PRESERVED",
+      "artifact_id": 10580168941,
+      "name": "veritas-cage-phase5d-e1f0e1ca5e5d203b6758e93bc8f26dac6f9d55ab",
+      "digest": "sha256:e9dc0ddd48bfd5c8c912fda75f7300b72b7ba2ac7d501ed0d01c71603b6a3a1d",
+      "expired": false,
+      "created_at": "2026-09-19T08:10:47Z",
+      "expires_at": "2026-12-18T08:10:13Z",
+      "size_in_bytes": 2783,
+      "workflow_run": {
+        "id": 35431274973,
+        "repository_id": 1097218297,
+        "head_repository_id": 1097218297,
+        "head_sha": "e1f0e1ca5e5d203b6758e93bc8f26dac6f9d55ab"
+      },
+      "checks": {
+        "zip_sha256_matches_frozen_manifest": true,
+        "zip_crc_valid": true,
+        "inner_artifact_hashes_match": true,
+        "internal_source_pins_match": true,
+        "private_library_readback_byte_identical": true
+      }
+    }
+  },
+  "non_claims": [
+    "not independent notarization",
+    "not WORM storage",
+    "not evidence replacement",
+    "not a new runtime result",
+    "not a successful Phase 5E packet"
+  ]
+}
