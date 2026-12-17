@@ -1,0 +1,9 @@
+# Explicit opt-in only; compose without this file still uses the full image.
+services:
+  backend:
+    image: veritas-os:cpu-local
+    build:
+      dockerfile: Dockerfile.cpu
+      target: runtime
+    environment:
+      VERITAS_CAP_MEMORY_SENTENCE_TRANSFORMERS: "${VERITAS_CAP_MEMORY_SENTENCE_TRANSFORMERS-0}"
