@@ -617,6 +617,9 @@ def verify_witness_ledger(
             notes.append(_make_note("witness", -1, "mirror_remote_verification_skipped"))
 
     for index, entry in enumerate(entries):
+        # All errors appended in this iteration belong to this witness row.
+        # Counting the list before/after avoids rescanning prior failures.
+        errors_before_entry = len(errors)
         payload_hash = sha256_of_canonical_json(entry.get("decision_payload", {}))
         if payload_hash != entry.get("payload_hash"):
             errors.append(_make_error("witness", index, "payload_hash_mismatch"))
@@ -678,7 +681,7 @@ def verify_witness_ledger(
         if "full_payload_hash" not in entry:
             notes.append(_make_note("witness", index, "legacy_missing_full_payload_hash"))
 
-        if not any(err.index == index and err.ledger == "witness" for err in errors):
+        if len(errors) == errors_before_entry:
             valid_entries += 1
 
         prev_hash = _entry_chain_hash(entry)
