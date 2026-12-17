@@ -17,9 +17,11 @@ ml_refusal="cpu-ml-refusal-$suffix"
 key_refusal="cpu-key-refusal-$suffix"
 bind_refusal="cpu-bind-refusal-$suffix"
 loopback_api="cpu-loopback-$suffix"
+capture_without="cpu-capture-without-$suffix"
+capture_with="cpu-capture-with-$suffix"
 scratch="$(mktemp -d)"
 cleanup() {
-  docker rm -f "$api" "$pg" "$redis" "$tests" "$ml_refusal" "$key_refusal" "$bind_refusal" "$loopback_api" >/dev/null 2>&1 || true
+  docker rm -f "$api" "$pg" "$redis" "$tests" "$ml_refusal" "$key_refusal" "$bind_refusal" "$loopback_api" "$capture_without" "$capture_with" >/dev/null 2>&1 || true
   docker network rm "$network" >/dev/null 2>&1 || true
   rm -rf "$scratch"
 }
@@ -82,8 +84,20 @@ docker run --rm -i --network none --entrypoint python "$image" - < scripts/ci/in
 vector="docs/en/architecture/test-vectors/decision-to-bind-handoff-v1/vector-01.json"
 vector_hash="$(sha256sum "$vector" | cut -d' ' -f1)"
 test "$(docker run --rm --network none --entrypoint python "$test_image" -c 'import hashlib,sys; from pathlib import Path; print(hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest())' "$vector")" = "$vector_hash"
-docker run --rm --network none --entrypoint python "$image" -c 'from pathlib import Path; assert not Path("/app/docs").exists()'
-printf '{"vector_sha256":"%s","runtime_docs_absent":true,"result":"PASS"}\n' "$vector_hash" > "$reports/test-fixture-contract.json"
+docker run --rm --network none --entrypoint python "$image" -c 'from pathlib import Path; assert not Path("/app/docs").exists(); assert not Path("/app/examples").exists()'
+# Verify both files of the imported synthetic fixture against the exact checkout.
+for fixture in examples/external_bind_poc/__init__.py examples/external_bind_poc/poc.py; do
+  expected="$(sha256sum "$fixture" | cut -d' ' -f1)"
+  actual="$(docker run --rm --network none --entrypoint python "$test_image" -c 'import hashlib,sys; from pathlib import Path; print(hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest())' "$fixture")"
+  test "$expected" = "$actual"
+done
+python - "$vector_hash" > "$reports/test-fixture-contract.json" <<'PY'
+from hashlib import sha256
+import json, sys
+from pathlib import Path
+paths = ("examples/external_bind_poc/__init__.py", "examples/external_bind_poc/poc.py")
+print(json.dumps({"vector_sha256": sys.argv[1], "fixture_sha256": {path: sha256(Path(path).read_bytes()).hexdigest() for path in paths}, "runtime_docs_absent": True, "runtime_examples_absent": True, "result": "PASS"}))
+PY
 # Real process exits, not mocked startup checks. A timeout is not a refusal.
 rc=0
 timeout 60 docker run --rm --name "$ml_refusal" --network none "${common[@]}" -e VERITAS_ENCRYPTION_KEY \
@@ -103,6 +117,16 @@ test "$rc" -eq 78
 grep -q 'CPU_IMAGE_BIND_HOST_REFUSED' "$scratch/bind.log"
 printf '%s\n' '{"ml_requested_exit":78,"missing_encryption_key_exit":3,"invalid_bind_host_exit":78,"result":"PASS"}' > "$reports/startup-refusals.json"
 
+# Diagnose both live decision capture variants separately. Do not replace or
+# bypass the original 40 Bind tests even if these preflights fail.
+capture_rc=0
+timeout 200 docker run --rm --name "$capture_without" --network none --entrypoint python \
+  -e VERITAS_ENV=test -e VERITAS_POSTURE=dev -e OPENAI_API_KEY=CPU_CI_SYNTHETIC \
+  "$test_image" -m scripts.ci.verify_cpu_bind_capture without-human > "$reports/capture-without-human.json" || capture_rc=1
+timeout 200 docker run --rm --name "$capture_with" --network none --entrypoint python \
+  -e VERITAS_ENV=test -e VERITAS_POSTURE=dev -e OPENAI_API_KEY=CPU_CI_SYNTHETIC \
+  "$test_image" -m scripts.ci.verify_cpu_bind_capture with-human > "$reports/capture-with-human.json" || capture_rc=1
+
 # Run existing regression suites against the test layer derived from the CPU
 # runtime. No provider or external network. Test tools are not in runtime.
 rc=0
@@ -118,6 +142,7 @@ docker run --name "$tests" --network none --entrypoint python \
   veritas_os/tests/test_replay_http_nonce_window.py || rc=$?
 docker cp "$tests:/tmp/cpu-tests.xml" "$reports/cpu-tests.xml"
 test "$rc" -eq 0
+test "$capture_rc" -eq 0
 python - "$reports/cpu-tests.xml" <<'PY'
 from collections import Counter
 from xml.etree import ElementTree
@@ -135,14 +160,36 @@ required = {
     "test_cpu_entrypoint_explicit_network_preserves_lifespan",
     "test_real_decide_route_generates_strict_evidence",
     "test_proof_fails_without_encryption_material",
-    "test_four_parallel_consumers_have_one_winner",
-    "test_memory_store_is_not_production_default",
-    "test_lost_store_acknowledgement_never_releases_consumption",
     "test_http_read_exhaustion_does_not_consume_governance",
     "test_partition_store_outage_fails_closed_for_both_classes",
     "test_readiness_keeps_postgresql_failure_and_recovery_contract",
 }
 assert all(counts[name] == 1 for name in required), "missing or duplicate required proof"
+# The Bind module is parametrized with human approval required / not required.
+# Require every concrete case exactly once (not an unparameterized name).
+single = (
+    "test_consume_once_preserves_signed_proofs_and_rechecks_current_governance",
+    "test_four_parallel_consumers_have_one_winner",
+    "test_memory_store_is_not_production_default",
+    "test_lost_store_acknowledgement_never_releases_consumption",
+    "test_human_signature_trust_is_rechecked_at_consumption",
+    "test_store_cannot_self_assert_production_safety",
+    "test_valid_new_gate_cannot_replace_authorized_context",
+)
+parameterized = {
+    "test_changed_revocation_rejects_before_store": ("revoked", "stale", "unavailable"),
+    "test_current_risk_is_independent_and_fresh": ("negative", "missing", "drift", "issuance_review"),
+    "test_invalid_clock_or_context_never_consumes": ("backdated", "naive", "expired", "contract", "endpoint", "tampered"),
+}
+expected = {
+    f"{name}[{human}]" for human in ("False", "True") for name in single
+} | {
+    f"{name}[{human}-{mode}]" for human in ("False", "True")
+    for name, modes in parameterized.items() for mode in modes
+}
+actual = Counter(case.get("name") for case in cases if
+                 case.get("classname") == "veritas_os.tests.test_native_bind_authorization_consumption")
+assert len(expected) == 40 and actual == Counter(expected), "Bind case inventory mismatch"
 assert sum(name.startswith("test_cpu_image_refuses_enabled_or_invalid_capability[") for name in counts) == 6
 assert sum(name.startswith("test_cpu_entrypoint_refuses_invalid_bind_host[") for name in counts) == 8
 assert sum(name.startswith("test_encryption_key_failure_aborts_api_startup_before_resources[") for name in counts) == 10
