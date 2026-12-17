@@ -72,11 +72,15 @@ jobs:
               "startup-refusals.json", "cpu-tests.xml", "http-healthy.json",
               "compose-contract.json", "pip-audit-cpu.json",
               "test-fixture-contract.json", "network-contract.json",
+              "capture-without-human.json", "capture-with-human.json",
               "http-postgres-down.json", "http-postgres-restored.json",
               "http-redis-down.json", "http-redis-restored.json",
               "source.commit", "trivy-critical.json",
           }
           assert {p.name for p in root.iterdir()} == expected
+          for mode in ("without-human", "with-human"):
+              capture = json.loads((root / f"capture-{mode}.json").read_text())
+              assert capture == {"mode": mode, "result": "PASS", "pipeline_ok": True, "controlled_infrastructure_observed": True}
           cases = list(ElementTree.parse(root / "cpu-tests.xml").iter("testcase"))
           assert cases and all(case.find(tag) is None for case in cases for tag in ("failure", "error", "skipped"))
           report = {
