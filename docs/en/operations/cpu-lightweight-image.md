@@ -14,7 +14,8 @@ docker compose -f docker-compose.yml -f docker-compose.cpu.yml up --build
 
 Configure the existing Compose secrets, PostgreSQL URL and API key before
 launch. The CPU override changes only the backend image selection, build
-target and disabled model-backed embedding flag. It does not change published
+target, disabled model-backed embedding flag, and the explicit container-network
+listener. It does not change published
 ports, healthchecks, volumes, service dependencies, or the existing
 authentication, encryption, storage and execution authority configuration.
 
@@ -33,7 +34,16 @@ Model-backed sentence embeddings are unavailable. The CPU image requires
 `VERITAS_CAP_MEMORY_SENTENCE_TRANSFORMERS=0` (or another explicit recognized
 false value); an enabled or invalid flag exits before Uvicorn starts.
 The entrypoint runs the unchanged application lifespan with a fixed
-Uvicorn command and rejects custom CMD arguments. Container administrators
+Uvicorn command and rejects custom CMD arguments. Standalone startup defaults
+to IPv4 loopback (127.0.0.1). The opt-in Compose override explicitly sets
+VERITAS_CPU_BIND_HOST=0.0.0.0 for service-to-service communication while
+retaining the base Compose loopback-only host port. Only these two IPv4
+addresses are accepted; invalid, IPv6 and other addresses are refused.
+A standalone container bound only to its loopback cannot be reached through
+Docker port publication. For a local host-facing standalone deployment,
+explicitly choose the container-network listener and publish only
+127.0.0.1:8000:8000; do not publish on all host interfaces. The listener
+setting does not itself enforce host firewall or Docker network membership. Container administrators
 can explicitly replace an entrypoint; this is not a sandbox against them.
 The existing default non-model memory path is used, not a new embedding
 implementation. Switching a persisted vector index between embedding
@@ -51,8 +61,12 @@ required imports, forbidden ML/GPU/test distributions and pip consistency.
 It verifies the rendered Compose override against the base configuration,
 and runs existing Decide controlled-transcript, encryption startup, Bind
 single-use, authentication/rate-limit and health disclosure regressions
-against the derived test image. Neither test tools nor the test image are
-published.
+against the derived test image. Documentation test vectors are copied only
+into that descendant, with the source vector SHA-256 checked and the runtime
+docs directory required absent. Neither test tools nor the test image are
+published. The gate checks actual peer refusal for default loopback binding
+and peer access for explicit container-network binding on an internal network
+without host port publication.
 
 Real runtime containers are exercised on an internal Docker network with
 fresh synthetic PostgreSQL and Redis instances, no host port publication,
