@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from veritas_os.api import cpu_image_entrypoint as entrypoint
 from veritas_os.api.cpu_image_entrypoint import validate_cpu_image_capabilities
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -65,3 +66,35 @@ def test_cpu_image_accepts_explicit_disabled_capability(value):
 def test_cpu_image_refuses_enabled_or_invalid_capability(value):
     with pytest.raises(ValueError, match="CPU_IMAGE_CAPABILITY_REFUSED"):
         validate_cpu_image_capabilities({FLAG: value})
+
+
+def test_cpu_compose_override_changes_only_image_selection_and_capability():
+    import yaml
+
+    override = yaml.safe_load((ROOT / "docker-compose.cpu.yml").read_text(encoding="utf-8"))
+    assert override == {"services": {"backend": {
+        "image": "veritas-os:cpu-local",
+        "build": {"dockerfile": "Dockerfile.cpu", "target": "runtime"},
+        "environment": {FLAG: "${VERITAS_CAP_MEMORY_SENTENCE_TRANSFORMERS-0}"},
+    }}}
+
+
+def test_cpu_entrypoint_refuses_custom_command_before_launch(monkeypatch):
+    monkeypatch.setenv(FLAG, "0")
+    monkeypatch.setattr(entrypoint.sys, "argv", ["entrypoint", "--lifespan", "off"])
+    def forbidden(*args):
+        pytest.fail("startup reached after custom command")
+    monkeypatch.setattr(entrypoint.os, "execv", forbidden)
+    assert entrypoint.main() == 78
+
+
+def test_cpu_entrypoint_preserves_default_lifespan_launch(monkeypatch):
+    monkeypatch.setenv(FLAG, "0")
+    monkeypatch.setattr(entrypoint.sys, "argv", ["entrypoint"])
+    calls = []
+    monkeypatch.setattr(entrypoint.os, "execv", lambda executable, args: calls.append((executable, args)))
+    entrypoint.main()
+    assert calls == [(entrypoint.sys.executable, [
+        entrypoint.sys.executable, "-m", "uvicorn", "veritas_os.api.server:app",
+        "--host", "0.0.0.0", "--port", "8000",
+    ])]
