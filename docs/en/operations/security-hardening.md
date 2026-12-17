@@ -248,8 +248,16 @@ public probes, SSE and WebSocket routes retain their existing controls.
 In particular emergency halt is not made dependent on these quotas.
 No new Bind execution endpoint or execution permission is introduced.
 
-The rate counter key is a versioned class namespace plus SHA-256 of the
-normalized API key; raw keys are not used in the new HTTP counter names.
+The rate counter key is a versioned class namespace plus PBKDF2-HMAC-SHA256
+of the normalized API key (600,000 iterations, 32-byte output, fixed public
+domain salt, v2). This is a deterministic quota identifier, not a password
+verifier or a keyed confidentiality guarantee. The KDF slows offline guessing
+compared with plain SHA-256; strong random API keys remain necessary.
+Raw keys are not persisted in the new HTTP counter names. A process-local
+128-entry LRU cache retains recently used normalized keys and their derived
+digests in memory to amortize the KDF cost; it is not an authorization cache,
+is not persisted, and never bypasses fresh authentication. Cache misses incur
+KDF work; performance under high key-cardinality churn is not guaranteed.
 Memory-mode partition capacity is reserved independently (2,500 live key
 entries per class by default); new keys exceeding that capacity are denied,
 not admitted by evicting another live quota. Legacy internal direct-helper
