@@ -1,0 +1,110 @@
+{
+  "format_version": "veritas-cage-evidence-baseline-transition/v1",
+  "transition_id": "CAGE-PHASE5E-TRANSITION-20261216-V1",
+  "status": "PROPOSED_BLOCKED_PENDING_TRUST_ROOTS_AND_DUAL_APPROVAL",
+  "candidate_git_blob": "4e4851a65abcb43e02531579a411a1cab16c9cb2",
+  "legacy_manifest_git_blob": "f6e63a3d0ac48f2b054ba60e49240f2abb071ed5",
+  "legacy_custody_git_blob": "94d5d4a6e6817aa016fe743352d2029f6fc4b2e0",
+  "validation_pr_head": "e44277984da602a09630d12dd3ef2b47a3d0d2f9",
+  "validation_merge_sha": "2dbfd3600273dcbfa9c08f993805a547e01696bb",
+  "original_5a_missing": true,
+  "legacy_gate_satisfied": false,
+  "approval_policy": {
+    "scope": "TECHNICAL_REVIEW_BASELINE_ONLY",
+    "required_roles": [
+      "VERITAS_MAINTAINER",
+      "CAGE_TECHNICAL_REVIEWER"
+    ],
+    "trust_roots_enrolled": false,
+    "veritas_public_key": null,
+    "cage_public_key": null,
+    "approval_records": [],
+    "approved": false
+  },
+  "artifacts": {
+    "verification": {
+      "filename": "CAGE-Rebaseline-Verification-16969290912.zip",
+      "artifact_id": 16969290912,
+      "name": "cage-rebaseline-verification-2dbfd3600273dcbfa9c08f993805a547e01696bb",
+      "digest": "sha256:ed003c042c476150dc0cc41bdcf70695932053ca642ae71bc672495669e6678c",
+      "size_in_bytes": 2168,
+      "workflow_run": {
+        "id": 49730867562,
+        "repository_id": 1097218297,
+        "head_repository_id": 1097218297,
+        "head_branch": "codex/cage-phase5-evidence-custody",
+        "head_sha": "e44277984da602a09630d12dd3ef2b47a3d0d2f9"
+      },
+      "created_at": "2026-12-16T06:08:33Z",
+      "expires_at": "2027-03-16T05:59:07Z",
+      "expired": false,
+      "verified_private_copies": [
+        "library",
+        "drive"
+      ],
+      "library_byte_readback_verified": true,
+      "drive_sha256_metadata_verified": true
+    },
+    "counterexamples": {
+      "filename": "CAGE-Rebaseline-Counterexamples-16969505342.zip",
+      "artifact_id": 16969505342,
+      "name": "cage-rebaseline-counterexamples-2dbfd3600273dcbfa9c08f993805a547e01696bb",
+      "digest": "sha256:d174f7f86fca9c9f7db3b84b182bcbdceee861952273b3e33e667661b6638333",
+      "size_in_bytes": 1228,
+      "workflow_run": {
+        "id": 49730867562,
+        "repository_id": 1097218297,
+        "head_repository_id": 1097218297,
+        "head_branch": "codex/cage-phase5-evidence-custody",
+        "head_sha": "e44277984da602a09630d12dd3ef2b47a3d0d2f9"
+      },
+      "created_at": "2026-12-16T06:10:07Z",
+      "expires_at": "2027-03-16T05:59:07Z",
+      "expired": false,
+      "verified_private_copies": [
+        "library",
+        "drive"
+      ],
+      "library_byte_readback_verified": true,
+      "drive_sha256_metadata_verified": true
+    },
+    "supplemental_reproduction": {
+      "filename": "CAGE-Phase-5A-REPRODUCED-16969550159.zip",
+      "artifact_id": 16969550159,
+      "name": "cage-phase5a-REPRODUCED-49730867473-1",
+      "digest": "sha256:49224ff6039573ea0ff92d67d22ed8476d9a7566064f9b74a4cd349abde9c861",
+      "size_in_bytes": 3384,
+      "workflow_run": {
+        "id": 49730867473,
+        "repository_id": 1097218297,
+        "head_repository_id": 1097218297,
+        "head_branch": "codex/cage-phase5-evidence-custody",
+        "head_sha": "e44277984da602a09630d12dd3ef2b47a3d0d2f9"
+      },
+      "created_at": "2026-12-16T06:10:25Z",
+      "expires_at": "2027-03-16T05:59:07Z",
+      "expired": false,
+      "verified_private_copies": [
+        "library",
+        "drive"
+      ],
+      "library_byte_readback_verified": true,
+      "drive_sha256_metadata_verified": true
+    }
+  },
+  "nonclaims": {
+    "phase5e_review_ready": false,
+    "execution_authority": false,
+    "production_readiness": false,
+    "endorsement": false,
+    "current_live_metadata_verified": false,
+    "immutable_storage": false
+  },
+  "observed_on": "2026-12-16",
+  "retention_policy": {
+    "private_copies_required": 2,
+    "periodic_readback_days": 30,
+    "expiry_review_days": 30,
+    "independent_notarization": false
+  }
+}
