@@ -154,6 +154,9 @@ wait_redis() {
 }
 wait_pg
 wait_redis
+# Initialize the fresh synthetic database using the actual runtime image.
+docker run --rm --network "$network" -e VERITAS_DATABASE_URL --entrypoint python "$image" \
+  -c 'from veritas_os.storage.migrations import main; main()'
 docker run -d --name "$api" --network "$network" "${common[@]}" \
   -e VERITAS_ENCRYPTION_KEY -e VERITAS_DATABASE_URL \
   -e VERITAS_MEMORY_BACKEND=postgresql -e VERITAS_TRUSTLOG_BACKEND=postgresql \
