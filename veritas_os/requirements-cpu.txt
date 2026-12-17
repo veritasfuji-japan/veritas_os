@@ -12,7 +12,7 @@ openai==1.53.0
 httpx==0.28.1
 requests==2.34.2
 certifi==2026.10.19
-idna==3.15
+idna==3.22
 numpy==1.26.4
 matplotlib==3.9.2
 pillow==13.0.0
@@ -32,3 +32,8 @@ psycopg[binary]==3.2.9
 psycopg-pool==3.2.6
 alembic==1.18.4
 redis==5.2.1
+# CPU-only security pins: prevent resolver fallback to vulnerable 2.3.0.
+# httpx2 v2.12.0 requires idna>=3.18 and matching httpcore2.
+# PYSEC-2026-3849, -3848, -3846, -3844; see CPU image operations guide.
+httpx2==2.12.0
+httpcore2==2.12.0

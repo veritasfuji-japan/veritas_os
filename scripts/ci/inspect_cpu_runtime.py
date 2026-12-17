@@ -41,6 +41,7 @@ def main():
     required_imports = (
         "fastapi", "uvicorn", "numpy", "cryptography", "psycopg",
         "psycopg_pool", "alembic", "redis", "httpx", "prometheus_client",
+        "anthropic", "tokenizers", "huggingface_hub", "httpx2", "httpcore2", "idna",
     )
     for name in required_imports:
         importlib.import_module(name)

@@ -33,7 +33,14 @@ def test_cpu_profile_retains_all_non_ml_runtime_pins():
     cpu = _pins(ROOT / "veritas_os/requirements-cpu.txt")
     assert EXCLUDED <= set(full)
     expected = {name: pin for name, pin in full.items() if name not in EXCLUDED}
-    expected["redis"] = "5.2.1"
+    # The only CPU-specific overrides/additions are explicit security pins
+    # and the existing Redis client. The full profile remains unchanged.
+    expected.update({
+        "redis": "5.2.1",
+        "idna": "3.22",
+        "httpx2": "2.12.0",
+        "httpcore2": "2.12.0",
+    })
     assert cpu == expected
     for name in ("cryptography", "psycopg[binary]", "psycopg-pool", "alembic",
                  "starlette", "certifi", "idna", "h11", "redis"):

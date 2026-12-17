@@ -40,6 +40,36 @@ jobs:
           set -euo pipefail
           python -m pip install pip-audit==2.8.0
           pip-audit -r veritas_os/requirements-cpu.txt --desc --format json --output cpu-image-reports/pip-audit-cpu.json
+      - name: Audit exact installed CPU image distributions
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, re
+          from pathlib import Path
+          root = Path("cpu-image-reports")
+          inventory = json.loads((root / "package-inventory.json").read_text())["installed_distributions"]
+          assert inventory and all(
+              re.fullmatch(r"[a-z0-9][a-z0-9-]*", name)
+              and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.+!_-]*", version)
+              for name, version in inventory.items()
+          )
+          (root / "installed-cpu-pins.txt").write_text(
+              "".join(f"{name}=={version}\n" for name, version in sorted(inventory.items()))
+          )
+          PY
+          # Audit the actual Python 3.11 image closure, not a second resolution
+          # under the host Python 3.12 interpreter. No dependency is excluded.
+          pip-audit --no-deps --disable-pip -r cpu-image-reports/installed-cpu-pins.txt --desc --format json --output cpu-image-reports/pip-audit-installed-cpu.json
+          python - <<'PY'
+          import json, re
+          from pathlib import Path
+          root = Path("cpu-image-reports")
+          inventory = json.loads((root / "package-inventory.json").read_text())["installed_distributions"]
+          rows = json.loads((root / "pip-audit-installed-cpu.json").read_text())["dependencies"]
+          assert all("skip_reason" not in row and row.get("vulns") == [] for row in rows)
+          observed = {re.sub(r"[-_.]+", "-", row["name"].lower()): row["version"] for row in rows}
+          assert len(observed) == len(rows) and observed == inventory, "incomplete installed audit"
+          PY
       - name: Scan the verified CPU runtime for fixable critical vulnerabilities
         uses: aquasecurity/trivy-action@0.35.0
         with:
@@ -71,6 +101,7 @@ jobs:
               "runtime-image.json", "test-image.json", "pip-check.txt", "package-inventory.json",
               "startup-refusals.json", "cpu-tests.xml", "http-healthy.json",
               "compose-contract.json", "pip-audit-cpu.json",
+              "installed-cpu-pins.txt", "pip-audit-installed-cpu.json",
               "test-fixture-contract.json", "network-contract.json",
               "capture-without-human.json", "capture-with-human.json",
               "http-postgres-down.json", "http-postgres-restored.json",

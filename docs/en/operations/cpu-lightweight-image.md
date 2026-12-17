@@ -24,11 +24,31 @@ authentication, encryption, storage and execution authority configuration.
 `veritas_os/requirements-cpu.txt` preserves the exact pins of the full
 manifest except scikit-learn, sentence-transformers, transformers, and the
 four development packages (pytest, pytest-asyncio, pytest-cov, mypy).
-It adds the Redis client pin used by the existing real Redis CI tests.
+It adds the Redis client pin used by the existing real Redis CI tests and
+applies the CPU-only security overrides below (the full manifest remains
+unchanged).
 PyTorch and CUDA distributions are not deliberately installed; the
 actual installed dependency closure is inspected to reject unexpected
 ML/GPU packages. NumPy, report tooling, LLM clients, signing/encryption,
 PostgreSQL, Redis, and observability dependencies remain present.
+
+### CPU-specific dependency security pins
+
+The CPU audit at run 49978377541 (artifact 17083100322, SHA-256
+7682850aa187db0d13368ebfbfdab77361662585db92f1dc6a1918710927d01d)
+reported PYSEC-2026-3849, PYSEC-2026-3848, PYSEC-2026-3846 in httpx2
+2.3.0 and PYSEC-2026-3844 in httpcore2 2.3.0. The actual image inventory
+contained those versions. The Anthropic SDK pulls them through tokenizers
+and huggingface-hub. The resolver had backtracked to old releases.
+
+The CPU profile now pins httpx2 and httpcore2 to 2.12.0 and idna to 3.22.
+The upstream v2.12.0 manifest requires matching httpcore2 and idna>=3.18;
+httpcore2 requires h11>=0.16 (the existing pin satisfies that). See
+https://github.com/pydantic/httpx2/tree/v2.12.0/src for the release
+manifests. No existing LLM client or core runtime dependency is removed.
+These are proposed compatible pins until the actual build, pip check,
+imports, regressions and audits pass. This change does not remediate or
+make claims about the separately maintained full image.
 
 Model-backed sentence embeddings are unavailable. The CPU image requires
 `VERITAS_CAP_MEMORY_SENTENCE_TRANSFORMERS=0` (or another explicit recognized
@@ -82,8 +102,13 @@ fresh synthetic PostgreSQL and Redis instances, no host port publication,
 no live provider traffic, and temporary credentials. The gate requires
 successful startup and authenticated health diagnostics, refuses missing
 encryption material and requested ML capabilities, checks PostgreSQL and
-Redis outage refusal and recovery, runs a CPU-profile dependency audit,
-and scans the same runtime image for fixable critical vulnerabilities.
+Redis outage refusal and recovery, runs the unchanged blocking CPU-profile
+dependency audit and additionally audits the exact installed distribution
+inventory from the actual Python 3.11 runtime. The exact inventory audit
+rejects missing, duplicate, skipped or vulnerable packages; it cannot
+silently substitute a second host-side dependency resolution. The same
+runtime image is scanned for fixable critical vulnerabilities with the
+existing Trivy settings.
 Evidence includes source/image identity, size, package inventory, JUnit,
 startup refusals, HTTP probe results and SHA-256 hashes of the reports.
 
