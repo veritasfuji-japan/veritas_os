@@ -63,7 +63,16 @@ and runs existing Decide controlled-transcript, encryption startup, Bind
 single-use, authentication/rate-limit and health disclosure regressions
 against the derived test image. Documentation test vectors are copied only
 into that descendant, with the source vector SHA-256 checked and the runtime
-docs directory required absent. Neither test tools nor the test image are
+docs directory required absent. The existing synthetic external-bind fixture
+package is copied only into the test descendant; both package files are
+hash-checked against the checkout and the runtime examples directory must be
+absent. Both human-approval variants of the live decision capture are exercised
+in fresh isolated containers before the original Bind test suite. Failure
+reports expose only the stage, exception type and bounded traceback frame
+locations (and missing module name when applicable), not exception messages,
+raw application output, credentials or decision contents. The gate requires
+all 40 concrete parameterized Bind cases exactly once, with no failures,
+errors or skips. Neither test tools nor the test image are
 published. The gate checks actual peer refusal for default loopback binding
 and peer access for explicit container-network binding on an internal network
 without host port publication.
