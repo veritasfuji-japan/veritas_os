@@ -70,6 +70,8 @@ COPY --chown=appuser:appuser tests/ ./tests/
 COPY --chown=appuser:appuser artifacts/ ./artifacts/
 # Bind and governance test fixtures are source documentation, not runtime assets.
 COPY --chown=appuser:appuser docs/ ./docs/
+# The live decision capture helper imports this existing synthetic fixture.
+COPY --chown=appuser:appuser examples/external_bind_poc/ ./examples/external_bind_poc/
 USER appuser
 
 # Keep default target production runtime, not the test layer.
