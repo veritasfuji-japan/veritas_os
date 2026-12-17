@@ -1,0 +1,138 @@
+name: CPU Lightweight Image Evidence
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cpu-runtime-evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      DOCKER_BUILDKIT: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build runtime and derived test image from exact checkout
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -p cpu-image-reports
+          docker build --pull --platform linux/amd64 -f Dockerfile.cpu --target runtime \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "veritas-cpu-ci:$GITHUB_SHA" .
+          docker build --platform linux/amd64 -f Dockerfile.cpu --target cpu-evidence-tests \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "veritas-cpu-tests:$GITHUB_SHA" .
+      - name: Verify image and exercise isolated runtime boundaries
+        run: |
+          bash scripts/ci/verify_cpu_image.sh "veritas-cpu-ci:$GITHUB_SHA" "veritas-cpu-tests:$GITHUB_SHA" cpu-image-reports
+      - name: Audit CPU dependency profile including Redis
+        run: |
+          set -euo pipefail
+          python -m pip install pip-audit==2.8.0
+          pip-audit -r veritas_os/requirements-cpu.txt --desc --format json --output cpu-image-reports/pip-audit-cpu.json
+      - name: Audit exact installed CPU image distributions
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, re
+          from pathlib import Path
+          root = Path("cpu-image-reports")
+          inventory = json.loads((root / "package-inventory.json").read_text())["installed_distributions"]
+          assert inventory and all(
+              re.fullmatch(r"[a-z0-9][a-z0-9-]*", name)
+              and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.+!_-]*", version)
+              for name, version in inventory.items()
+          )
+          (root / "installed-cpu-pins.txt").write_text(
+              "".join(f"{name}=={version}\n" for name, version in sorted(inventory.items()))
+          )
+          PY
+          # Audit the actual Python 3.11 image closure, not a second resolution
+          # under the host Python 3.12 interpreter. No dependency is excluded.
+          pip-audit --no-deps --disable-pip -r cpu-image-reports/installed-cpu-pins.txt --desc --format json --output cpu-image-reports/pip-audit-installed-cpu.json
+          python - <<'PY'
+          import json, re
+          from pathlib import Path
+          root = Path("cpu-image-reports")
+          inventory = json.loads((root / "package-inventory.json").read_text())["installed_distributions"]
+          rows = json.loads((root / "pip-audit-installed-cpu.json").read_text())["dependencies"]
+          assert all("skip_reason" not in row and row.get("vulns") == [] for row in rows)
+          observed = {re.sub(r"[-_.]+", "-", row["name"].lower()): row["version"] for row in rows}
+          assert len(observed) == len(rows) and observed == inventory, "incomplete installed audit"
+          PY
+      - name: Scan the verified CPU runtime for fixable critical vulnerabilities
+        uses: aquasecurity/trivy-action@0.35.0
+        with:
+          image-ref: veritas-cpu-ci:${{ github.sha }}
+          scanners: vuln
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          format: json
+          output: cpu-image-reports/trivy-critical.json
+      - name: Confirm evidence and scanned image identity
+        run: |
+          set -euo pipefail
+          test "$(cat cpu-image-reports/source.commit)" = "$GITHUB_SHA"
+          python - <<'PY'
+          import json, os, subprocess
+          from pathlib import Path
+          from xml.etree import ElementTree
+          from hashlib import sha256
+          root = Path("cpu-image-reports")
+          image = json.loads((root / "runtime-image.json").read_text())
+          tag = "veritas-cpu-ci:" + os.environ["GITHUB_SHA"]
+          assert subprocess.check_output(["docker", "image", "inspect", "--format", "{{.Id}}", tag], text=True).strip() == image["id"]
+          scan = json.loads((root / "trivy-critical.json").read_text())
+          assert scan["ArtifactName"] == tag
+          assert scan.get("Metadata", {}).get("ImageID") == image["id"]
+          assert not any(result.get("Vulnerabilities") for result in scan.get("Results", []))
+          expected = {
+              "runtime-image.json", "test-image.json", "pip-check.txt", "package-inventory.json",
+              "startup-refusals.json", "cpu-tests.xml", "http-healthy.json",
+              "compose-contract.json", "pip-audit-cpu.json",
+              "installed-cpu-pins.txt", "pip-audit-installed-cpu.json",
+              "test-fixture-contract.json", "network-contract.json",
+              "capture-without-human.json", "capture-with-human.json",
+              "http-postgres-down.json", "http-postgres-restored.json",
+              "http-redis-down.json", "http-redis-restored.json",
+              "source.commit", "trivy-critical.json",
+          }
+          assert {p.name for p in root.iterdir()} == expected
+          for mode in ("without-human", "with-human"):
+              capture = json.loads((root / f"capture-{mode}.json").read_text())
+              assert capture == {"mode": mode, "result": "PASS", "pipeline_ok": True, "controlled_infrastructure_observed": True}
+          cases = list(ElementTree.parse(root / "cpu-tests.xml").iter("testcase"))
+          assert cases and all(case.find(tag) is None for case in cases for tag in ("failure", "error", "skipped"))
+          report = {
+              "format_version": "veritas-cpu-image-evidence/v1",
+              "source_sha": os.environ["GITHUB_SHA"],
+              "image_id": image["id"],
+              "image_size_bytes": image["size_bytes"],
+              "size_limit_bytes": 3 * 1024**3,
+              "test_cases": len(cases),
+              "result": "PASS",
+              "scope": "linux/amd64; local isolated development profile; controlled model transcript; no external effects",
+              "full_image_comparison_measured": False,
+              "production_readiness_proven": False,
+              "evidence_sha256": {name: sha256((root / name).read_bytes()).hexdigest() for name in sorted(expected)},
+          }
+          (root / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
+          PY
+      - name: Preserve source-bound image evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cpu-image-evidence-${{ github.sha }}
+          path: cpu-image-reports/
+          if-no-files-found: error
