@@ -170,6 +170,18 @@ jobs:
           name: cage-transition-rehearsal-${{ github.sha }}
           path: transition-rehearsal-reports/
           if-no-files-found: error
+      - name: Observe all pinned live metadata independently (no fallback)
+        if: ${{ always() && !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -m scripts.governance.observe_cage_phase5_live_availability
+      - name: Upload metadata-only availability observation
+        if: ${{ always() && !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: cage-live-availability-${{ github.sha }}
+          path: live-availability-reports/observation.json
+          if-no-files-found: error
       - name: Remove temporary archive copies
         if: always()
         run: rm -rf private-candidate-archives
