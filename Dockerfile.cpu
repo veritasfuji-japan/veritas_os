@@ -54,7 +54,7 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
 
 STOPSIGNAL SIGTERM
 ENTRYPOINT ["python", "-m", "veritas_os.api.cpu_image_entrypoint"]
-CMD ["python", "-m", "uvicorn", "veritas_os.api.server:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD []
 
 # Separate CI-only layer. Runtime image never contains these added test tools.
 FROM cpu-runtime AS cpu-evidence-tests
@@ -62,7 +62,8 @@ USER root
 RUN python -m pip install --no-cache-dir --target /test-deps \
     "pytest==9.0.3" "pytest-asyncio==1.3.0"
 ENV PYTHONPATH=/app/deps:/test-deps
-COPY --chown=appuser:appuser pyproject.toml Dockerfile Dockerfile.cpu docker-compose.yml ./
+COPY --chown=appuser:appuser pyproject.toml Dockerfile Dockerfile.cpu docker-compose.yml docker-compose.cpu.yml ./
+RUN mkdir -p /app/runtime && chown appuser:appuser /app/runtime
 COPY --chown=appuser:appuser scripts/ ./scripts/
 COPY --chown=appuser:appuser policies/ ./policies/
 COPY --chown=appuser:appuser tests/ ./tests/
