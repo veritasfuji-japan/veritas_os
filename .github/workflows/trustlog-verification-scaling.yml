@@ -1,0 +1,100 @@
+name: TrustLog Verification Scaling Evidence
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'veritas_os/audit/trustlog_verify.py'
+      - 'veritas_os/tests/test_trustlog_verification_scaling.py'
+      - 'scripts/benchmarks/trustlog_verification_scaling.py'
+      - '.github/workflows/trustlog-verification-scaling.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verification-scaling:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pytest==9.0.3 cryptography==50.0.0
+      - name: Counterexamples and actual verifier benchmark
+        env:
+          BASELINE: d5ce385de6cdae367d0ed669796d9caa475937fd
+          VERITAS_RUNTIME_NAMESPACE: test
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -p reports
+          python -m pytest --noconftest -q veritas_os/tests/test_trustlog_verification_scaling.py --junitxml=reports/scaling-tests.xml
+          python - <<'PY'
+          from xml.etree import ElementTree
+          cases = list(ElementTree.parse("reports/scaling-tests.xml").iter("testcase"))
+          assert len(cases) == len({(c.get("classname"), c.get("name")) for c in cases}) == 13
+          assert all(c.find(t) is None for c in cases for t in ("failure", "error", "skipped"))
+          PY
+          candidate="$PWD"
+          temporary="$(mktemp -d)"
+          trap 'git worktree remove --force "$temporary/base" || true; rm -rf "$temporary"' EXIT
+          git worktree add --detach "$temporary/base" "$BASELINE"
+          test "$(git -C "$temporary/base" rev-parse HEAD)" = "$BASELINE"
+          script="$candidate/scripts/benchmarks/trustlog_verification_scaling.py"
+          export PYTHONPATH="$candidate"
+          python "$script" --fixture "$temporary/fixture.json" --generate
+          (
+            cd "$temporary/base"
+            PYTHONPATH="$PWD" python "$script" --fixture "$temporary/fixture.json" --output "$candidate/reports/baseline.json" --source-commit "$BASELINE"
+          )
+          python "$script" --fixture "$temporary/fixture.json" --output reports/candidate.json --source-commit "$GITHUB_SHA"
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          import hashlib
+          import os
+          import subprocess
+          root = Path("reports")
+          base = json.loads((root / "baseline.json").read_text())
+          candidate = json.loads((root / "candidate.json").read_text())
+          path = "veritas_os/audit/trustlog_verify.py"
+          for report, expected in ((base, os.environ["BASELINE"]), (candidate, os.environ["GITHUB_SHA"])):
+              assert report["source_commit"] == expected
+              original = subprocess.check_output(["git", "show", f"{expected}:{path}"])
+              assert report["verifier_sha256"] == hashlib.sha256(original).hexdigest()
+          assert base["fixture_sha256"] == candidate["fixture_sha256"]
+          assert base["python"] == candidate["python"]
+          assert len(base["measurements"]) == len(candidate["measurements"]) == 6
+          comparison = []
+          for old, new in zip(base["measurements"], candidate["measurements"], strict=True):
+              for k in ("scenario", "entries", "signature_calls_per_run", "report_sha256"):
+                  assert old[k] == new[k], k
+              comparison.append({
+                  "scenario": new["scenario"], "entries": new["entries"],
+                  "report_sha256": new["report_sha256"],
+                  "baseline_median_seconds": old["median_seconds"],
+                  "candidate_median_seconds": new["median_seconds"],
+                  "observed_speed_ratio": old["median_seconds"] / new["median_seconds"],
+              })
+          assert {(x["scenario"], x["entries"]) for x in comparison} == {
+              (s, n) for s in ("valid", "invalid") for n in (256, 1024, 4096)
+          }
+          (root / "comparison.json").write_text(json.dumps({
+              "baseline_commit": base["source_commit"],
+              "candidate_commit": candidate["source_commit"],
+              "all_reports_identical": True,
+              "timing_threshold_enforced": False,
+              "comparisons": comparison,
+          }, indent=2) + "\n")
+          PY
+          git rev-parse HEAD > reports/source.commit
+      - uses: actions/upload-artifact@v4
+        with:
+          name: trustlog-verification-scaling-${{ github.sha }}
+          path: reports/
+          if-no-files-found: error
