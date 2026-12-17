@@ -16,7 +16,8 @@ concurrency:
 
 jobs:
   auth-real-redis:
-    runs-on: ubuntu-latest
+    # Keep the APT/Redis test environment on the reviewed Ubuntu LTS family.
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
       VERITAS_REQUIRE_REAL_REDIS_TESTS: "1"
@@ -31,6 +32,10 @@ jobs:
           cache-dependency-path: pyproject.toml
       - name: Install isolated-test dependencies
         run: |
+          set -euo pipefail
+          . /etc/os-release
+          test "$ID" = ubuntu
+          test "$VERSION_ID" = 24.04
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends redis-server
           python -m pip install ".[dev,signing]" "redis==5.2.1"
@@ -59,6 +64,8 @@ jobs:
           report = {
               "tested_sha": sha,
               "tests": len(cases),
+              "runner_os_release": Path("/etc/os-release").read_text(encoding="utf-8"),
+              "redis_server_package": subprocess.check_output(["dpkg-query", "-W", "redis-server"], text=True).strip(),
               "redis_server": subprocess.check_output(["redis-server", "--version"], text=True).strip(),
               "redis_client": redis.__version__,
               "scope": "local Unix socket; separate processes; ASGI HTTP authentication with stubbed replay callback",
