@@ -395,6 +395,9 @@ jobs:
           cases = list(ElementTree.parse("test-reports/rate-partition.xml").iter("testcase"))
           expected = {
               "test_actual_metered_route_inventory_is_complete_and_disjoint",
+              "test_inventory_detector_refuses_route_and_dependency_drift",
+              "test_partition_key_derivation_is_expensive_stable_and_domain_separated",
+              "test_partition_kdf_cache_is_bounded_and_reuses_normalized_key",
               "test_http_read_exhaustion_does_not_consume_governance",
               "test_http_governance_exhaustion_does_not_consume_read",
               "test_authentication_and_role_checks_are_not_bypassed",
