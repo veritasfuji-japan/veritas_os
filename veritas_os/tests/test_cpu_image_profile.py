@@ -56,7 +56,10 @@ def test_cpu_image_does_not_replace_default_full_image():
         assert fragment in runtime
     assert "/test-deps" not in runtime
     assert "COPY --chown=appuser:appuser docs/" not in runtime
-    assert "COPY --chown=appuser:appuser docs/ ./docs/" in cpu.split("FROM cpu-runtime AS cpu-evidence-tests", 1)[1]
+    test_layer = cpu.split("FROM cpu-runtime AS cpu-evidence-tests", 1)[1]
+    assert "COPY --chown=appuser:appuser docs/ ./docs/" in test_layer
+    assert "examples/external_bind_poc/" not in runtime
+    assert "COPY --chown=appuser:appuser examples/external_bind_poc/ ./examples/external_bind_poc/" in test_layer
     assert "dockerfile: Dockerfile\n" in (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
 
 
