@@ -6,4 +6,6 @@ services:
       dockerfile: Dockerfile.cpu
       target: runtime
     environment:
+      # Explicit container-network listener; host publication remains loopback-only.
+      VERITAS_CPU_BIND_HOST: "0.0.0.0"
       VERITAS_CAP_MEMORY_SENTENCE_TRANSFORMERS: "${VERITAS_CAP_MEMORY_SENTENCE_TRANSFORMERS-0}"
