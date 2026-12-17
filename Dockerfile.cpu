@@ -1,0 +1,73 @@
+# CPU runtime profile. The default full Dockerfile and Compose are unchanged.
+# OS and Python hardening intentionally mirror the full image.
+FROM python:3.11.12-slim AS builder
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+WORKDIR /build
+
+# pip 26.2.2 also updates its vendored certifi trust bundle.
+COPY ./veritas_os/requirements-cpu.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir --upgrade "pip==26.2.2" "setuptools>=78.1.1" "wheel>=0.46.2" \
+    && pip install --no-cache-dir --target /build/deps -r /tmp/requirements.txt
+
+# ============================================================
+# Stage 2: runtime — ランタイムに必要なファイルのみをコピー
+# ============================================================
+FROM python:3.11.12-slim AS cpu-runtime
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    VERITAS_CAP_MEMORY_SENTENCE_TRANSFORMERS=0 \
+    PYTHONPATH=/app/deps \
+    PATH="/app/deps/bin:${PATH}"
+
+WORKDIR /app
+
+# セキュリティパッチ適用（ベースイメージの既知CVE修正）
+# Update pip's vendored certifi as well as the app-level dependency.
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && apt-get install -y --no-install-recommends \
+        libgnutls30=3.7.9-2+deb12u7 \
+        perl-base=5.36.0-7+deb12u4 \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir --upgrade "pip==26.2.2" "setuptools>=78.1.1" "wheel>=0.46.2"
+
+# ビルドステージからインストール済みパッケージのみコピー（ビルドツール類を除外）
+COPY --from=builder /build/deps /app/deps
+RUN python -m pip check
+
+# アプリケーションコードのみコピー（docs・tests・.git を除外）
+RUN adduser --disabled-password --gecos "" appuser \
+    && chown appuser:appuser /app
+COPY --chown=appuser:appuser veritas_os/ ./veritas_os/
+COPY --chown=appuser:appuser packages/ ./packages/
+USER appuser
+
+EXPOSE 8000
+
+# ★ M-4 修正: ヘルスチェック追加
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD python -c "from http.client import HTTPConnection; c = HTTPConnection('localhost', 8000, timeout=3); c.request('GET', '/health'); exit(0 if c.getresponse().status == 200 else 1)" || exit 1
+
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["python", "-m", "veritas_os.api.cpu_image_entrypoint"]
+CMD ["python", "-m", "uvicorn", "veritas_os.api.server:app", "--host", "0.0.0.0", "--port", "8000"]
+
+# Separate CI-only layer. Runtime image never contains these added test tools.
+FROM cpu-runtime AS cpu-evidence-tests
+USER root
+RUN python -m pip install --no-cache-dir --target /test-deps \
+    "pytest==9.0.3" "pytest-asyncio==1.3.0"
+ENV PYTHONPATH=/app/deps:/test-deps
+COPY --chown=appuser:appuser pyproject.toml ./
+COPY --chown=appuser:appuser scripts/ ./scripts/
+COPY --chown=appuser:appuser policies/ ./policies/
+COPY --chown=appuser:appuser tests/ ./tests/
+COPY --chown=appuser:appuser artifacts/ ./artifacts/
+USER appuser
+
+# Keep default target production runtime, not the test layer.
+FROM cpu-runtime AS runtime
