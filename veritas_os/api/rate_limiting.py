@@ -7,6 +7,7 @@ import logging
 import os
 import threading
 import time
+from functools import lru_cache
 from typing import Dict, Optional, Tuple
 
 from fastapi import Header, HTTPException, Request
@@ -37,7 +38,10 @@ _RATE_BUCKET_MAX = 5000
 # combined quota. Each bucket retains the existing first-use fixed window.
 _RATE_READ_LIMIT = 20
 _RATE_GOVERNANCE_LIMIT = _RATE_LIMIT - _RATE_READ_LIMIT
-_PARTITION_PREFIX = "http-partition-v1:"
+_PARTITION_PREFIX = "http-partition-v2:"
+_PARTITION_KDF_SALT = b"veritas:http-rate-partition:v2"
+_PARTITION_KDF_ITERATIONS = 600_000
+_PARTITION_KDF_CACHE_MAX = 128
 _READ_ROUTES = frozenset({
     ("POST", "/v1/memory/search"),
     ("POST", "/v1/memory/get"),
@@ -111,10 +115,25 @@ def partition_for_route(method: str, route_path: str) -> str:
     raise ValueError("Unclassified rate-limited route")
 
 
+@lru_cache(maxsize=_PARTITION_KDF_CACHE_MAX)
+def _partition_key_digest(normalized_api_key: str) -> str:
+    """Deterministic, domain-separated KDF for distributed quota identifiers.
+
+    This is not a password verifier. The public salt ensures consistent
+    identifiers across workers; it is not a secret. A bounded process-local
+    cache amortizes KDF cost for authenticated keys. Cache entries are never
+    persisted or used to authorize requests.
+    """
+    return hashlib.pbkdf2_hmac(
+        "sha256", normalized_api_key.encode("utf-8"), _PARTITION_KDF_SALT,
+        _PARTITION_KDF_ITERATIONS, dklen=32,
+    ).hex()
+
+
 def partition_rate_key(api_key: str, partition: str) -> str:
     if partition not in ("read", "governance"):
         raise ValueError("Unknown rate partition")
-    digest = hashlib.sha256(api_key.strip().encode("utf-8")).hexdigest()
+    digest = _partition_key_digest(api_key.strip())
     return f"{_PARTITION_PREFIX}{partition}:{digest}"
 
 
