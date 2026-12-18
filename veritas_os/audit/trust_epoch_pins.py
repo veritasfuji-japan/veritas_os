@@ -95,37 +95,16 @@ def _decode(raw: bytes, anchor: TrustEpochAnchor) -> tuple[dict[str, Any], Histo
     return p, pin
 
 
-def verify_current_trust_epoch(
-    records: tuple[bytes, ...],
-    *,
-    anchor: TrustEpochAnchor,
-    custody_scope: CustodyScope,
-    expected_history_pin: HistoryPin,
-    witness_public_key: bytes,
-    clock_policy: SignedClockPolicy,
-    earliest_utc: int,
-    latest_utc: int,
-    max_epoch_age_seconds: int,
-    max_clock_uncertainty_seconds: int,
-) -> dict[str, Any]:
-    """Verify bounded history and exact current profile against external pins.
+def _validate_pinned_epoch_history(
+    records: tuple[bytes, ...], anchor: TrustEpochAnchor,
+) -> tuple[dict[str, Any], HistoryPin]:
+    """Authenticate exact history, including terminal revoked records.
 
-    Epoch records, genesis/current pins and time are independently supplied.
-    The result is an audit summary; it cannot activate a key or update pins.
+    No current-time, role-configuration or activation verdict is implied.
     """
     if (
         type(anchor) is not TrustEpochAnchor or type(records) is not tuple
         or len(records) != anchor.expected_epoch
-        or type(custody_scope) is not CustodyScope
-        or custody_scope.deployment_id != anchor.deployment_id
-        or custody_scope.ledger_id != anchor.ledger_id
-        or type(expected_history_pin) is not HistoryPin or expected_history_pin.sequence == 0
-        or type(witness_public_key) is not bytes or len(witness_public_key) != 32
-        or type(clock_policy) is not SignedClockPolicy
-        or not _number(earliest_utc) or not _number(latest_utc)
-        or not _number(max_epoch_age_seconds, 1)
-        or not _number(max_clock_uncertainty_seconds)
-        or not 0 <= latest_utc - earliest_utc <= max_clock_uncertainty_seconds
     ):
         raise TrustEpochError("trust_epoch_configuration_invalid")
     if any(type(raw) is not bytes or not 0 < len(raw) <= MAX_RECORD_BYTES for raw in records):
@@ -178,6 +157,43 @@ def verify_current_trust_epoch(
         previous, previous_pin, previous_digest = p, pin, sha256_hex(raw)
 
     assert previous is not None and previous_pin is not None
+    return previous, previous_pin
+
+
+def verify_current_trust_epoch(
+    records: tuple[bytes, ...],
+    *,
+    anchor: TrustEpochAnchor,
+    custody_scope: CustodyScope,
+    expected_history_pin: HistoryPin,
+    witness_public_key: bytes,
+    clock_policy: SignedClockPolicy,
+    earliest_utc: int,
+    latest_utc: int,
+    max_epoch_age_seconds: int,
+    max_clock_uncertainty_seconds: int,
+) -> dict[str, Any]:
+    """Verify bounded history and exact current profile against external pins.
+
+    Epoch records, genesis/current pins and time are independently supplied.
+    The result is an audit summary; it cannot activate a key or update pins.
+    """
+    if (
+        type(anchor) is not TrustEpochAnchor or type(records) is not tuple
+        or len(records) != anchor.expected_epoch
+        or type(custody_scope) is not CustodyScope
+        or custody_scope.deployment_id != anchor.deployment_id
+        or custody_scope.ledger_id != anchor.ledger_id
+        or type(expected_history_pin) is not HistoryPin or expected_history_pin.sequence == 0
+        or type(witness_public_key) is not bytes or len(witness_public_key) != 32
+        or type(clock_policy) is not SignedClockPolicy
+        or not _number(earliest_utc) or not _number(latest_utc)
+        or not _number(max_epoch_age_seconds, 1)
+        or not _number(max_clock_uncertainty_seconds)
+        or not 0 <= latest_utc - earliest_utc <= max_clock_uncertainty_seconds
+    ):
+        raise TrustEpochError("trust_epoch_configuration_invalid")
+    previous, previous_pin = _validate_pinned_epoch_history(records, anchor)
     if previous["operation"] == "REVOKE":
         raise TrustEpochError("trust_epoch_revoked")
     if (
