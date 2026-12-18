@@ -12,6 +12,10 @@ from pathlib import Path
 from time import monotonic_ns
 from typing import Any
 
+from veritas_os.audit.authenticated_epoch_observation import (
+    EpochStatusSource,
+    observe_authenticated_epoch,
+)
 from veritas_os.audit.composed_snapshot_verification import (
     verify_composed_observed_snapshot,
 )
@@ -28,6 +32,7 @@ from veritas_os.audit.operational_epoch_observation import (
     read_observed_epoch_records,
 )
 from veritas_os.audit.trust_epoch_pins import verify_current_trust_epoch
+from veritas_os.audit.signed_epoch_status import EpochStatusObservation
 from veritas_os.audit.signed_clock_observation import (
     SignedClockPolicy,
     make_clock_interval_observer,
@@ -36,6 +41,7 @@ from veritas_os.security.hash import sha256_hex
 
 PROFILE = "trustlog-operational-pinned-snapshot-v1"
 EPOCH_PROFILE = "trustlog-operational-epoch-bound-snapshot-v1"
+STATUS_PROFILE = "trustlog-operational-authenticated-status-v1"
 _MIRROR_ENV = (
     "VERITAS_TRUSTLOG_VERIFY_MIRROR_REMOTE",
     "VERITAS_TRUSTLOG_VERIFY_MIRROR_S3_STRICT",
@@ -73,6 +79,7 @@ def verify_operational_snapshot(
     https_timeout_seconds: float = 5.0,
     s3_client: Any = None,
     epoch_context: OperationalEpochContext | None = None,
+    status_source: EpochStatusSource | None = None,
 ) -> dict[str, Any]:
     """Check the same externally pinned receipt across three sources twice.
 
@@ -82,6 +89,8 @@ def verify_operational_snapshot(
     the expected pin. The provider must honor the signed clock contract.
     The explicit epoch context selects a distinct, stronger reference profile;
     legacy callers remain on PROFILE and do not receive epoch verification.
+    An explicit status source requires the epoch context and selects a third
+    profile. Failed status observations never fall back to another profile.
     """
     paths = (snapshot_path, witness_json_path, history_path)
     if (
@@ -112,6 +121,15 @@ def verify_operational_snapshot(
     ):
         raise OperationalVerificationError("operational_epoch_configuration_invalid")
 
+    if status_source is not None and (
+        type(status_source) is not EpochStatusSource or epoch_context is None
+        or status_source.policy.public_key in {
+            epoch_context.anchor.root_public_key, custody_scope.public_key,
+            trusted_witness_key, clock_policy.public_key,
+        }
+    ):
+        raise OperationalVerificationError("operational_status_configuration_invalid")
+
     started = monotonic_ns()
     mirror_config = _mirror_configuration()
 
@@ -141,6 +159,7 @@ def verify_operational_snapshot(
     )
     observations: list[HeadObservation] = []
     epoch_observations: list[tuple[bytes, ...]] = []
+    status_observations: list[EpochStatusObservation] = []
 
     def observe() -> HeadObservation:
         check_operation()
@@ -159,10 +178,15 @@ def verify_operational_snapshot(
             raise OperationalVerificationError("history_https_receipt_mismatch")
         # Read both separately retained signed histories at each of the
         # existing start/end boundaries, not from a cached verdict.
-        epoch_records = (
-            read_observed_epoch_records(epoch_context)
-            if epoch_context is not None else None
-        )
+        assertion = None
+        if status_source is not None:
+            assert epoch_context is not None
+            epoch_records, assertion = observe_authenticated_epoch(epoch_context, status_source)
+        else:
+            epoch_records = (
+                read_observed_epoch_records(epoch_context)
+                if epoch_context is not None else None
+            )
         elapsed = monotonic_ns() - before_https
         if elapsed < 0:
             raise OperationalVerificationError("observation_elapsed_negative")
@@ -190,6 +214,8 @@ def verify_operational_snapshot(
             if epoch_observations and epoch_records != epoch_observations[0]:
                 raise OperationalVerificationError("observed_epoch_changed")
             epoch_observations.append(epoch_records)
+        if assertion is not None:
+            status_observations.append(assertion)
         check_operation()
         observed = replace(remote, latest_utc=upper)
         observations.append(observed)
@@ -209,11 +235,19 @@ def verify_operational_snapshot(
         raise OperationalVerificationError("two_observations_required")
     if epoch_context is not None and len(epoch_observations) != 2:
         raise OperationalVerificationError("two_epoch_observations_required")
+    if status_source is not None and (
+        len(status_observations) != 2
+        or status_observations[0].assertion_sha256 == status_observations[1].assertion_sha256
+    ):
+        raise OperationalVerificationError("two_fresh_status_observations_required")
     elapsed = check_operation()
     # Return only selected status and evidence identities, not nested reports,
     # raw clock artifacts, plaintext, credentials or environment values.
     report = {
-        "profile": EPOCH_PROFILE if epoch_context is not None else PROFILE,
+        "profile": (
+            STATUS_PROFILE if status_source is not None
+            else EPOCH_PROFILE if epoch_context is not None else PROFILE
+        ),
         "bounded_snapshot_checks_ok": result["bounded_snapshot_checks_ok"],
         "full_chain_ok": result["full_chain_ok"],
         "witness_chain_ok": result["witness_chain_ok"],
@@ -255,5 +289,14 @@ def verify_operational_snapshot(
             "epoch_current_at_observed_intervals": True,
             "live_revocation_verified": False,
             "runtime_activation": False,
+        })
+    if status_source is not None:
+        report.update({
+            "status_policy_sha256": status_source.policy.identity(),
+            "status_assertion_sha256": [item.assertion_sha256 for item in status_observations],
+            "fresh_active_status_assertions_matched_twice": True,
+            "status_provider_assertion_authenticated": True,
+            "continuous_validity_verified": False,
+            "remote_service_status_enforcement_verified": False,
         })
     return report
