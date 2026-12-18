@@ -12,7 +12,13 @@ import socket
 import ssl
 from time import monotonic_ns
 
+from veritas_os.audit.authenticated_epoch_observation import (
+    EpochStatusSource,
+    observe_authenticated_epoch,
+)
 from veritas_os.audit.durable_head_history import CustodyScope, HistoryPin, read_pinned_head
+from veritas_os.audit.operational_epoch_observation import OperationalEpochContext
+from veritas_os.audit.trust_epoch_pins import verify_current_trust_epoch
 from veritas_os.audit.freshness_bound_snapshot import _number, _require_current, _verify_head
 from veritas_os.audit.https_pinned_head_observer import HEAD_PATH
 from veritas_os.audit.signed_clock_observation import (
@@ -63,12 +69,17 @@ def open_loopback_custody_service(
     max_request_elapsed_ms: int = 5000,
     max_observations: int = 2,
     port: int = 0,
+    epoch_context: OperationalEpochContext | None = None,
+    status_source: EpochStatusSource | None = None,
+    trusted_witness_key: bytes | None = None,
 ) -> Iterator[HTTPServer]:
     """Open a serial TLS server on IPv4 loopback with a fixed external pin.
 
     Caller owns serving and shutdown; the context closes the listening
     socket. Use only in a controlled, short-lived rehearsal. TLS private
     key is supplied by the operator, never generated or stored here.
+    The optional authenticated-status configuration is all-or-nothing.
+    Each eligible request must freshly satisfy it; no legacy fallback.
     """
     if (
         not isinstance(history_path, Path) or not history_path.is_absolute()
@@ -87,6 +98,20 @@ def open_loopback_custody_service(
         or not _number(port, 0, 65535)
     ):
         raise CustodyServiceError("custody_service_configuration_invalid")
+
+    if any(item is not None for item in (epoch_context, status_source, trusted_witness_key)):
+        if (
+            type(epoch_context) is not OperationalEpochContext
+            or type(status_source) is not EpochStatusSource
+            or type(trusted_witness_key) is not bytes or len(trusted_witness_key) != 32
+            or epoch_context.anchor.deployment_id != scope.deployment_id
+            or epoch_context.anchor.ledger_id != scope.ledger_id
+            or len({scope.public_key, trusted_witness_key, clock_policy.public_key,
+                    epoch_context.anchor.root_public_key, status_source.policy.public_key}) != 5
+            or len({history_path, cert_path, tls_key_path,
+                    epoch_context.source_path, epoch_context.retained_path}) != 5
+        ):
+            raise CustodyServiceError("custody_status_configuration_invalid")
 
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -117,15 +142,32 @@ def open_loopback_custody_service(
             expected_head_sha256=digest, expected_sequence=expected_head.sequence,
             deployment_id=scope.deployment_id, ledger_id=scope.ledger_id,
         )
+        records = None
+        if status_source is not None:
+            assert epoch_context is not None
+            records, _ = observe_authenticated_epoch(epoch_context, status_source)
         elapsed = monotonic_ns() - started
         if not 0 <= elapsed <= max_request_elapsed_ms * 1_000_000:
             raise CustodyServiceError("custody_service_elapsed_exceeded")
+        upper = latest + (elapsed + 999_999_999) // 1_000_000_000
         _require_current(
             payload, earliest_utc=earliest,
-            latest_utc=latest + (elapsed + 999_999_999) // 1_000_000_000,
+            latest_utc=upper,
             max_snapshot_age_seconds=max_snapshot_age_seconds,
             max_clock_uncertainty_seconds=max_clock_uncertainty_seconds,
         )
+        if status_source is not None:
+            assert epoch_context is not None and trusted_witness_key is not None
+            assert records is not None
+            verify_current_trust_epoch(
+                records, anchor=epoch_context.anchor, custody_scope=scope,
+                expected_history_pin=expected_head, witness_public_key=trusted_witness_key,
+                clock_policy=clock_policy, earliest_utc=earliest, latest_utc=upper,
+                max_epoch_age_seconds=epoch_context.max_epoch_age_seconds,
+                max_clock_uncertainty_seconds=max_clock_uncertainty_seconds,
+            )
+            if not 0 <= monotonic_ns() - started <= max_request_elapsed_ms * 1_000_000:
+                raise CustodyServiceError("custody_service_elapsed_exceeded")
         return receipt
 
     class Handler(BaseHTTPRequestHandler):
