@@ -101,6 +101,29 @@ def verify_observed_ledger_linkages(
     checks are not a defense against a privileged adversarial filesystem.
     The result concerns two observations, not atomicity or freshness at use.
     """
+    return _verify_observed_sources(
+        snapshot_path=snapshot_path, references_path=references_path,
+        observe_head=observe_head, trusted_public_key=trusted_public_key,
+        deployment_id=deployment_id, ledger_id=ledger_id,
+        max_snapshot_age_seconds=max_snapshot_age_seconds,
+        max_clock_uncertainty_seconds=max_clock_uncertainty_seconds,
+        verify_snapshot=verify_freshness_bound_linkages,
+    )
+
+
+def _verify_observed_sources(
+    *,
+    snapshot_path: Path,
+    references_path: Path,
+    observe_head: Callable[[], HeadObservation],
+    trusted_public_key: bytes,
+    deployment_id: str,
+    ledger_id: str,
+    max_snapshot_age_seconds: int,
+    max_clock_uncertainty_seconds: int,
+    verify_snapshot: Callable[..., dict[str, Any]],
+) -> dict[str, Any]:
+    """Internal orchestration; all verification precedes the final recheck."""
     scope = {
         "trusted_public_key": trusted_public_key,
         "deployment_id": deployment_id,
@@ -124,7 +147,7 @@ def verify_observed_ledger_linkages(
     if snapshot_id[:2] == references_id[:2]:
         raise SourceObservationError("source_identity_collision")
 
-    result = verify_freshness_bound_linkages(
+    result = verify_snapshot(
         receipt=first.receipt, encrypted_snapshot=snapshot,
         references_json=references, expected_head_sha256=first.head_sha256,
         expected_sequence=first.sequence, earliest_utc=first.earliest_utc,
