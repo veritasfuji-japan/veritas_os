@@ -195,7 +195,11 @@ def test_observer_cannot_replace_independent_head(case, at):
     args, _, _, seal = case
     first, final = seal()
     pin = args["expected_head_sha256"]
+    original_snapshot = args["snapshot_path"].read_bytes()
+    original_witness = args["witness_json_path"].read_bytes()
     old_first, old_final = seal(sequence=1)
+    args["snapshot_path"].write_bytes(original_snapshot)
+    args["witness_json_path"].write_bytes(original_witness)
     args["expected_head_sha256"], args["expected_sequence"] = pin, 2
     with pytest.raises(observed.SourceObservationError, match="head_observation_unavailable"):
         _run(args, old_first if at == "initial" else first, old_final if at == "final" else final)
