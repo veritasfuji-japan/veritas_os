@@ -8,6 +8,7 @@ import io
 import json
 import math
 import re
+from collections.abc import Callable
 from typing import Any
 
 from veritas_os.audit.artifact_linkage import (
@@ -88,6 +89,20 @@ def verify_pinned_ledger_linkages(
     currentness. Ambiguous locators and unsupported legacy references fail.
     No successful verdict is returned if any physical snapshot row is invalid.
     """
+    return _verify_pinned_ledger_linkages(
+        entries, encrypted_snapshot=encrypted_snapshot,
+        expected_snapshot_sha256=expected_snapshot_sha256,
+    )
+
+
+def _verify_pinned_ledger_linkages(
+    entries: list[dict[str, Any]],
+    *,
+    encrypted_snapshot: bytes,
+    expected_snapshot_sha256: str,
+    check_row: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Internal composition hook: check each decoded row before indexing it."""
     if type(encrypted_snapshot) is not bytes or not encrypted_snapshot:
         raise PinnedLedgerError("snapshot_invalid")
     if len(encrypted_snapshot) > MAX_SNAPSHOT_BYTES:
@@ -134,6 +149,8 @@ def verify_pinned_ledger_linkages(
             RecursionError,
         ) as exc:
             raise PinnedLedgerError("snapshot_row_invalid") from exc
+        if check_row is not None:
+            check_row(row)
         rows += 1
         for kind in ("sha256", "request_id"):
             value = row.get(kind)
