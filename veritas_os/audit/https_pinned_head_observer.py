@@ -12,6 +12,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from veritas_os.audit.custody_tls_access import CustodyClientIdentity
 from veritas_os.audit.freshness_bound_snapshot import (
     MAX_RECEIPT_BYTES,
     _digest,
@@ -51,6 +52,7 @@ class HttpsPinnedHeadObserver:
     max_snapshot_age_seconds: int
     max_clock_uncertainty_seconds: int
     timeout_seconds: float = 5.0
+    client_identity: CustodyClientIdentity | None = None
 
     def _validate(self) -> None:
         if (
@@ -68,6 +70,8 @@ class HttpsPinnedHeadObserver:
             or not _number(self.max_clock_uncertainty_seconds)
             or type(self.timeout_seconds) not in (int, float)
             or not 0.1 <= self.timeout_seconds <= 10
+            or (self.client_identity is not None
+                and type(self.client_identity) is not CustodyClientIdentity)
         ):
             raise HttpsHeadError("independent_https_configuration_required")
 
@@ -77,10 +81,15 @@ class HttpsPinnedHeadObserver:
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.hostname_checks_common_name = False
         context.load_verify_locations(cadata=self.ca_pem)
+        if self.client_identity is not None:
+            self.client_identity.configure(context)
         connection = http.client.HTTPSConnection(
             self.hostname, self.port, context=context, timeout=self.timeout_seconds,
         )
         try:
+            if self.client_identity is not None:
+                connection.connect()
+                self.client_identity.require_server(connection.sock)
             connection.request(
                 "GET", HEAD_PATH,
                 headers={
