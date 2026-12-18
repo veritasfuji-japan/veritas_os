@@ -7,16 +7,22 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from io import BytesIO
 from pathlib import Path
 import socket
 import ssl
-from time import monotonic_ns
+from time import monotonic, monotonic_ns
 
 from veritas_os.audit.authenticated_epoch_observation import (
     EpochStatusSource,
     observe_authenticated_epoch,
 )
 from veritas_os.audit.custody_tls_access import CustodyClientAccess
+from veritas_os.audit.custody_transport_deadline import (
+    ConnectionDeadline,
+    RequestHeadError,
+    read_request_head,
+)
 from veritas_os.audit.durable_head_history import CustodyScope, HistoryPin, read_pinned_head
 from veritas_os.audit.operational_epoch_observation import OperationalEpochContext
 from veritas_os.audit.trust_epoch_pins import verify_current_trust_epoch
@@ -41,16 +47,21 @@ class _LoopbackTLS(HTTPServer):
         self._tls = context
         self._timeout = timeout
         self._client_access = client_access
+        self.connection_deadline: ConnectionDeadline | None = None
         super().__init__(("127.0.0.1", port), handler)
 
     def get_request(self) -> tuple[socket.socket, tuple[str, int]]:
         raw, address = super().get_request()
         connection = None
+        deadline = ConnectionDeadline(monotonic(), self._timeout)
+        self.connection_deadline = deadline
         try:
-            raw.settimeout(self._timeout)
+            deadline.arm(raw)
             connection = self._tls.wrap_socket(raw, server_side=True)
+            deadline.remaining()
             if self._client_access is not None:
                 self._client_access.require_peer(connection)
+            deadline.remaining()
             return connection, address
         except (OSError, ValueError):
             if connection is not None:
@@ -83,6 +94,7 @@ def open_loopback_custody_service(
     status_source: EpochStatusSource | None = None,
     trusted_witness_key: bytes | None = None,
     client_access: CustodyClientAccess | None = None,
+    transport_timeout_ms: int = 10_000,
 ) -> Iterator[HTTPServer]:
     """Open a serial TLS server on IPv4 loopback with a fixed external pin.
 
@@ -93,6 +105,8 @@ def open_loopback_custody_service(
     Each eligible request must freshly satisfy it; no legacy fallback.
     Client access requires the authenticated-status configuration and
     checks the TLS peer before any HTTP request or observation budget.
+    An absolute accepted-connection deadline covers TLS and HTTP I/O;
+    trusted blocking callbacks are not forcibly cancelled.
     """
     if (
         not isinstance(history_path, Path) or not history_path.is_absolute()
@@ -107,6 +121,7 @@ def open_loopback_custody_service(
         or not _number(max_clock_uncertainty_seconds, 1)
         or clock_policy.max_interval_seconds > max_clock_uncertainty_seconds
         or not _number(max_request_elapsed_ms, 100, 10_000)
+        or not _number(transport_timeout_ms, 100, 30_000)
         or not _number(max_observations, 1, 16)
         or not _number(port, 0, 65535)
     ):
@@ -196,8 +211,52 @@ def open_loopback_custody_service(
         def log_message(self, _format: str, *args: object) -> None:
             pass
 
+        def _deadline(self) -> ConnectionDeadline:
+            assert isinstance(self.server, _LoopbackTLS)
+            deadline = self.server.connection_deadline
+            assert deadline is not None
+            return deadline
+
+        def handle_one_request(self) -> None:
+            # Do not use buffered socket readline: intermittent progress
+            # could otherwise renew its per-operation socket timeout.
+            self.requestline = ""
+            self.request_version = "HTTP/1.0"
+            self.command = None
+            deadline = self._deadline()
+            try:
+                head = read_request_head(self.connection, deadline)
+                if head is None:
+                    return
+                self.raw_requestline, headers = head
+                original = self.rfile
+                try:
+                    self.rfile = BytesIO(headers)
+                    if not self.parse_request():
+                        return
+                finally:
+                    self.rfile = original
+                deadline.remaining()
+                method = getattr(self, "do_" + self.command, None)
+                if method is None:
+                    self.send_error(501)
+                    return
+                method()
+            except RequestHeadError as exc:
+                try:
+                    self.send_error(exc.status)
+                except OSError:
+                    pass
+            except OSError:
+                # Includes deadline expiry, EOF and TLS transport errors.
+                pass
+            finally:
+                self.close_connection = True
+
         def _respond(self, status: int, body: bytes) -> None:
             self.close_connection = True
+            deadline = self._deadline()
+            deadline.arm(self.connection)
             self.send_response_only(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -205,6 +264,7 @@ def open_loopback_custody_service(
             self.send_header("Connection", "close")
             self.end_headers()
             if self.command != "HEAD":
+                deadline.arm(self.connection)
                 self.wfile.write(body)
 
         def send_error(self, code: int, message: str | None = None,
@@ -223,6 +283,7 @@ def open_loopback_custody_service(
             ):
                 self._respond(400, b'{"error":"request_rejected"}')
                 return
+            self._deadline().remaining()
             try:
                 receipt = acquire()
             except Exception:  # noqa: BLE001 -- fail closed without revealing internals
@@ -230,7 +291,7 @@ def open_loopback_custody_service(
                 return
             self._respond(200, receipt)
 
-    server = _LoopbackTLS(port, Handler, context, max_request_elapsed_ms / 1000, client_access)
+    server = _LoopbackTLS(port, Handler, context, transport_timeout_ms / 1000, client_access)
     try:
         yield server
     finally:
