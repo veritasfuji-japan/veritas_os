@@ -7,18 +7,30 @@ verified here.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 import hashlib
 import math
-from threading import Lock
+import secrets
+from threading import RLock
 import time
+import weakref
 from typing import Any, Callable, Protocol
 
 from veritas_os.security.hash import sha256_of_canonical_json
 
 EXTERNAL_CLOCK_VERIFICATION_SOURCE = "external_clock_provider_verifier"
 _MIN_NONCE_BYTES = 32
+_MAX_NONCE_BYTES = 4096
+_MAX_CHALLENGE_ID_BYTES = 256
+_MAX_LEGACY_CHALLENGES = 4096
+_MAX_MANAGED_CHALLENGES = 1024
+_MAX_LIVE_PROOFS = 4096
+_CHALLENGE_TTL_SECONDS = 60.0
+_MANAGED_PREFIX = "managed-clock-v1:"
+_MANAGED_SEQUENCE = 0
 
 
 @dataclass(frozen=True)
@@ -33,12 +45,18 @@ class ExternalClockChallenge:
 @dataclass
 class _ExternalClockChallengeState:
     challenge: ExternalClockChallenge
+    registered_monotonic: float
     consumed: bool = False
 
 
+# Legacy caller-chosen IDs retain their process-lifetime duplicate refusal.
+# Generated IDs use a disjoint namespace and are never issued twice.
 _REGISTERED_EXTERNAL_CLOCK_CHALLENGES: dict[str, _ExternalClockChallengeState] = {}
-_EXTERNAL_CLOCK_CHALLENGE_LOCK = Lock()
-_VERIFIED_EXTERNAL_CLOCK_REGISTRY: dict[int, str] = {}
+_MANAGED_EXTERNAL_CLOCK_CHALLENGES: dict[str, _ExternalClockChallengeState] = {}
+_EXTERNAL_CLOCK_CHALLENGE_LOCK = RLock()
+_VERIFIED_EXTERNAL_CLOCK_REGISTRY: dict[
+    int, tuple[weakref.ReferenceType[VerifiedExternalClockEvidence], str]
+] = {}
 
 
 @dataclass(frozen=True)
@@ -295,6 +313,92 @@ def _validate_verifier_binding(
         raise ValueError("external_clock_signature_identity_missing")
 
 
+def _registry_now() -> float:
+    """Resource lifetime clock, separate from injected evidence RTT samples."""
+    now = time.monotonic()
+    if not math.isfinite(now) or now < 0:
+        raise ValueError("external_clock_registry_monotonic_invalid")
+    return now
+
+
+def _expired(state: _ExternalClockChallengeState, now: float) -> bool:
+    return not 0 <= now - state.registered_monotonic < _CHALLENGE_TTL_SECONDS
+
+
+def _state_for(challenge: ExternalClockChallenge) -> _ExternalClockChallengeState:
+    """Called under lock; exact object identity and lifetime are required."""
+    registry = (
+        _MANAGED_EXTERNAL_CLOCK_CHALLENGES
+        if challenge.challenge_id.startswith(_MANAGED_PREFIX)
+        else _REGISTERED_EXTERNAL_CLOCK_CHALLENGES
+    )
+    state = registry.get(challenge.challenge_id)
+    if state is None or state.challenge is not challenge:
+        raise ValueError("external_clock_challenge_invalid")
+    if state.consumed:
+        raise ValueError("external_clock_challenge_replay")
+    if _expired(state, _registry_now()):
+        raise ValueError("external_clock_challenge_expired")
+    return state
+
+
+@contextmanager
+def managed_external_clock_challenge(
+    *, monotonic_now: Callable[[], float] = time.monotonic,
+) -> Iterator[tuple[ExternalClockChallenge, str]]:
+    """Allocate a fresh bounded challenge and release it on every exit.
+
+    Only the internal generator can enter this namespace. The monotonically
+    increasing sequence prevents reuse within a process even if RNG output
+    repeats; the random component and nonce separate process incarnations.
+    No caller-selected ID or nonce can be re-registered after cleanup.
+    """
+    global _MANAGED_SEQUENCE
+    nonce = secrets.token_hex(32)
+    started = float(monotonic_now())
+    if not math.isfinite(started) or started < 0:
+        raise ValueError("external_clock_challenge_monotonic_invalid")
+    with _EXTERNAL_CLOCK_CHALLENGE_LOCK:
+        now = _registry_now()
+        for key, state in tuple(_MANAGED_EXTERNAL_CLOCK_CHALLENGES.items()):
+            if _expired(state, now):
+                del _MANAGED_EXTERNAL_CLOCK_CHALLENGES[key]
+        if len(_MANAGED_EXTERNAL_CLOCK_CHALLENGES) >= _MAX_MANAGED_CHALLENGES:
+            raise ValueError("external_clock_managed_capacity_exceeded")
+        if _MANAGED_SEQUENCE >= 2**128 - 1:
+            raise ValueError("external_clock_managed_sequence_exhausted")
+        _MANAGED_SEQUENCE += 1
+        challenge_id = f"{_MANAGED_PREFIX}{_MANAGED_SEQUENCE:032x}:{secrets.token_hex(16)}"
+        challenge = ExternalClockChallenge(
+            challenge_id, hashlib.sha256(nonce.encode("ascii")).hexdigest(), started,
+        )
+        _MANAGED_EXTERNAL_CLOCK_CHALLENGES[challenge_id] = _ExternalClockChallengeState(
+            challenge, now,
+        )
+    try:
+        yield challenge, nonce
+    finally:
+        with _EXTERNAL_CLOCK_CHALLENGE_LOCK:
+            state = _MANAGED_EXTERNAL_CLOCK_CHALLENGES.get(challenge_id)
+            if state is not None and state.challenge is challenge:
+                del _MANAGED_EXTERNAL_CLOCK_CHALLENGES[challenge_id]
+
+
+def _register_proof(proof: VerifiedExternalClockEvidence, digest: str) -> None:
+    """Register a live object's exact identity; caller holds the registry lock."""
+    if len(_VERIFIED_EXTERNAL_CLOCK_REGISTRY) >= _MAX_LIVE_PROOFS:
+        raise ValueError("external_clock_proof_capacity_exceeded")
+    key = id(proof)
+
+    def release(reference: weakref.ReferenceType[VerifiedExternalClockEvidence]) -> None:
+        with _EXTERNAL_CLOCK_CHALLENGE_LOCK:
+            entry = _VERIFIED_EXTERNAL_CLOCK_REGISTRY.get(key)
+            if entry is not None and entry[0] is reference:
+                del _VERIFIED_EXTERNAL_CLOCK_REGISTRY[key]
+
+    _VERIFIED_EXTERNAL_CLOCK_REGISTRY[key] = (weakref.ref(proof, release), digest)
+
+
 def register_external_clock_challenge(
     challenge_id: str,
     nonce: str,
@@ -302,10 +406,19 @@ def register_external_clock_challenge(
     monotonic_now: Callable[[], float] = time.monotonic,
 ) -> ExternalClockChallenge:
     """Register a single-use challenge without relying on the local wall clock."""
-    if not challenge_id.strip():
+    if type(challenge_id) is not str or not challenge_id.strip():
         raise ValueError("external_clock_challenge_id_missing")
-    if len(nonce.encode("utf-8")) < _MIN_NONCE_BYTES:
+    if len(challenge_id) > _MAX_CHALLENGE_ID_BYTES or len(challenge_id.encode("utf-8")) > _MAX_CHALLENGE_ID_BYTES:
+        raise ValueError("external_clock_challenge_id_too_long")
+    if challenge_id.startswith(_MANAGED_PREFIX):
+        raise ValueError("external_clock_challenge_reserved_namespace")
+    if type(nonce) is not str or len(nonce) > _MAX_NONCE_BYTES:
+        raise ValueError("external_clock_challenge_nonce_invalid")
+    nonce_bytes = nonce.encode("utf-8")
+    if len(nonce_bytes) < _MIN_NONCE_BYTES:
         raise ValueError("external_clock_challenge_nonce_too_short")
+    if len(nonce_bytes) > _MAX_NONCE_BYTES:
+        raise ValueError("external_clock_challenge_nonce_invalid")
 
     started = float(monotonic_now())
     if not math.isfinite(started) or started < 0:
@@ -319,8 +432,10 @@ def register_external_clock_challenge(
     with _EXTERNAL_CLOCK_CHALLENGE_LOCK:
         if challenge_id in _REGISTERED_EXTERNAL_CLOCK_CHALLENGES:
             raise ValueError("external_clock_challenge_duplicate")
+        if len(_REGISTERED_EXTERNAL_CLOCK_CHALLENGES) >= _MAX_LEGACY_CHALLENGES:
+            raise ValueError("external_clock_legacy_capacity_exceeded")
         _REGISTERED_EXTERNAL_CLOCK_CHALLENGES[challenge_id] = (
-            _ExternalClockChallengeState(challenge=challenge)
+            _ExternalClockChallengeState(challenge, _registry_now())
         )
     return challenge
 
@@ -337,11 +452,7 @@ def verify_external_clock_artifact_to_evidence(
     _validate_policy(trust_policy)
 
     with _EXTERNAL_CLOCK_CHALLENGE_LOCK:
-        state = _REGISTERED_EXTERNAL_CLOCK_CHALLENGES.get(challenge.challenge_id)
-        if state is None or state.challenge is not challenge:
-            raise ValueError("external_clock_challenge_invalid")
-        if state.consumed:
-            raise ValueError("external_clock_challenge_replay")
+        _state_for(challenge)
 
     result = provider_verifier.verify(artifact)
     if not result.verified:
@@ -400,12 +511,11 @@ def verify_external_clock_artifact_to_evidence(
     )
 
     with _EXTERNAL_CLOCK_CHALLENGE_LOCK:
-        current = _REGISTERED_EXTERNAL_CLOCK_CHALLENGES.get(challenge.challenge_id)
-        if current is None or current.challenge is not challenge or current.consumed:
-            raise ValueError("external_clock_challenge_replay")
+        current = _state_for(challenge)
+        # Capacity failure does not mint an unregistered proof or consume
+        # the challenge. Successful registration and consumption are atomic.
+        _register_proof(proof, proof_hash)
         current.consumed = True
-
-    _VERIFIED_EXTERNAL_CLOCK_REGISTRY[id(proof)] = proof_hash
     return proof
 
 
@@ -422,10 +532,12 @@ def validate_verified_external_clock_evidence(
         return [str(exc)]
 
     expected_hash = sha256_of_canonical_json(proof.proof_hash_payload())
-    if (
-        proof.verification_proof_hash != expected_hash
-        or _VERIFIED_EXTERNAL_CLOCK_REGISTRY.get(id(proof)) != expected_hash
-    ):
+    with _EXTERNAL_CLOCK_CHALLENGE_LOCK:
+        entry = _VERIFIED_EXTERNAL_CLOCK_REGISTRY.get(id(proof))
+        registered = (
+            entry is not None and entry[0]() is proof and entry[1] == expected_hash
+        )
+    if proof.verification_proof_hash != expected_hash or not registered:
         failures.append("external_clock_verification_proof_invalid")
 
     if proof.evidence_hash != proof.evidence.deterministic_digest():
