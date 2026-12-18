@@ -22,11 +22,19 @@ the client certificate). No fallback or credential discovery. The
 operational client requires the existing status profile and selects
 trustlog-operational-authenticated-status-mtls-v1. Both observations
 must pass the transport checks plus all existing evidence checks.
-Report configured client identity use and matching server leaf pin;
-does not prove that the remote server required or authorized the
-client certificate, or performed its status checks. Legacy profiles
-remain available by explicit selection. No runtime activation or
-execution authority.
+Report client_certificate_configured=true and
+server_leaf_pin_matched_twice=true only for the configured profile.
+The certificate may not have been requested or presented during TLS.
+The profile name identifies requested local checks, not independently
+verified mutual authentication. Both mutual_tls_peer_enforcement_verified
+and remote_client_access_enforcement_verified remain false; the client
+cannot prove that the remote server requested, received, validated or
+authorized its certificate. remote_service_status_enforcement_verified
+also remains false. The ambiguous configured_client_certificate_used
+field is removed before merge. Bounded snapshot success does not imply
+remote mTLS enforcement; deployments requiring that enforcement must
+establish it separately. Legacy profiles remain available by explicit
+selection. No runtime activation or execution authority.
 
 Operator-managed CA, exact pins, private-key protection, trusted
 filesystem and certificate lifecycle are prerequisites. TLS validation
@@ -39,8 +47,11 @@ Unapproved clients can still consume handshake resources, not the
 evidence observation budget. No cloud or live provider needed.
 Next: bounded request parsing and transport deadlines.
 
-Dedicated CI expects 18 new cases and 408 retained cases (426 total).
+Dedicated CI expects 19 new cases and 408 retained cases (427 total).
 Real ephemeral CA/client certificates, approved client end-to-end,
 missing/unlisted/untrusted clients and header spoofing, exact server
 pin mismatch before GET, post-success revocation, profile refusal and
-configuration errors. CI pending.
+configuration errors. The additional status-only HTTPS service test
+first confirms that a connection without a client certificate succeeds,
+then verifies that a configured client still reports both remote mTLS
+and remote access enforcement as unverified. CI pending.

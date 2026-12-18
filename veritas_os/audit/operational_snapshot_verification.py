@@ -96,6 +96,8 @@ def verify_operational_snapshot(
     profile. Failed status observations never fall back to another profile.
     Explicit client identity requires the status profile, selects MTLS_PROFILE,
     and checks an exact server certificate pin before every GET.
+    The profile identifies configured checks, not proof that the peer
+    requested, received, or authorized the client certificate.
     """
     paths = (snapshot_path, witness_json_path, history_path)
     if (
@@ -315,7 +317,8 @@ def verify_operational_snapshot(
         })
     if client_identity is not None:
         report.update({
-            "configured_client_certificate_used": True,
+            "client_certificate_configured": True,
+            "mutual_tls_peer_enforcement_verified": False,
             "server_leaf_sha256": client_identity.server_leaf_sha256,
             "server_leaf_pin_matched_twice": True,
             "remote_client_access_enforcement_verified": False,

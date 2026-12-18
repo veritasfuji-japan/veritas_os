@@ -92,7 +92,9 @@ def test_full_authenticated_status_mtls_profile(profile, settings, status_case, 
     assert report["fresh_active_status_assertions_matched_twice"]
     assert report["server_leaf_pin_matched_twice"]
     assert report["server_leaf_sha256"] == approved.server_leaf_sha256
-    assert report["configured_client_certificate_used"]
+    assert report["client_certificate_configured"] is True
+    assert report["mutual_tls_peer_enforcement_verified"] is False
+    assert "configured_client_certificate_used" not in report
     assert not report["remote_client_access_enforcement_verified"]
     assert not report["execution_authority"]
     assert len(calls) == len(server_calls) == len(client_calls) == 2
@@ -196,3 +198,35 @@ def test_no_automatic_retry_without_client_identity(profile, settings, status_ca
                 "status_source": client_source,
             }))
         assert not calls and not client_calls
+
+
+def test_server_without_client_auth_does_not_prove_mutual_tls(
+    profile, settings, status_case, identities,
+):
+    args, receipt, _, _, clock_calls, _ = profile
+    context, source, _ = status_case
+    config, ca, server_calls = _server_args(profile, settings, status_case)
+    _, approved, _, _ = identities
+    client_source, client_calls = source()
+    # Deliberately use the status-only service: TLS authenticates the server,
+    # but the service neither requests nor authorizes a client certificate.
+    assert "client_access" not in config
+    with _running(config | {"max_observations": 3}) as port:
+        assert _request(port, ca, None) == (200, receipt)
+        report = op.verify_operational_snapshot(**(args | {
+            "port": port, "ca_pem": ca, "epoch_context": context,
+            "status_source": client_source, "client_identity": approved,
+        }))
+    assert report["profile"] == op.MTLS_PROFILE
+    assert report["bounded_snapshot_checks_ok"]
+    assert report["fresh_active_status_assertions_matched_twice"]
+    assert report["server_leaf_pin_matched_twice"]
+    assert report["server_leaf_sha256"] == approved.server_leaf_sha256
+    assert report["client_certificate_configured"] is True
+    assert report["mutual_tls_peer_enforcement_verified"] is False
+    assert report["remote_client_access_enforcement_verified"] is False
+    assert report["remote_service_status_enforcement_verified"] is False
+    assert "configured_client_certificate_used" not in report
+    assert report["execution_authority"] is False
+    assert len(server_calls) == 3
+    assert len(clock_calls) == len(client_calls) == 2
