@@ -23,6 +23,11 @@ from veritas_os.audit.durable_head_history import (
 from veritas_os.audit.freshness_bound_snapshot import _number, _require_current, _verify_head
 from veritas_os.audit.https_pinned_head_observer import HttpsPinnedHeadObserver
 from veritas_os.audit.observed_ledger_linkage import HeadObservation
+from veritas_os.audit.operational_epoch_observation import (
+    OperationalEpochContext,
+    read_observed_epoch_records,
+)
+from veritas_os.audit.trust_epoch_pins import verify_current_trust_epoch
 from veritas_os.audit.signed_clock_observation import (
     SignedClockPolicy,
     make_clock_interval_observer,
@@ -30,6 +35,7 @@ from veritas_os.audit.signed_clock_observation import (
 from veritas_os.security.hash import sha256_hex
 
 PROFILE = "trustlog-operational-pinned-snapshot-v1"
+EPOCH_PROFILE = "trustlog-operational-epoch-bound-snapshot-v1"
 _MIRROR_ENV = (
     "VERITAS_TRUSTLOG_VERIFY_MIRROR_REMOTE",
     "VERITAS_TRUSTLOG_VERIFY_MIRROR_S3_STRICT",
@@ -66,6 +72,7 @@ def verify_operational_snapshot(
     require_s3_metadata: bool,
     https_timeout_seconds: float = 5.0,
     s3_client: Any = None,
+    epoch_context: OperationalEpochContext | None = None,
 ) -> dict[str, Any]:
     """Check the same externally pinned receipt across three sources twice.
 
@@ -73,6 +80,8 @@ def verify_operational_snapshot(
     separately retained history is locally readable and independently
     administered by assumption. Neither it nor the HTTPS peer may supply
     the expected pin. The provider must honor the signed clock contract.
+    The explicit epoch context selects a distinct, stronger reference profile;
+    legacy callers remain on PROFILE and do not receive epoch verification.
     """
     paths = (snapshot_path, witness_json_path, history_path)
     if (
@@ -91,6 +100,17 @@ def verify_operational_snapshot(
         or type(require_s3_metadata) is not bool
     ):
         raise OperationalVerificationError("operational_configuration_invalid")
+
+    if epoch_context is not None and (
+        type(epoch_context) is not OperationalEpochContext
+        or epoch_context.anchor.deployment_id != custody_scope.deployment_id
+        or epoch_context.anchor.ledger_id != custody_scope.ledger_id
+        or epoch_context.anchor.root_public_key in {
+            custody_scope.public_key, trusted_witness_key, clock_policy.public_key,
+        }
+        or len(set((*paths, epoch_context.source_path, epoch_context.retained_path))) != 5
+    ):
+        raise OperationalVerificationError("operational_epoch_configuration_invalid")
 
     started = monotonic_ns()
     mirror_config = _mirror_configuration()
@@ -120,6 +140,7 @@ def verify_operational_snapshot(
         timeout_seconds=https_timeout_seconds,
     )
     observations: list[HeadObservation] = []
+    epoch_observations: list[tuple[bytes, ...]] = []
 
     def observe() -> HeadObservation:
         check_operation()
@@ -136,6 +157,12 @@ def verify_operational_snapshot(
         )
         if local != remote.receipt:
             raise OperationalVerificationError("history_https_receipt_mismatch")
+        # Read both separately retained signed histories at each of the
+        # existing start/end boundaries, not from a cached verdict.
+        epoch_records = (
+            read_observed_epoch_records(epoch_context)
+            if epoch_context is not None else None
+        )
         elapsed = monotonic_ns() - before_https
         if elapsed < 0:
             raise OperationalVerificationError("observation_elapsed_negative")
@@ -150,6 +177,19 @@ def verify_operational_snapshot(
             max_snapshot_age_seconds=max_snapshot_age_seconds,
             max_clock_uncertainty_seconds=max_clock_uncertainty_seconds,
         )
+        if epoch_context is not None:
+            assert epoch_records is not None
+            verify_current_trust_epoch(
+                epoch_records, anchor=epoch_context.anchor,
+                custody_scope=custody_scope, expected_history_pin=expected_pin,
+                witness_public_key=trusted_witness_key, clock_policy=clock_policy,
+                earliest_utc=remote.earliest_utc, latest_utc=upper,
+                max_epoch_age_seconds=epoch_context.max_epoch_age_seconds,
+                max_clock_uncertainty_seconds=max_clock_uncertainty_seconds,
+            )
+            if epoch_observations and epoch_records != epoch_observations[0]:
+                raise OperationalVerificationError("observed_epoch_changed")
+            epoch_observations.append(epoch_records)
         check_operation()
         observed = replace(remote, latest_utc=upper)
         observations.append(observed)
@@ -167,11 +207,13 @@ def verify_operational_snapshot(
     )
     if len(observations) != 2:
         raise OperationalVerificationError("two_observations_required")
+    if epoch_context is not None and len(epoch_observations) != 2:
+        raise OperationalVerificationError("two_epoch_observations_required")
     elapsed = check_operation()
     # Return only selected status and evidence identities, not nested reports,
     # raw clock artifacts, plaintext, credentials or environment values.
-    return {
-        "profile": PROFILE,
+    report = {
+        "profile": EPOCH_PROFILE if epoch_context is not None else PROFILE,
         "bounded_snapshot_checks_ok": result["bounded_snapshot_checks_ok"],
         "full_chain_ok": result["full_chain_ok"],
         "witness_chain_ok": result["witness_chain_ok"],
@@ -201,3 +243,17 @@ def verify_operational_snapshot(
         "mirror_content_verified": False,
         "execution_authority": False,
     }
+    if epoch_context is not None:
+        report.update({
+            "trust_epoch_pin": {
+                "epoch": epoch_context.anchor.expected_epoch,
+                "sha256": epoch_context.anchor.expected_sha256,
+                "genesis_sha256": epoch_context.anchor.genesis_sha256,
+                "root_key_sha256": sha256_hex(epoch_context.anchor.root_public_key),
+            },
+            "exact_epoch_histories_matched_twice": True,
+            "epoch_current_at_observed_intervals": True,
+            "live_revocation_verified": False,
+            "runtime_activation": False,
+        })
+    return report
