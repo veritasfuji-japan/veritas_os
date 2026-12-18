@@ -19,6 +19,7 @@ from veritas_os.audit.authenticated_epoch_observation import (
 from veritas_os.audit.composed_snapshot_verification import (
     verify_composed_observed_snapshot,
 )
+from veritas_os.audit.custody_tls_access import CustodyClientIdentity
 from veritas_os.audit.durable_head_history import (
     CustodyScope,
     HistoryPin,
@@ -42,6 +43,7 @@ from veritas_os.security.hash import sha256_hex
 PROFILE = "trustlog-operational-pinned-snapshot-v1"
 EPOCH_PROFILE = "trustlog-operational-epoch-bound-snapshot-v1"
 STATUS_PROFILE = "trustlog-operational-authenticated-status-v1"
+MTLS_PROFILE = "trustlog-operational-authenticated-status-mtls-v1"
 _MIRROR_ENV = (
     "VERITAS_TRUSTLOG_VERIFY_MIRROR_REMOTE",
     "VERITAS_TRUSTLOG_VERIFY_MIRROR_S3_STRICT",
@@ -80,6 +82,7 @@ def verify_operational_snapshot(
     s3_client: Any = None,
     epoch_context: OperationalEpochContext | None = None,
     status_source: EpochStatusSource | None = None,
+    client_identity: CustodyClientIdentity | None = None,
 ) -> dict[str, Any]:
     """Check the same externally pinned receipt across three sources twice.
 
@@ -91,6 +94,10 @@ def verify_operational_snapshot(
     legacy callers remain on PROFILE and do not receive epoch verification.
     An explicit status source requires the epoch context and selects a third
     profile. Failed status observations never fall back to another profile.
+    Explicit client identity requires the status profile, selects MTLS_PROFILE,
+    and checks an exact server certificate pin before every GET.
+    The profile identifies configured checks, not proof that the peer
+    requested, received, or authorized the client certificate.
     """
     paths = (snapshot_path, witness_json_path, history_path)
     if (
@@ -130,6 +137,13 @@ def verify_operational_snapshot(
     ):
         raise OperationalVerificationError("operational_status_configuration_invalid")
 
+    if client_identity is not None and (
+        type(client_identity) is not CustodyClientIdentity or status_source is None
+        or client_identity.cert_path in (*paths, epoch_context.source_path, epoch_context.retained_path)
+        or client_identity.key_path in (*paths, epoch_context.source_path, epoch_context.retained_path)
+    ):
+        raise OperationalVerificationError("operational_client_identity_invalid")
+
     started = monotonic_ns()
     mirror_config = _mirror_configuration()
 
@@ -156,6 +170,7 @@ def verify_operational_snapshot(
         max_snapshot_age_seconds=max_snapshot_age_seconds,
         max_clock_uncertainty_seconds=max_clock_uncertainty_seconds,
         timeout_seconds=https_timeout_seconds,
+        client_identity=client_identity,
     )
     observations: list[HeadObservation] = []
     epoch_observations: list[tuple[bytes, ...]] = []
@@ -245,7 +260,8 @@ def verify_operational_snapshot(
     # raw clock artifacts, plaintext, credentials or environment values.
     report = {
         "profile": (
-            STATUS_PROFILE if status_source is not None
+            MTLS_PROFILE if client_identity is not None
+            else STATUS_PROFILE if status_source is not None
             else EPOCH_PROFILE if epoch_context is not None else PROFILE
         ),
         "bounded_snapshot_checks_ok": result["bounded_snapshot_checks_ok"],
@@ -298,5 +314,13 @@ def verify_operational_snapshot(
             "status_provider_assertion_authenticated": True,
             "continuous_validity_verified": False,
             "remote_service_status_enforcement_verified": False,
+        })
+    if client_identity is not None:
+        report.update({
+            "client_certificate_configured": True,
+            "mutual_tls_peer_enforcement_verified": False,
+            "server_leaf_sha256": client_identity.server_leaf_sha256,
+            "server_leaf_pin_matched_twice": True,
+            "remote_client_access_enforcement_verified": False,
         })
     return report

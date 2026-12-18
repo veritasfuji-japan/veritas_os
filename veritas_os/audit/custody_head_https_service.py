@@ -16,6 +16,7 @@ from veritas_os.audit.authenticated_epoch_observation import (
     EpochStatusSource,
     observe_authenticated_epoch,
 )
+from veritas_os.audit.custody_tls_access import CustodyClientAccess
 from veritas_os.audit.durable_head_history import CustodyScope, HistoryPin, read_pinned_head
 from veritas_os.audit.operational_epoch_observation import OperationalEpochContext
 from veritas_os.audit.trust_epoch_pins import verify_current_trust_epoch
@@ -35,19 +36,28 @@ class _LoopbackTLS(HTTPServer):
     allow_reuse_address = False
 
     def __init__(self, port: int, handler: type[BaseHTTPRequestHandler],
-                 context: ssl.SSLContext, timeout: float) -> None:
+                 context: ssl.SSLContext, timeout: float,
+                 client_access: CustodyClientAccess | None = None) -> None:
         self._tls = context
         self._timeout = timeout
+        self._client_access = client_access
         super().__init__(("127.0.0.1", port), handler)
 
     def get_request(self) -> tuple[socket.socket, tuple[str, int]]:
         raw, address = super().get_request()
+        connection = None
         try:
             raw.settimeout(self._timeout)
-            return self._tls.wrap_socket(raw, server_side=True), address
+            connection = self._tls.wrap_socket(raw, server_side=True)
+            if self._client_access is not None:
+                self._client_access.require_peer(connection)
+            return connection, address
         except (OSError, ValueError):
+            if connection is not None:
+                connection.close()
             raw.close()
-            raise
+            # BaseServer handles OSError from get_request as a refused connection.
+            raise OSError("custody_tls_connection_refused") from None
 
     def handle_error(self, request: socket.socket, client_address: tuple[str, int]) -> None:
         # Never log request data, paths, receipt contents or callback errors.
@@ -72,6 +82,7 @@ def open_loopback_custody_service(
     epoch_context: OperationalEpochContext | None = None,
     status_source: EpochStatusSource | None = None,
     trusted_witness_key: bytes | None = None,
+    client_access: CustodyClientAccess | None = None,
 ) -> Iterator[HTTPServer]:
     """Open a serial TLS server on IPv4 loopback with a fixed external pin.
 
@@ -80,6 +91,8 @@ def open_loopback_custody_service(
     key is supplied by the operator, never generated or stored here.
     The optional authenticated-status configuration is all-or-nothing.
     Each eligible request must freshly satisfy it; no legacy fallback.
+    Client access requires the authenticated-status configuration and
+    checks the TLS peer before any HTTP request or observation budget.
     """
     if (
         not isinstance(history_path, Path) or not history_path.is_absolute()
@@ -113,9 +126,16 @@ def open_loopback_custody_service(
         ):
             raise CustodyServiceError("custody_status_configuration_invalid")
 
+    if client_access is not None and (
+        type(client_access) is not CustodyClientAccess or status_source is None
+    ):
+        raise CustodyServiceError("custody_client_access_configuration_invalid")
+
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(certfile=cert_path, keyfile=tls_key_path)
+    if client_access is not None:
+        client_access.configure(context)
     attempts = 0
     digest = expected_head.receipt_sha256
     assert digest is not None
@@ -210,7 +230,7 @@ def open_loopback_custody_service(
                 return
             self._respond(200, receipt)
 
-    server = _LoopbackTLS(port, Handler, context, max_request_elapsed_ms / 1000)
+    server = _LoopbackTLS(port, Handler, context, max_request_elapsed_ms / 1000, client_access)
     try:
         yield server
     finally:
