@@ -9,7 +9,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import re
-import secrets
 from threading import Lock
 from time import monotonic_ns
 from typing import Any
@@ -23,7 +22,7 @@ from veritas_os.governance.external_clock_evidence import (
     ExternalClockEvidence,
     ExternalClockProviderVerificationResult,
     ExternalClockTrustPolicy,
-    register_external_clock_challenge,
+    managed_external_clock_challenge,
     validate_verified_external_clock_evidence,
     verify_external_clock_artifact_to_evidence,
 )
@@ -177,52 +176,50 @@ def make_clock_interval_observer(
                 raise ClockObservationError("clock_observer_exhausted")
             attempts += 1
 
-        challenge_id = secrets.token_hex(16)
-        nonce = secrets.token_hex(32)
         started = monotonic_ns()
-        challenge = register_external_clock_challenge(
-            challenge_id, nonce, monotonic_now=lambda: started / 1_000_000_000,
-        )
-        try:
-            raw = request_sample(challenge_id, nonce)
-        except Exception:  # noqa: BLE001 -- no fallback to local time
-            raise ClockObservationError("clock_provider_unavailable") from None
-        if type(raw) is not bytes or not 0 < len(raw) <= MAX_CLOCK_ARTIFACT_BYTES:
-            raise ClockObservationError("clock_artifact_invalid")
-        try:
-            artifact = _parse(raw)
-            if type(artifact) is not dict or _bytes(artifact) != raw:
+        with managed_external_clock_challenge(
+            monotonic_now=lambda: started / 1_000_000_000,
+        ) as (challenge, nonce):
+            try:
+                raw = request_sample(challenge.challenge_id, nonce)
+            except Exception:  # noqa: BLE001 -- no fallback to local time
+                raise ClockObservationError("clock_provider_unavailable") from None
+            if type(raw) is not bytes or not 0 < len(raw) <= MAX_CLOCK_ARTIFACT_BYTES:
                 raise ClockObservationError("clock_artifact_invalid")
-        except (ValueError, TypeError, OverflowError, RecursionError) as exc:
-            raise ClockObservationError("clock_artifact_invalid") from exc
+            try:
+                artifact = _parse(raw)
+                if type(artifact) is not dict or _bytes(artifact) != raw:
+                    raise ClockObservationError("clock_artifact_invalid")
+            except (ValueError, TypeError, OverflowError, RecursionError) as exc:
+                raise ClockObservationError("clock_artifact_invalid") from exc
 
-        proof = verify_external_clock_artifact_to_evidence(
-            artifact, challenge=challenge, provider_verifier=verifier,
-            trust_policy=trust, monotonic_now=lambda: monotonic_ns() / 1_000_000_000,
-        )
-        if validate_verified_external_clock_evidence(proof, trust_policy=trust):
-            raise ClockObservationError("clock_proof_invalid")
-        if (
-            proof.key_id != sha256_hex(policy.public_key)
-            or proof.algorithm != "Ed25519"
-            or proof.evidence.payload_hash != sha256_hex(raw)
-        ):
-            raise ClockObservationError("clock_proof_binding_invalid")
+            proof = verify_external_clock_artifact_to_evidence(
+                artifact, challenge=challenge, provider_verifier=verifier,
+                trust_policy=trust, monotonic_now=lambda: monotonic_ns() / 1_000_000_000,
+            )
+            if validate_verified_external_clock_evidence(proof, trust_policy=trust):
+                raise ClockObservationError("clock_proof_invalid")
+            if (
+                proof.key_id != sha256_hex(policy.public_key)
+                or proof.algorithm != "Ed25519"
+                or proof.evidence.payload_hash != sha256_hex(raw)
+            ):
+                raise ClockObservationError("clock_proof_binding_invalid")
 
-        sample = _utc_microseconds(proof.evidence.utc_time)
-        uncertainty = proof.evidence.uncertainty_ms * 1000
-        elapsed_ns = monotonic_ns() - started
-        if not 0 <= elapsed_ns <= policy.max_elapsed_ms * 1_000_000:
-            raise ClockObservationError("clock_elapsed_exceeded")
-        # Round outwards, never towards the supplied UTC sample. The entire
-        # challenge-to-check duration is a conservative bound on sample age.
-        earliest = (sample - uncertainty) // 1_000_000
-        latest = (sample + uncertainty + (elapsed_ns + 999) // 1000 + 999_999) // 1_000_000
-        if (
-            not _number(earliest) or not _number(latest)
-            or not 0 <= latest - earliest <= policy.max_interval_seconds
-        ):
-            raise ClockObservationError("clock_interval_excessive")
-        return earliest, latest
+            sample = _utc_microseconds(proof.evidence.utc_time)
+            uncertainty = proof.evidence.uncertainty_ms * 1000
+            elapsed_ns = monotonic_ns() - started
+            if not 0 <= elapsed_ns <= policy.max_elapsed_ms * 1_000_000:
+                raise ClockObservationError("clock_elapsed_exceeded")
+            # Round outwards, never towards the supplied UTC sample. The entire
+            # challenge-to-check duration is a conservative bound on sample age.
+            earliest = (sample - uncertainty) // 1_000_000
+            latest = (sample + uncertainty + (elapsed_ns + 999) // 1000 + 999_999) // 1_000_000
+            if (
+                not _number(earliest) or not _number(latest)
+                or not 0 <= latest - earliest <= policy.max_interval_seconds
+            ):
+                raise ClockObservationError("clock_interval_excessive")
+            return earliest, latest
 
     return observe
