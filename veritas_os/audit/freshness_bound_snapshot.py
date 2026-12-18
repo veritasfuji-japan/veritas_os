@@ -118,6 +118,27 @@ def _verify_head(
     return p
 
 
+def _require_current(
+    p: dict[str, Any], *,
+    earliest_utc: int, latest_utc: int,
+    max_snapshot_age_seconds: int, max_clock_uncertainty_seconds: int,
+) -> None:
+    """Apply the same half-open observation policy at each boundary."""
+    if (
+        not _number(earliest_utc) or not _number(latest_utc)
+        or not _number(max_snapshot_age_seconds, 1)
+        or not _number(max_clock_uncertainty_seconds)
+        or not earliest_utc <= latest_utc
+        or latest_utc - earliest_utc > max_clock_uncertainty_seconds
+    ):
+        raise SnapshotHeadError("observation_interval_invalid")
+    if (
+        earliest_utc < p["issued_at"] or latest_utc >= p["expires_at"]
+        or latest_utc - p["observed_at"] >= max_snapshot_age_seconds
+    ):
+        raise SnapshotHeadError("head_not_current_at_observation")
+
+
 def verify_freshness_bound_linkages(
     *,
     receipt: bytes,
@@ -145,19 +166,11 @@ def verify_freshness_bound_linkages(
         expected_sequence=expected_sequence,
         deployment_id=deployment_id, ledger_id=ledger_id,
     )
-    if (
-        not _number(earliest_utc) or not _number(latest_utc)
-        or not _number(max_snapshot_age_seconds, 1)
-        or not _number(max_clock_uncertainty_seconds)
-        or not earliest_utc <= latest_utc
-        or latest_utc - earliest_utc > max_clock_uncertainty_seconds
-    ):
-        raise SnapshotHeadError("observation_interval_invalid")
-    if (
-        earliest_utc < p["issued_at"] or latest_utc >= p["expires_at"]
-        or latest_utc - p["observed_at"] >= max_snapshot_age_seconds
-    ):
-        raise SnapshotHeadError("head_not_current_at_observation")
+    _require_current(
+        p, earliest_utc=earliest_utc, latest_utc=latest_utc,
+        max_snapshot_age_seconds=max_snapshot_age_seconds,
+        max_clock_uncertainty_seconds=max_clock_uncertainty_seconds,
+    )
     if (
         type(encrypted_snapshot) is not bytes
         or len(encrypted_snapshot) != p["snapshot_bytes"]
