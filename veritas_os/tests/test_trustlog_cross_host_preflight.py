@@ -166,7 +166,7 @@ def test_cli_result_and_no_overwrite(plan, tmp_path, monkeypatch, capsys, valid)
 @pytest.mark.parametrize("raw,reason", [
     (b"", "plan_size_invalid"),
     (b"\xff", "plan_json_invalid"),
-    (b"[" * 2000 + b"]" * 2000, "plan_json_invalid"),
+    (b"[" * 2000 + b"]" * 2000, "plan_json_depth_exceeded"),
     (b'{"nested":{"key":1,"key":2}}', "duplicate_plan_field"),
 ])
 def test_additional_malformed_plan_boundaries(raw, reason):
@@ -193,3 +193,54 @@ def test_cli_refuses_nonfile(tmp_path, monkeypatch, capsys, kind):
     assert report["plan_valid"] is False
     assert report["execution_authority"] is False
     assert report["cross_host_rehearsal_executed"] is False
+
+
+@pytest.mark.parametrize("kind", ["array", "object", "mixed"])
+@pytest.mark.parametrize("offset", [-1, 0, 1])
+def test_json_depth_boundary(kind, offset):
+    depth = preflight.MAX_JSON_DEPTH + offset
+    value = None
+    for index in range(depth):
+        if kind == "array" or (kind == "mixed" and index % 2 == 0):
+            value = [value]
+        else:
+            value = {"a": value}
+    raw = preflight.canonical_plan(value)
+    if offset <= 0:
+        preflight._check_json_depth(raw)
+        reason = "plan_fields_invalid"
+    else:
+        reason = "plan_json_depth_exceeded"
+    with pytest.raises(preflight.PlanError, match=reason):
+        preflight.validate_plan(raw, sha256(raw).hexdigest())
+
+
+@pytest.mark.parametrize("value", [
+    "[" * 100,
+    "}" * 100,
+    '"' + "[" * 100,
+    "\\" + "{" * 100,
+    '\\"' + "[" * 100,
+])
+def test_json_depth_ignores_quoted_content(value):
+    raw = preflight.canonical_plan({"value": value})
+    preflight._check_json_depth(raw)
+    with pytest.raises(preflight.PlanError, match="plan_fields_invalid"):
+        preflight.validate_plan(raw, sha256(raw).hexdigest())
+
+
+def test_cli_refuses_depth_overflow(tmp_path, monkeypatch, capsys):
+    depth = preflight.MAX_JSON_DEPTH + 1
+    raw = b"[" * depth + b"]" * depth
+    path = tmp_path / "plan.json"
+    path.write_bytes(raw)
+    monkeypatch.setattr("sys.argv", [
+        "preflight", "--plan", str(path),
+        "--expected-sha256", sha256(raw).hexdigest(),
+    ])
+    assert preflight.main() == 2
+    report = json.loads(capsys.readouterr().out)
+    assert report["verdict"] == "PLAN_REFUSED"
+    assert report["execution_authority"] is False
+    assert report["cross_host_rehearsal_executed"] is False
+    assert path.read_bytes() == raw

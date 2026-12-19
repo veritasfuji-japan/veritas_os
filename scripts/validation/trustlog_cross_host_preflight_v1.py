@@ -16,6 +16,7 @@ from typing import Any
 
 FORMAT = "trustlog-cross-host-rehearsal-plan/v1"
 MAX_PLAN_BYTES = 16384
+MAX_JSON_DEPTH = 16
 _SHA = re.compile(r"[0-9a-f]{64}")
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 _LABEL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}")
@@ -88,6 +89,31 @@ def _number(value: Any, low: int, high: int) -> bool:
     return type(value) is int and low <= value <= high
 
 
+def _check_json_depth(raw: bytes) -> None:
+    """Bound structural nesting before parsing, independent of Python recursion."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for byte in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif byte == 92:  # backslash
+                escaped = True
+            elif byte == 34:  # quote
+                in_string = False
+        elif byte == 34:
+            in_string = True
+        elif byte in (91, 123):  # [ {
+            depth += 1
+            if depth > MAX_JSON_DEPTH:
+                raise PlanError("plan_json_depth_exceeded")
+        elif byte in (93, 125):  # ] }
+            depth -= 1
+            if depth < 0:
+                raise PlanError("plan_json_invalid")
+
+
 def validate_plan(raw: bytes, expected_sha256: str) -> dict[str, Any]:
     """Validate exact externally pinned bytes; return no runtime trust seal."""
     if not _digest(expected_sha256):
@@ -96,6 +122,7 @@ def validate_plan(raw: bytes, expected_sha256: str) -> dict[str, Any]:
         raise PlanError("plan_size_invalid")
     if sha256(raw).hexdigest() != expected_sha256:
         raise PlanError("plan_pin_mismatch")
+    _check_json_depth(raw)
     try:
         plan = json.loads(raw, object_pairs_hook=_unique, parse_constant=_constant)
         if canonical_plan(plan) != raw:

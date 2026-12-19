@@ -53,7 +53,10 @@ This is a rehearsal fixture requirement, not a general production
 database byte-equivalence guarantee.
 
 Serialize with canonical_plan (sorted keys, compact ASCII, no final
-newline). Have the reviewer retain its SHA-256 independently before
+newline). The plan is limited to 16 KiB and 16 structural JSON nesting
+levels (root container counts as one); quoted brackets and escaped quotes
+are not structural. Depth overflow is refused before JSON parsing.
+Have the reviewer retain its SHA-256 independently before
 any run. Do not calculate the expected digest from the untrusted plan
 during verification.
 
@@ -106,8 +109,8 @@ asserting separate administration. No output of this preflight verifies
 actual host identity, input files, remote enforcement, independent UTC,
 live revocation, cross-host execution or execution authority.
 
-Dedicated CI expects 40 new offline cases and 469 retained cases
-(509 total). The gate requires all cases to pass. Next: executable operator-owned synthetic
+Dedicated CI expects 55 new offline cases and 469 retained cases
+(524 total). The gate requires all cases to pass. Next: executable operator-owned synthetic
 launcher and provider transport, evidence capture and offline result
 reconciliation; then actual Mac/VM run, and later independently
 administered run. No new cloud account required for preparation.
