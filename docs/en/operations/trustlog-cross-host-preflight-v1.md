@@ -106,8 +106,8 @@ asserting separate administration. No output of this preflight verifies
 actual host identity, input files, remote enforcement, independent UTC,
 live revocation, cross-host execution or execution authority.
 
-Dedicated CI expects 33 new offline cases and 469 retained cases
-(502 total). CI pending. Next: executable operator-owned synthetic
+Dedicated CI expects 40 new offline cases and 469 retained cases
+(509 total). The gate requires all cases to pass. Next: executable operator-owned synthetic
 launcher and provider transport, evidence capture and offline result
 reconciliation; then actual Mac/VM run, and later independently
 administered run. No new cloud account required for preparation.

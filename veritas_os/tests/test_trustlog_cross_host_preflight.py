@@ -161,3 +161,35 @@ def test_cli_result_and_no_overwrite(plan, tmp_path, monkeypatch, capsys, valid)
     assert report["execution_authority"] is False
     assert report["cross_host_rehearsal_executed"] is False
     assert path.read_bytes() == raw
+
+
+@pytest.mark.parametrize("raw,reason", [
+    (b"", "plan_size_invalid"),
+    (b"\xff", "plan_json_invalid"),
+    (b"[" * 2000 + b"]" * 2000, "plan_json_invalid"),
+    (b'{"nested":{"key":1,"key":2}}', "duplicate_plan_field"),
+])
+def test_additional_malformed_plan_boundaries(raw, reason):
+    with pytest.raises(preflight.PlanError, match=reason):
+        preflight.validate_plan(raw, sha256(raw).hexdigest())
+
+
+def test_zero_source_commit_refused(plan):
+    plan["source_commit"] = "0" * 40
+    with pytest.raises(preflight.PlanError, match="plan_scope_invalid"):
+        _validate(plan)
+
+
+@pytest.mark.parametrize("kind", ["missing", "directory"])
+def test_cli_refuses_nonfile(tmp_path, monkeypatch, capsys, kind):
+    path = tmp_path / "plan.json"
+    if kind == "directory":
+        path.mkdir()
+    monkeypatch.setattr("sys.argv", [
+        "preflight", "--plan", str(path), "--expected-sha256", _sha("pin")
+    ])
+    assert preflight.main() == 2
+    report = json.loads(capsys.readouterr().out)
+    assert report["plan_valid"] is False
+    assert report["execution_authority"] is False
+    assert report["cross_host_rehearsal_executed"] is False
