@@ -24,7 +24,10 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
 
 from veritas_os.logging.encryption import DecryptionError, EncryptionKeyMissing, decrypt
 from veritas_os.security.hash import canonical_json_dumps, sha256_hex, sha256_of_canonical_json
-from veritas_os.audit.artifact_linkage import verify_entry_artifact_linkage
+from veritas_os.audit.artifact_linkage import (
+    ArtifactLinkageResult,
+    verify_entry_artifact_linkage,
+)
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$", re.IGNORECASE)
 
@@ -591,6 +594,23 @@ def verify_witness_ledger(
         Entries without ``full_payload_hash`` / ``mirror_receipt`` are treated
         as valid legacy rows.
     """
+    return _verify_witness_entries(
+        entries, verify_signature_fn,
+        linkage_fn=lambda _index, entry: verify_entry_artifact_linkage(
+            entry, search_roots=artifact_search_roots,
+        ),
+        s3_client=s3_client,
+    )
+
+
+def _verify_witness_entries(
+    entries: List[Dict[str, Any]],
+    verify_signature_fn: Callable[[Dict[str, Any]], bool],
+    *,
+    linkage_fn: Callable[[int, Dict[str, Any]], ArtifactLinkageResult],
+    s3_client: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Internal shared checks; callers bind the linkage resolver to their source."""
     errors: List[VerificationError] = []
     notes: List[Dict[str, Any]] = []
     prev_hash: Optional[str] = None
@@ -617,6 +637,9 @@ def verify_witness_ledger(
             notes.append(_make_note("witness", -1, "mirror_remote_verification_skipped"))
 
     for index, entry in enumerate(entries):
+        # All errors appended in this iteration belong to this witness row.
+        # Counting the list before/after avoids rescanning prior failures.
+        errors_before_entry = len(errors)
         payload_hash = sha256_of_canonical_json(entry.get("decision_payload", {}))
         if payload_hash != entry.get("payload_hash"):
             errors.append(_make_error("witness", index, "payload_hash_mismatch"))
@@ -632,10 +655,7 @@ def verify_witness_ledger(
             signature_ok = False
             errors.append(_make_error("witness", index, "signature_invalid"))
 
-        linkage_result = verify_entry_artifact_linkage(
-            entry,
-            search_roots=artifact_search_roots,
-        )
+        linkage_result = linkage_fn(index, entry)
         if not linkage_result.ok:
             linkage_ok = False
             errors.append(
@@ -678,7 +698,7 @@ def verify_witness_ledger(
         if "full_payload_hash" not in entry:
             notes.append(_make_note("witness", index, "legacy_missing_full_payload_hash"))
 
-        if not any(err.index == index and err.ledger == "witness" for err in errors):
+        if len(errors) == errors_before_entry:
             valid_entries += 1
 
         prev_hash = _entry_chain_hash(entry)

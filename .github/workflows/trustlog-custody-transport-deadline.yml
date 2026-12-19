@@ -1,0 +1,112 @@
+name: TrustLog Custody Transport Deadline Evidence
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'veritas_os/audit/custody_transport_deadline.py'
+      - 'veritas_os/tests/test_custody_transport_deadline.py'
+      - 'veritas_os/audit/custody_tls_access.py'
+      - 'veritas_os/tests/test_custody_mtls_access.py'
+      - 'veritas_os/tests/test_bounded_clock_lifecycle.py'
+      - 'veritas_os/audit/authenticated_epoch_observation.py'
+      - 'veritas_os/tests/test_authenticated_revocation_enforcement.py'
+      - 'veritas_os/audit/signed_epoch_status.py'
+      - 'veritas_os/tests/test_signed_epoch_status.py'
+      - 'veritas_os/audit/operational_epoch_observation.py'
+      - 'veritas_os/tests/test_epoch_bound_operational_snapshot.py'
+      - 'veritas_os/audit/independent_pin_adoption.py'
+      - 'veritas_os/tests/test_independent_pin_adoption.py'
+      - 'veritas_os/audit/durable_epoch_store.py'
+      - 'veritas_os/tests/test_durable_epoch_store.py'
+      - 'veritas_os/audit/trust_epoch_pins.py'
+      - 'veritas_os/tests/test_trust_epoch_pins.py'
+      - 'veritas_os/audit/custody_head_https_service.py'
+      - 'veritas_os/tests/test_custody_head_https_service.py'
+      - 'veritas_os/audit/operational_snapshot_verification.py'
+      - 'veritas_os/tests/test_operational_snapshot_verification.py'
+      - 'veritas_os/audit/signed_clock_observation.py'
+      - 'veritas_os/audit/https_pinned_head_observer.py'
+      - 'veritas_os/governance/**'
+      - 'pyproject.toml'
+      - 'veritas_os/audit/durable_head_history.py'
+      - 'veritas_os/audit/composed_snapshot_verification.py'
+      - 'veritas_os/audit/observed_ledger_linkage.py'
+      - 'veritas_os/audit/freshness_bound_snapshot.py'
+      - 'veritas_os/audit/pinned_ledger_linkage.py'
+      - 'veritas_os/audit/trustlog_verify.py'
+      - 'veritas_os/audit/artifact_linkage.py'
+      - 'veritas_os/logging/encryption.py'
+      - 'veritas_os/tests/test_durable_head_history.py'
+      - 'veritas_os/tests/test_composed_snapshot_verification.py'
+      - 'veritas_os/tests/test_observed_ledger_linkage.py'
+      - 'veritas_os/tests/test_freshness_bound_snapshot.py'
+      - 'veritas_os/tests/test_pinned_ledger_linkage.py'
+      - 'veritas_os/tests/test_trustlog_verification_scaling.py'
+      - 'veritas_os/tests/test_signed_clock_observation.py'
+      - 'veritas_os/tests/test_external_clock_evidence.py'
+      - 'veritas_os/tests/test_https_pinned_head_observer.py'
+      - '.github/workflows/trustlog-custody-transport-deadline.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  custody-transport-deadline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Record checked-out source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -p reports
+          git rev-parse HEAD > reports/source.commit
+          sha256sum pyproject.toml > reports/dependency-manifest.sha256
+      - name: Install repository signing and dev dependencies
+        run: |
+          set -euo pipefail
+          python -m pip install '.[signing,dev]'
+          python -m pip check
+          python -m pip list --format=json > reports/installed-packages.json
+      - name: Verify real Governance imports
+        env:
+          VERITAS_RUNTIME_NAMESPACE: test
+        run: |
+          set -euo pipefail
+          python -c 'import yaml; from veritas_os.governance import external_clock_evidence; from veritas_os.audit import authenticated_epoch_observation, operational_snapshot_verification, custody_head_https_service'
+      - name: Custody transport deadline and prior-phase regressions
+        env:
+          VERITAS_RUNTIME_NAMESPACE: test
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -p reports
+          python -m pytest --noconftest -q veritas_os/tests/test_custody_transport_deadline.py veritas_os/tests/test_custody_mtls_access.py veritas_os/tests/test_bounded_clock_lifecycle.py veritas_os/tests/test_authenticated_revocation_enforcement.py veritas_os/tests/test_signed_epoch_status.py veritas_os/tests/test_epoch_bound_operational_snapshot.py veritas_os/tests/test_independent_pin_adoption.py veritas_os/tests/test_durable_epoch_store.py veritas_os/tests/test_trust_epoch_pins.py veritas_os/tests/test_custody_head_https_service.py veritas_os/tests/test_operational_snapshot_verification.py veritas_os/tests/test_signed_clock_observation.py veritas_os/tests/test_external_clock_evidence.py veritas_os/tests/test_durable_head_history.py veritas_os/tests/test_https_pinned_head_observer.py veritas_os/tests/test_composed_snapshot_verification.py veritas_os/tests/test_observed_ledger_linkage.py veritas_os/tests/test_freshness_bound_snapshot.py veritas_os/tests/test_pinned_ledger_linkage.py veritas_os/tests/test_trustlog_verification_scaling.py --junitxml=reports/custody-transport-deadline-tests.xml 2>&1 | tee reports/pytest.log
+          python - <<'PY'
+          from xml.etree import ElementTree
+          cases = list(ElementTree.parse("reports/custody-transport-deadline-tests.xml").iter("testcase"))
+          expected = {"test_custody_transport_deadline": 22, "test_custody_mtls_access": 19, "test_bounded_clock_lifecycle": 17, "test_authenticated_revocation_enforcement": 21, "test_signed_epoch_status": 36, "test_epoch_bound_operational_snapshot": 21, "test_independent_pin_adoption": 21, "test_durable_epoch_store": 23, "test_trust_epoch_pins": 29, "test_custody_head_https_service": 21, "test_operational_snapshot_verification": 18, "test_signed_clock_observation": 27, "test_external_clock_evidence": 13, "test_durable_head_history": 24, "test_https_pinned_head_observer": 27, "test_composed_snapshot_verification": 20, "test_observed_ledger_linkage": 25, "test_freshness_bound_snapshot": 26, "test_pinned_ledger_linkage": 26, "test_trustlog_verification_scaling": 13}
+          assert len(cases) == len({(c.get("classname"), c.get("name")) for c in cases}) == sum(expected.values())
+          for name, count in expected.items():
+              assert sum(name in c.get("classname", "") for c in cases) == count
+          assert all(c.find(t) is None for c in cases for t in ("failure", "error", "skipped"))
+          PY
+          git rev-parse HEAD > reports/source.commit
+          sha256sum veritas_os/audit/{custody_transport_deadline,custody_tls_access,authenticated_epoch_observation,signed_epoch_status,operational_epoch_observation,independent_pin_adoption,durable_epoch_store,trust_epoch_pins,custody_head_https_service,operational_snapshot_verification,signed_clock_observation,durable_head_history,https_pinned_head_observer,composed_snapshot_verification,observed_ledger_linkage,freshness_bound_snapshot,pinned_ledger_linkage,trustlog_verify,artifact_linkage}.py veritas_os/governance/external_clock_evidence.py veritas_os/logging/encryption.py veritas_os/tests/{test_custody_transport_deadline,test_custody_mtls_access,test_bounded_clock_lifecycle,test_authenticated_revocation_enforcement,test_signed_epoch_status,test_epoch_bound_operational_snapshot,test_independent_pin_adoption,test_durable_epoch_store,test_trust_epoch_pins,test_custody_head_https_service,test_operational_snapshot_verification,test_signed_clock_observation,test_external_clock_evidence,test_durable_head_history,test_https_pinned_head_observer,test_composed_snapshot_verification,test_observed_ledger_linkage,test_freshness_bound_snapshot,test_pinned_ledger_linkage,test_trustlog_verification_scaling}.py > reports/source.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: trustlog-custody-transport-deadline-${{ github.sha }}
+          path: reports/
+          if-no-files-found: error
+      - name: Preserve failed-run diagnostics (not passing evidence)
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: trustlog-custody-transport-deadline-FAILED-diagnostics-${{ github.sha }}-attempt-${{ github.run_attempt }}
+          path: reports/
+          if-no-files-found: warn

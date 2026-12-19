@@ -1,0 +1,57 @@
+name: TrustLog Composed Snapshot Evidence
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'veritas_os/audit/composed_snapshot_verification.py'
+      - 'veritas_os/audit/observed_ledger_linkage.py'
+      - 'veritas_os/audit/freshness_bound_snapshot.py'
+      - 'veritas_os/audit/pinned_ledger_linkage.py'
+      - 'veritas_os/audit/trustlog_verify.py'
+      - 'veritas_os/audit/artifact_linkage.py'
+      - 'veritas_os/logging/encryption.py'
+      - 'veritas_os/tests/test_composed_snapshot_verification.py'
+      - 'veritas_os/tests/test_observed_ledger_linkage.py'
+      - 'veritas_os/tests/test_freshness_bound_snapshot.py'
+      - 'veritas_os/tests/test_pinned_ledger_linkage.py'
+      - 'veritas_os/tests/test_trustlog_verification_scaling.py'
+      - '.github/workflows/trustlog-composed-snapshot.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  composed-snapshot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pytest==9.0.3 cryptography==50.0.0
+      - name: Composed checks and preserved prior phases
+        env:
+          VERITAS_RUNTIME_NAMESPACE: test
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -p reports
+          python -m pytest --noconftest -q veritas_os/tests/test_composed_snapshot_verification.py veritas_os/tests/test_observed_ledger_linkage.py veritas_os/tests/test_freshness_bound_snapshot.py veritas_os/tests/test_pinned_ledger_linkage.py veritas_os/tests/test_trustlog_verification_scaling.py --junitxml=reports/composed-tests.xml
+          python - <<'PY'
+          from xml.etree import ElementTree
+          cases = list(ElementTree.parse("reports/composed-tests.xml").iter("testcase"))
+          expected = {"test_composed_snapshot_verification": 20, "test_observed_ledger_linkage": 25, "test_freshness_bound_snapshot": 26, "test_pinned_ledger_linkage": 26, "test_trustlog_verification_scaling": 13}
+          assert len(cases) == len({(c.get("classname"), c.get("name")) for c in cases}) == sum(expected.values())
+          for name, count in expected.items():
+              assert sum(name in c.get("classname", "") for c in cases) == count
+          assert all(c.find(t) is None for c in cases for t in ("failure", "error", "skipped"))
+          PY
+          git rev-parse HEAD > reports/source.commit
+          sha256sum veritas_os/audit/{composed_snapshot_verification,observed_ledger_linkage,freshness_bound_snapshot,pinned_ledger_linkage,trustlog_verify,artifact_linkage}.py veritas_os/logging/encryption.py veritas_os/tests/{test_composed_snapshot_verification,test_observed_ledger_linkage,test_freshness_bound_snapshot,test_pinned_ledger_linkage,test_trustlog_verification_scaling}.py > reports/source.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: trustlog-composed-snapshot-${{ github.sha }}
+          path: reports/
+          if-no-files-found: error
