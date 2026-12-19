@@ -156,3 +156,59 @@ def test_cli_measurement(fixture, tmp_path, monkeypatch, capsys, valid):
     assert report["execution_authority"] is False
     assert report["cross_host_rehearsal_executed"] is False
     assert path.read_bytes() == raw
+
+
+@pytest.mark.parametrize("flag", ["--assume-unchanged", "--skip-worktree"])
+@pytest.mark.parametrize("changed", [False, True])
+def test_hidden_index_flags_refused(fixture, flag, changed):
+    _, repo, _ = fixture
+    subprocess.run(["git", "-C", str(repo), "update-index", flag, "source.txt"],
+                   check=True)
+    if changed:
+        (repo / "source.txt").write_text("hidden modification")
+    with pytest.raises(preflight.PlanError, match="measurement_source_index_flags"):
+        _run(fixture)
+
+
+def test_sparse_checkout_refused(fixture):
+    _, repo, _ = fixture
+    subprocess.run(["git", "-C", str(repo), "sparse-checkout", "set",
+                    "--no-cone", "/not-present/"], check=True)
+    assert not (repo / "source.txt").exists()
+    with pytest.raises(preflight.PlanError, match="measurement_source_index_flags"):
+        _run(fixture)
+
+
+@pytest.mark.parametrize("kind", ["replace", "mode", "mtime", "swap"])
+def test_between_pass_identity_change_refused(fixture, monkeypatch, kind):
+    read = local._read_at
+    calls = 0
+    folder = fixture[2]
+    path = folder / "input-snapshot"
+
+    def mutate(*args, **kwargs):
+        nonlocal calls
+        result = read(*args, **kwargs)
+        calls += 1
+        if calls == len(local.ROLE_INPUTS["verifier"]) + len(preflight._KEYS) + len(preflight._PINS):
+            if kind == "replace":
+                replacement = folder / "replacement"
+                replacement.write_bytes(path.read_bytes())
+                replacement.replace(path)
+            elif kind == "mode":
+                path.chmod(path.stat().st_mode ^ 0o100)
+            elif kind == "mtime":
+                info = path.stat()
+                os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns + 2000000000))
+            else:
+                a = folder / "input-verifier_epoch_source"
+                b = folder / "input-verifier_epoch_retained"
+                temporary = folder / "swap"
+                a.rename(temporary)
+                b.rename(a)
+                temporary.rename(b)
+        return result
+
+    monkeypatch.setattr(local, "_read_at", mutate)
+    with pytest.raises(preflight.PlanError, match="measurement_changed_between_passes"):
+        _run(fixture)

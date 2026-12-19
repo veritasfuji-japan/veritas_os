@@ -6,7 +6,9 @@ operator-owned launcher, not a service launcher or a cross-host rehearsal.
 Use a trusted, clean, operator-controlled checkout and separate private
 material directory on each host. The repository must be the Git root.
 The expected plan digest is retained out of band. No Git network command
-is used; Git HEAD and porcelain status are checked three times. This is
+is used; Git HEAD, tracked index flags and porcelain status are checked
+three times. Assume-unchanged and skip-worktree entries are refused;
+sparse checkouts that omit tracked files are not supported. This is
 not a full source-integrity attestation: ignored files, interpreter,
 dependencies, Git metadata/configuration and local administrator are
 trusted prerequisites. The operator must exclude untrusted ignored files
@@ -26,7 +28,9 @@ Never put private keys or secrets in this directory.
 Local Linux/macOS descriptor-relative reads reject symlinks, nonregular
 files, hard links, empty and oversized files. Limits: 64 MiB per input,
 64 KiB per public pin, 32 bytes per public key, 16 KiB plan.
-Two complete measurement passes and file metadata rechecks detect
+Two complete measurement passes compare per-name device/inode, mode,
+size, modification/change timestamps, link count and digest; metadata
+rechecks within each read also detect
 ordinary modification; they do not prove immutable snapshots or protect
 against a malicious host administrator. Ancestor directories and material
 ownership are operator prerequisites. Reports contain digests only,
@@ -46,5 +50,5 @@ as a bearer authorization or reuse it as a seal. Later launcher must
 repeat the measurements and bind actual use, transport and cleanup.
 The other role runs separately; no automatic report acceptance.
 
-CI: 39 new local cases plus all 524 retained cases (563 total).
+CI: 48 local cases plus all 524 retained cases (572 total).
 No product source, CAGE history or legacy gate changes.

@@ -65,7 +65,7 @@ def _read_at(directory, name, limit, *, keep=False):
         if count != before.st_size or _identity(before) != _identity(after) \
                 or _identity(after) != _identity(named):
             raise preflight.PlanError("measurement_file_changed")
-        return digest.hexdigest(), (before.st_dev, before.st_ino), b"".join(parts)
+        return digest.hexdigest(), _identity(before), b"".join(parts)
 
 
 def _git(repo, *args):
@@ -90,6 +90,13 @@ def _check_source(repo, expected):
         raise preflight.PlanError("measurement_source_root_mismatch")
     if _git(repo, "rev-parse", "HEAD").strip() != expected.encode("ascii"):
         raise preflight.PlanError("measurement_source_commit_mismatch")
+    # -v marks assume-unchanged with lowercase tags and skip-worktree with S.
+    # Require ordinary tracked entries only; NUL framing handles unusual names.
+    entries = _git(repo, "ls-files", "-v", "-z")
+    if not entries or not entries.endswith(b"\0") or any(
+        not entry.startswith(b"H ") for entry in entries[:-1].split(b"\0")
+    ):
+        raise preflight.PlanError("measurement_source_index_flags")
     if _git(repo, "status", "--porcelain=v1", "--untracked-files=all",
             "--ignore-submodules=none"):
         raise preflight.PlanError("measurement_source_dirty")
@@ -107,6 +114,7 @@ def measure(plan_raw, expected_sha256, role, repo, directory):
         # They do not provide an immutable snapshot or defeat a hostile admin.
         def collect():
             seen = set()
+            identities = {}
             result = {"input_sha256": {}, "key_sha256": {}, "pins": {}}
             for group, names, prefix, limit in (
                 ("input_sha256", ROLE_INPUTS[role], "input-", MAX_INPUT_BYTES),
@@ -118,13 +126,14 @@ def measure(plan_raw, expected_sha256, role, repo, directory):
                         fd, prefix + name, limit, keep=group == "key_sha256")
                     if group == "key_sha256" and len(raw) != 32:
                         raise preflight.PlanError("measurement_public_key_size_invalid")
-                    if identity in seen:
+                    if identity[:2] in seen:
                         raise preflight.PlanError("measurement_file_alias")
-                    seen.add(identity)
+                    seen.add(identity[:2])
+                    identities[(group, name)] = identity
                     if digest != plan[group][name]:
                         raise preflight.PlanError("measurement_digest_mismatch")
                     result[group][name] = digest
-            return result, seen
+            return result, identities
         first = collect()
         _check_source(repo, plan["source_commit"])
         if collect() != first:
