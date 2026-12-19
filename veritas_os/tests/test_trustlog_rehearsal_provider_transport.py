@@ -52,12 +52,25 @@ def server(tls_material, identities, reply, *, mode="normal", connections=1):
                 with raw:
                     raw.settimeout(2)
                     try:
+                        if mode == "handshake_stall":
+                            sleep(0.6)
+                            continue
                         with context.wrap_socket(raw, server_side=True) as conn:
                             access.require_peer(conn)
                             length = int.from_bytes(exact(conn, 4), "big")
                             assert 0 < length <= transport.MAX_REQUEST
                             data = json.loads(exact(conn, length))
                             requests.append(data)
+                            if mode == "header_stall":
+                                conn.sendall(b"\0\0")
+                                sleep(0.6)
+                                continue
+                            if mode == "drip":
+                                conn.sendall((20).to_bytes(4, "big"))
+                                for _ in range(20):
+                                    conn.sendall(b"x")
+                                    sleep(0.06)
+                                continue
                             if mode == "stall":
                                 sleep(0.4)
                                 continue
@@ -98,7 +111,9 @@ def bind(plan, policy, endpoint):
     plan["key_sha256"][kind] = sha256(policy.public_key).hexdigest()
     plan["pins"][kind + "_policy_sha256"] = policy.identity()
     raw = preflight.canonical_plan(plan)
-    return transport.bind_provider(raw, sha256(raw).hexdigest(), policy, endpoint)
+    pin = sha256(raw).hexdigest()
+    return transport.bind_provider(raw, pin, policy, endpoint,
+        expected_endpoint_sha256=transport.endpoint_identity(endpoint, pin))
 
 
 @pytest.mark.parametrize("kind", ["clock", "status"])
@@ -107,15 +122,19 @@ def test_real_tls_signed_observer(plan, sample, provider, tls_material, identiti
         policy, sign = sample
     else:
         policy, _, sign, observer = provider
-    policy = replace(policy, max_elapsed_ms=2000)
-    # Status signs the original policy identity, so keep that identity.
-    if kind == "status":
-        policy, _, sign, observer = provider
+    if kind == "clock":
+        policy = replace(policy, max_elapsed_ms=3000, max_interval_seconds=5)
+    else:
+        # Re-sign under the widened policy identity using the fixture signer.
+        original = sign
+        policy = replace(policy, max_elapsed_ms=3000)
+        def sign(c, n):
+            return original(c, n, changes={"policy_sha256": policy.identity()})
     with server(tls_material, identities, sign, connections=2) as (endpoint, requests):
-        endpoint = replace(endpoint, kind=kind)
+        endpoint = replace(endpoint, kind=kind, timeout_ms=2000)
         callback = bind(plan, policy, endpoint)
         observe = (clock.make_clock_interval_observer(policy=policy, request_sample=callback)
-                   if kind == "clock" else observer(callback))
+                   if kind == "clock" else observer(callback, policy=policy))
         first, second = observe(), observe()
         assert first and second
         assert len(requests) == 2
@@ -174,7 +193,8 @@ def test_binding_refusal_without_network(plan, sample, tls_material, identities,
     raw = preflight.canonical_plan(plan)
     pin = "b" * 64 if fault == "plan" else sha256(raw).hexdigest()
     with pytest.raises((transport.ProviderTransportError, preflight.PlanError)):
-        transport.bind_provider(raw, pin, policy, endpoint)
+        transport.bind_provider(raw, pin, policy, endpoint,
+            expected_endpoint_sha256=transport.endpoint_identity(endpoint, pin))
 
 
 def test_replay_and_budget_include_failed_attempts(plan, sample, tls_material, identities):
@@ -191,3 +211,103 @@ def test_replay_and_budget_include_failed_attempts(plan, sample, tls_material, i
         with pytest.raises(transport.ProviderTransportError, match="budget_exhausted"):
             callback("three", "c" * 64)
         assert len(requests) == 2
+
+
+@pytest.mark.parametrize("field", ["hostname", "port", "ca", "leaf", "certificate", "timeout", "plan"])
+def test_external_endpoint_pin_refuses_substitution(plan, sample, tls_material, identities, field):
+    policy, _ = sample
+    ca, _, _ = tls_material
+    _, approved, unlisted, untrusted = identities
+    endpoint = transport.Endpoint("clock", "localhost", 1, ca,
+        sha256(ca.encode("ascii")).hexdigest(), approved.server_leaf_sha256,
+        approved.cert_path, approved.key_path, 400)
+    plan["key_sha256"]["clock"] = sha256(policy.public_key).hexdigest()
+    plan["pins"]["clock_policy_sha256"] = policy.identity()
+    raw = preflight.canonical_plan(plan)
+    pin = sha256(raw).hexdigest()
+    endpoint_pin = transport.endpoint_identity(endpoint, pin)
+    if field == "hostname":
+        endpoint = replace(endpoint, hostname="different.example")
+    elif field == "port":
+        endpoint = replace(endpoint, port=2)
+    elif field == "ca":
+        other = untrusted.cert_path.read_text()
+        endpoint = replace(endpoint, ca_pem=other, ca_sha256=sha256(other.encode()).hexdigest())
+    elif field == "leaf":
+        endpoint = replace(endpoint, leaf_sha256="a" * 64)
+    elif field == "certificate":
+        endpoint = replace(endpoint, client_cert=unlisted.cert_path, client_key=unlisted.key_path)
+    elif field == "timeout":
+        endpoint = replace(endpoint, timeout_ms=401)
+    else:
+        plan["session_id"] = "different-session"
+        raw = preflight.canonical_plan(plan)
+        pin = sha256(raw).hexdigest()
+    with pytest.raises(transport.ProviderTransportError, match="endpoint_pin_mismatch"):
+        transport.bind_provider(raw, pin, policy, endpoint,
+                                expected_endpoint_sha256=endpoint_pin)
+
+
+def test_endpoint_pin_mandatory(plan, sample, tls_material, identities):
+    policy, _ = sample
+    ca, _, _ = tls_material
+    _, approved, _, _ = identities
+    endpoint = transport.Endpoint("clock", "localhost", 1, ca,
+        sha256(ca.encode("ascii")).hexdigest(), approved.server_leaf_sha256,
+        approved.cert_path, approved.key_path, 400)
+    plan["key_sha256"]["clock"] = sha256(policy.public_key).hexdigest()
+    plan["pins"]["clock_policy_sha256"] = policy.identity()
+    raw = preflight.canonical_plan(plan)
+    with pytest.raises(transport.ProviderTransportError, match="external_endpoint_pin_required"):
+        transport.bind_provider(raw, sha256(raw).hexdigest(), policy, endpoint,
+                                expected_endpoint_sha256="")
+
+
+def test_client_certificate_mutation_after_binding(plan, sample, tls_material, identities):
+    policy, _ = sample
+    ca, _, _ = tls_material
+    _, approved, _, _ = identities
+    endpoint = transport.Endpoint("clock", "localhost", 1, ca,
+        sha256(ca.encode("ascii")).hexdigest(), approved.server_leaf_sha256,
+        approved.cert_path, approved.key_path, 400)
+    callback = bind(plan, policy, endpoint)
+    endpoint.client_cert.write_bytes(b"substituted")
+    with pytest.raises(transport.ProviderTransportError, match="endpoint_pin_mismatch"):
+        callback("one", "a" * 64)
+
+
+@pytest.mark.parametrize("mode", ["handshake_stall", "header_stall", "drip"])
+def test_absolute_transport_deadline(plan, sample, tls_material, identities, mode):
+    policy, sign = sample
+    policy = replace(policy, max_elapsed_ms=1000)
+    with server(tls_material, identities, sign, mode=mode) as (endpoint, requests):
+        callback = bind(plan, policy, replace(endpoint, timeout_ms=300))
+        with pytest.raises(transport.ProviderTransportError):
+            callback("one", "a" * 64)
+        assert len(requests) == (0 if mode == "handshake_stall" else 1)
+
+
+@pytest.mark.parametrize("kind", ["clock", "status"])
+def test_signed_replay_over_real_tls(plan, sample, provider, tls_material, identities, kind):
+    if kind == "clock":
+        policy, sign = sample
+        policy = replace(policy, max_elapsed_ms=3000, max_interval_seconds=5)
+    else:
+        policy, _, original, observer = provider
+        policy = replace(policy, max_elapsed_ms=3000)
+        def sign(c, n):
+            return original(c, n, changes={"policy_sha256": policy.identity()})
+    cached = []
+    def replay(c, n):
+        if not cached:
+            cached.append(sign(c, n))
+        return cached[0]
+    with server(tls_material, identities, replay, connections=2) as (endpoint, requests):
+        callback = bind(plan, policy, replace(endpoint, kind=kind, timeout_ms=2000))
+        observe = (clock.make_clock_interval_observer(policy=policy, request_sample=callback)
+                   if kind == "clock" else observer(callback, policy=policy))
+        assert observe()
+        with pytest.raises(ValueError, match="challenge_identifier_mismatch|binding_mismatch"):
+            observe()
+        assert len(requests) == 2
+        assert requests[0]["nonce"] != requests[1]["nonce"]

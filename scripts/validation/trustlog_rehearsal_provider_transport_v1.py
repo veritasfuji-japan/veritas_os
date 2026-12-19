@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import re
 import socket
@@ -17,6 +18,7 @@ from threading import Lock
 from time import monotonic
 
 from scripts.validation import trustlog_cross_host_preflight_v1 as preflight
+from scripts.validation import trustlog_cross_host_local_measurement_v1 as local
 from veritas_os.audit.custody_transport_deadline import ConnectionDeadline
 from veritas_os.audit.signed_clock_observation import SignedClockPolicy
 from veritas_os.audit.signed_epoch_status import EpochStatusPolicy
@@ -65,6 +67,40 @@ class Endpoint:
             raise ProviderTransportError("provider_endpoint_invalid")
 
 
+def endpoint_identity(endpoint, plan_sha256):
+    """Hash public transport configuration plus the exact plan identity.
+
+    The operator retains this digest independently before use. Local
+    certificate/key paths are trusted provisioning inputs, not peer data.
+    """
+    if type(endpoint) is not Endpoint or not preflight._digest(plan_sha256):
+        raise ProviderTransportError("provider_endpoint_invalid")
+    try:
+        fd = local._directory(endpoint.client_cert.parent)
+        try:
+            cert_digest, _, _ = local._read_at(
+                fd, endpoint.client_cert.name, local.MAX_PUBLIC_BYTES)
+        finally:
+            os.close(fd)
+    except (OSError, preflight.PlanError):
+        raise ProviderTransportError("provider_client_certificate_unavailable") from None
+    return sha256(preflight.canonical_plan({
+        "format": "trustlog-rehearsal-provider-endpoint/v1",
+        "plan_sha256": plan_sha256, "kind": endpoint.kind,
+        "hostname": endpoint.hostname, "loopback_port": endpoint.port,
+        "ca_sha256": endpoint.ca_sha256, "leaf_sha256": endpoint.leaf_sha256,
+        "client_certificate_pem_sha256": cert_digest,
+        "timeout_ms": endpoint.timeout_ms,
+    })).hexdigest()
+
+
+def _require_endpoint(endpoint, plan_sha256, expected_endpoint_sha256):
+    if not preflight._digest(expected_endpoint_sha256):
+        raise ProviderTransportError("provider_external_endpoint_pin_required")
+    if endpoint_identity(endpoint, plan_sha256) != expected_endpoint_sha256:
+        raise ProviderTransportError("provider_endpoint_pin_mismatch")
+
+
 def _read_exact(connection, deadline, size):
     data = bytearray()
     while len(data) < size:
@@ -81,8 +117,9 @@ def _frame(data):
     return len(data).to_bytes(4, "big") + data
 
 
-def _request(endpoint, data):
+def _request(endpoint, data, plan_sha256, expected_endpoint_sha256):
     deadline = ConnectionDeadline(monotonic(), endpoint.timeout_ms / 1000)
+    _require_endpoint(endpoint, plan_sha256, expected_endpoint_sha256)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.hostname_checks_common_name = False
@@ -91,6 +128,8 @@ def _request(endpoint, data):
     # Certificate/key provisioning is trusted local operator configuration.
     context.load_cert_chain(endpoint.client_cert, endpoint.client_key,
                             password=lambda: b"")
+    _require_endpoint(endpoint, plan_sha256, expected_endpoint_sha256)
+    deadline.remaining()
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as raw:
         deadline.arm(raw)
         raw.connect(("127.0.0.1", endpoint.port))
@@ -112,11 +151,11 @@ def _request(endpoint, data):
             return artifact
 
 
-def bind_provider(plan_raw, expected_sha256, policy, endpoint):
+def bind_provider(plan_raw, expected_sha256, policy, endpoint, *, expected_endpoint_sha256):
     """Bind actual immutable policy to frozen plan, return bounded callback.
 
-    Endpoint TLS pins are separately operator-pinned; v1 plan pins concern
-    custody TLS, not the provider. This does not consume a measurement report
+    The separate externally retained endpoint digest binds provider TLS
+    configuration to the exact v1 plan; v1 custody pins are unchanged. This does not consume a measurement report
     as authority or prove that a remote peer requires client authentication.
     """
     preflight.validate_plan(plan_raw, expected_sha256)
@@ -133,6 +172,7 @@ def bind_provider(plan_raw, expected_sha256, policy, endpoint):
     ):
         raise ProviderTransportError("provider_policy_binding_mismatch")
 
+    _require_endpoint(endpoint, expected_sha256, expected_endpoint_sha256)
     lock = Lock()
     used = set()
 
@@ -157,7 +197,7 @@ def bind_provider(plan_raw, expected_sha256, policy, endpoint):
         if len(data) > MAX_REQUEST:
             raise ProviderTransportError("provider_request_size_invalid")
         try:
-            return _request(endpoint, data)
+            return _request(endpoint, data, expected_sha256, expected_endpoint_sha256)
         except (OSError, ValueError) as exc:
             if isinstance(exc, ProviderTransportError):
                 raise

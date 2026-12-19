@@ -11,8 +11,14 @@ Each operator must separately provision an explicit provider CA digest,
 exact provider server leaf digest, DNS SAN, local client certificate and
 key, and a private loopback forwarding port. These are NOT the v1
 plan's custody TLS pins. Do not derive them from a peer response.
-Provider endpoint pin freeze and actual measured-input-to-launch
-binding are still required before cross-host execution. No DNS lookup,
+Freeze a separate endpoint digest using endpoint_identity(endpoint, plan_sha256)
+under reviewer control before execution. It binds kind, plan digest, hostname,
+loopback port, exact CA/leaf pins, client certificate PEM digest and timeout.
+Pass the independently retained value as expected_endpoint_sha256 to
+bind_provider; do not derive it from the endpoint being verified. Recheck
+before and after loading the client identity. This is not atomic file-use
+binding; the trusted operator must keep local key/cert paths stable.
+Actual measured-input-to-launch binding remains required before cross-host execution. No DNS lookup,
 proxy, public listener, tunnel creation or remote administration.
 Client certificate configured does not establish remote enforcement.
 
@@ -32,5 +38,7 @@ filesystem/configuration calls are not forcibly cancelled. No claim
 of continuous validity, independent administration, remote enforcement
 or execution authority.
 
-Dedicated CI: 15 new synthetic client cases + 572 retained = 587.
+Dedicated CI: 29 synthetic client cases + 572 retained = 601.
+Includes endpoint substitution, missing pin, certificate mutation after
+binding, stalled handshake/header, drip response and signed replay over TLS.
 Real loopback TLS test fixture only; no Mac/VM result.
