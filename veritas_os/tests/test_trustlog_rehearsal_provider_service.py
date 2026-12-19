@@ -6,6 +6,8 @@ import json
 import ssl
 import socket
 from threading import Thread
+from time import sleep
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -54,13 +56,17 @@ def deadline():
 
 
 @contextmanager
-def running(raw, pin, policy, signer, observe, tls_material, identities, *, count=1, budget=4):
+def running(raw, pin, policy, signer, observe, tls_material, identities, *, count=1, budget=4, timeout_ms=3000):
     ca, cert, key = tls_material
     access, approved, _, _ = identities
+    directory = cert.parent / "sessions"
+    directory.mkdir(exist_ok=True)
+    config = dict(expected_sha256=pin, policy=policy, access=access, cert_path=cert,
+                  port=0, timeout_ms=timeout_ms, max_observations=budget, max_connections=16)
+    config_pin = service.service_identity(**config)
     with service.open_provider_service(
-        plan_raw=raw, expected_sha256=pin, policy=policy, signer=signer,
-        observe=observe, access=access, cert_path=cert, key_path=key,
-        timeout_ms=3000, max_observations=budget,
+        plan_raw=raw, signer=signer, observe=observe, key_path=key,
+        expected_service_sha256=config_pin, session_directory=directory, **config,
     ) as server:
         results = []
         thread = Thread(target=lambda: results.extend(server.serve_one() for _ in range(count)),
@@ -230,3 +236,161 @@ def test_actual_tls_oversize_request(plan, tls_material, identities):
                 conn.sendall((1025).to_bytes(4, "big"))
                 assert conn.recv(1) == b""
     assert results == ["REFUSED"]
+
+
+def options(plan, tls_material, identities):
+    raw, pin, policy, signer = setup(plan, "clock")
+    _, cert, key = tls_material
+    access, *_ = identities
+    directory = cert.parent / "sessions"
+    directory.mkdir()
+    config = dict(expected_sha256=pin, policy=policy, access=access, cert_path=cert,
+                  port=0, timeout_ms=3000, max_observations=4, max_connections=16)
+    return dict(plan_raw=raw, signer=signer, observe=lambda: ("2026-01-01T00:00:00Z", 50),
+                key_path=key, session_directory=directory,
+                expected_service_sha256=service.service_identity(**config), **config)
+
+
+@pytest.mark.parametrize("field", ["port", "timeout_ms", "max_observations", "max_connections",
+                                  "access", "cert_path", "missing_pin"])
+def test_server_config_pin_refuses_substitution(plan, tls_material, identities, field):
+    args = options(plan, tls_material, identities)
+    if field == "access":
+        args[field] = replace(args[field], allowed_client_sha256=("a" * 64,))
+    elif field == "cert_path":
+        args[field] = identities[1].cert_path
+    elif field == "missing_pin":
+        args["expected_service_sha256"] = ""
+    else:
+        args[field] += 1
+    with pytest.raises(service.ProviderServiceError):
+        with service.open_provider_service(**args):
+            pytest.fail("unexpected listener")
+    assert not list(args["session_directory"].iterdir())
+
+
+def test_restart_refuses_same_session_even_with_new_config(plan, tls_material, identities):
+    args = options(plan, tls_material, identities)
+    with service.open_provider_service(**args):
+        pass
+    with pytest.raises(service.ProviderServiceError, match="session_already_used"):
+        with service.open_provider_service(**args):
+            pytest.fail("reopened")
+    # Changing plan bytes without changing session ID cannot reset the marker.
+    changed = json.loads(args["plan_raw"])
+    changed["sequence"] += 1
+    args["plan_raw"] = preflight.canonical_plan(changed)
+    args["expected_sha256"] = sha256(args["plan_raw"]).hexdigest()
+    config = {k: args[k] for k in ("expected_sha256", "policy", "access", "cert_path",
+                                 "port", "timeout_ms", "max_observations", "max_connections")}
+    args["expected_service_sha256"] = service.service_identity(**config)
+    with pytest.raises(service.ProviderServiceError, match="session_already_used"):
+        with service.open_provider_service(**args):
+            pytest.fail("reopened")
+    assert len(list(args["session_directory"].iterdir())) == 1
+
+
+def test_concurrent_startup_claim_is_single_use(plan, tls_material, identities):
+    args = options(plan, tls_material, identities)
+    def launch():
+        try:
+            with service.open_provider_service(**args):
+                return "opened"
+        except service.ProviderServiceError as exc:
+            return str(exc)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda _: launch(), range(4)))
+    assert results.count("opened") == 1
+    assert results.count("provider_session_already_used") == 3
+
+
+def test_unavailable_session_directory_fails_closed(plan, tls_material, identities):
+    args = options(plan, tls_material, identities)
+    args["session_directory"].rmdir()
+    with pytest.raises(service.ProviderServiceError, match="claim_unavailable"):
+        with service.open_provider_service(**args):
+            pytest.fail("unexpected listener")
+
+
+def test_fresh_session_can_start(plan, tls_material, identities):
+    args = options(plan, tls_material, identities)
+    with service.open_provider_service(**args):
+        pass
+    changed = json.loads(args["plan_raw"])
+    changed["session_id"] = "fresh-session"
+    args["plan_raw"] = preflight.canonical_plan(changed)
+    args["expected_sha256"] = sha256(args["plan_raw"]).hexdigest()
+    config = {k: args[k] for k in ("expected_sha256", "policy", "access", "cert_path",
+                                 "port", "timeout_ms", "max_observations", "max_connections")}
+    args["expected_service_sha256"] = service.service_identity(**config)
+    with service.open_provider_service(**args):
+        pass
+    assert len(list(args["session_directory"].iterdir())) == 2
+
+
+@pytest.mark.parametrize("mode", ["handshake", "header", "drip"])
+def test_server_deadline_refuses_incomplete_requests(plan, tls_material, identities, mode):
+    raw, pin, policy, signer = setup(plan, "clock")
+    with running(raw, pin, policy, signer, lambda: pytest.fail("observed"),
+                 tls_material, identities, timeout_ms=800) as (ep, results):
+        with socket.create_connection(("127.0.0.1", ep.port), timeout=2) as tcp:
+            if mode == "handshake":
+                sleep(1.0)
+            else:
+                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                ctx.load_verify_locations(cadata=ep.ca_pem)
+                ctx.load_cert_chain(ep.client_cert, ep.client_key)
+                with ctx.wrap_socket(tcp, server_hostname="localhost") as conn:
+                    if mode == "header":
+                        conn.sendall(b"\0\0")
+                        sleep(1.0)
+                    else:
+                        conn.sendall((100).to_bytes(4, "big"))
+                        for _ in range(10):
+                            try:
+                                conn.sendall(b"x")
+                            except OSError:
+                                break
+                            sleep(0.12)
+        assert results == ["REFUSED"] or not results
+    assert results == ["REFUSED"]
+
+
+def test_late_observation_refused(plan, tls_material, identities):
+    raw, pin, policy, signer = setup(plan, "clock")
+    calls = []
+    def observe():
+        calls.append(True)
+        sleep(1)
+        return "2026-01-01T00:00:00Z", 50
+    with running(raw, pin, policy, signer, observe, tls_material, identities,
+                 timeout_ms=800) as (ep, results):
+        with pytest.raises(wire.ProviderTransportError):
+            bind(raw, pin, policy, ep)("one", "a" * 64)
+    assert calls == [True]
+    assert results == ["REFUSED"]
+
+
+def test_actual_observation_budget(plan, tls_material, identities):
+    raw, pin, policy, signer = setup(plan, "clock")
+    with running(raw, pin, policy, signer, lambda: ("2026-01-01T00:00:00Z", 50),
+                 tls_material, identities, count=2, budget=1) as (ep, results):
+        cb = bind(raw, pin, policy, ep)
+        assert cb("one", "a" * 64)
+        with pytest.raises(wire.ProviderTransportError):
+            cb("two", "b" * 64)
+    assert results == ["ARTIFACT_SENT", "REFUSED"]
+
+
+def test_connection_budget_counts_unauthenticated_peer(plan, tls_material, identities):
+    args = options(plan, tls_material, identities)
+    args.update(max_connections=1, max_observations=1)
+    config = {k: args[k] for k in ("expected_sha256", "policy", "access", "cert_path",
+                                 "port", "timeout_ms", "max_observations", "max_connections")}
+    args["expected_service_sha256"] = service.service_identity(**config)
+    with service.open_provider_service(**args) as server:
+        with socket.create_connection(("127.0.0.1", server.port), timeout=2):
+            pass
+        assert server.serve_one() == "REFUSED"
+        with pytest.raises(service.ProviderServiceError, match="connection_budget_exhausted"):
+            server.serve_one()

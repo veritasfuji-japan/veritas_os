@@ -1,13 +1,14 @@
 """Synthetic loopback provider service; not an independent trust authority.
 
 Explicit operator-owned signing keys and observation callbacks. No production
-listener, automatic enrollment, persistence, or execution authorization.
+listener, automatic enrollment, or execution authorization.
 """
 from __future__ import annotations
 
 from contextlib import contextmanager
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import socket
 import ssl
@@ -17,6 +18,7 @@ from time import monotonic
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from scripts.validation import trustlog_cross_host_preflight_v1 as plan_contract
+from scripts.validation import trustlog_cross_host_local_measurement_v1 as local
 from scripts.validation import trustlog_rehearsal_provider_transport_v1 as wire
 from veritas_os.audit.custody_tls_access import CustodyClientAccess
 from veritas_os.audit.custody_transport_deadline import ConnectionDeadline
@@ -168,6 +170,7 @@ class ProviderService:
                 return "NO_CONNECTION"
             self._connections += 1
             deadline = ConnectionDeadline(monotonic(), self._timeout_ms / 1000)
+            sending = False
             try:
                 with raw:
                     deadline.arm(raw)
@@ -181,11 +184,72 @@ class ProviderService:
                         request = wire._read_exact(conn, deadline, length)
                         artifact = self._handle(request, deadline)
                         deadline.arm(conn)
+                        sending = True
                         conn.sendall(wire._frame(artifact))
                         deadline.remaining()
                 return "ARTIFACT_SENT"
             except Exception:  # noqa: BLE001 -- no raw request or exception disclosure
-                return "REFUSED"
+                return "DELIVERY_UNKNOWN" if sending else "REFUSED"
+
+
+def _server_cert_digest(cert_path):
+    fd = local._directory(cert_path.parent)
+    try:
+        digest, _, _ = local._read_at(fd, cert_path.name, local.MAX_PUBLIC_BYTES)
+        return digest
+    finally:
+        os.close(fd)
+
+
+def service_identity(*, expected_sha256, policy, access, cert_path, port,
+                     timeout_ms, max_observations, max_connections):
+    """Public configuration digest retained outside the service before launch."""
+    return sha256(plan_contract.canonical_plan({
+        "format": "trustlog-rehearsal-provider-service-config/v1",
+        "plan_sha256": expected_sha256,
+        "kind": "clock" if type(policy) is SignedClockPolicy else "status",
+        "policy_sha256": policy.identity(),
+        "signer_key_sha256": sha256(policy.public_key).hexdigest(),
+        "server_certificate_pem_sha256": _server_cert_digest(cert_path),
+        "client_ca_sha256": sha256(access.client_ca_pem.encode("ascii")).hexdigest(),
+        "allowed_client_sha256": sorted(access.allowed_client_sha256),
+        "loopback_port": port, "timeout_ms": timeout_ms,
+        "max_observations": max_observations, "max_connections": max_connections,
+    })).hexdigest()
+
+
+def _claim_session(directory, plan, kind, pin, config_pin):
+    """Burn one session/role before listening, even if startup later fails.
+
+    Local POSIX exclusive create plus file and directory fsync. A retained,
+    operator-controlled directory is required; this is not rollback-proof
+    custody. No unlink or automatic recovery on partial writes.
+    """
+    name = sha256(plan_contract.canonical_plan({
+        "session_id": plan["session_id"], "kind": kind,
+    })).hexdigest() + ".used"
+    payload = plan_contract.canonical_plan({
+        "format": "trustlog-rehearsal-provider-session-used/v1",
+        "session_id": plan["session_id"], "kind": kind,
+        "plan_sha256": pin, "service_sha256": config_pin,
+    })
+    try:
+        fd = local._directory(directory)
+        try:
+            with os.fdopen(os.open(
+                name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o600, dir_fd=fd,
+            ), "wb") as record:
+                record.write(payload)
+                record.flush()
+                os.fsync(record.fileno())
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except FileExistsError:
+        raise ProviderServiceError("provider_session_already_used") from None
+    except OSError:
+        raise ProviderServiceError("provider_session_claim_unavailable") from None
 
 
 @contextmanager
@@ -193,15 +257,20 @@ def open_provider_service(
     *, plan_raw, expected_sha256, policy, signer, observe,
     access, cert_path, key_path, port=0, timeout_ms=2000,
     max_observations=4, max_connections=16,
+    expected_service_sha256, session_directory,
 ):
     """Open an explicitly provisioned synthetic service on IPv4 loopback.
 
     Callback and local key paths must be trusted. Blocking callbacks cannot
-    be forcibly cancelled; late outputs are refused. No persistence across
-    restart: a new service must use a fresh rehearsal/session.
+    be forcibly cancelled; late outputs are refused. A durable local startup
+    marker refuses the same session/role on restart in the retained directory.
     """
     if (
         type(access) is not CustodyClientAccess
+        or not isinstance(session_directory, Path) or not session_directory.is_absolute()
+        or not plan_contract._digest(expected_service_sha256)
+        or not access.client_ca_pem.isascii()
+        or any(not plan_contract._digest(p) for p in access.allowed_client_sha256)
         or not isinstance(cert_path, Path) or not cert_path.is_absolute()
         or not isinstance(key_path, Path) or not key_path.is_absolute()
         or cert_path == key_path
@@ -213,10 +282,21 @@ def open_provider_service(
         raise ProviderServiceError("provider_service_configuration_invalid")
     handle = _build_handler(
         plan_raw, expected_sha256, policy, signer, observe, max_observations)
+    def require_config():
+        actual = service_identity(expected_sha256=expected_sha256, policy=policy,
+            access=access, cert_path=cert_path, port=port, timeout_ms=timeout_ms,
+            max_observations=max_observations, max_connections=max_connections)
+        if actual != expected_service_sha256:
+            raise ProviderServiceError("provider_service_pin_mismatch")
+    require_config()
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(cert_path, key_path, password=lambda: b"")
     access.configure(context)
+    require_config()
+    _claim_session(session_directory, json.loads(plan_raw),
+        "clock" if type(policy) is SignedClockPolicy else "status",
+        expected_sha256, expected_service_sha256)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind(("127.0.0.1", port))
         listener.listen(4)
