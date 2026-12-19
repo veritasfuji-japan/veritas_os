@@ -92,9 +92,13 @@ def test_real_openssl_key_mismatch(tls_material, identities):
     _, cert, _ = tls_material
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
-    with pytest.raises(ssl.SSLError):
+    with pytest.raises(preflight.PlanError, match="^tls_identity_load_or_cleanup_unavailable$") as err:
         measured.load_measured_identity(context, cert, identities[1].key_path,
                                         check(sha256(cert.read_bytes()).hexdigest()))
+    # Verify the refusal was actually caused by OpenSSL, not a staging fault.
+    assert isinstance(err.value.__context__, ssl.SSLError)
+    assert err.value.__context__.reason == "KEY_VALUES_MISMATCH"
+    assert err.value.__cause__ is None and err.value.__suppress_context__
 
 
 def test_service_captured_certificate_checked_before_session_claim(plan, tls_material, identities, monkeypatch):
