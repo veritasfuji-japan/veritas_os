@@ -2,6 +2,7 @@
 from hashlib import sha256
 import os
 import ssl
+from pathlib import Path
 
 import pytest
 
@@ -81,7 +82,7 @@ def test_cleanup_after_load_failure(tmp_path):
         def load_cert_chain(self, c, k, **kwargs):
             paths.extend((c, k))
             raise ssl.SSLError("synthetic failure")
-    with pytest.raises(ssl.SSLError):
+    with pytest.raises(preflight.PlanError, match="tls_identity_load_or_cleanup_unavailable"):
         measured.load_measured_identity(Broken(), cert, key, check(sha256(b"certificate").hexdigest()))
     assert len(paths) == 2 and all(not p.exists() for p in paths)
     assert not paths[0].parent.exists()
@@ -139,3 +140,123 @@ def test_real_provider_tls_uses_measured_copies(plan, tls_material, identities, 
     assert results == ["ARTIFACT_SENT"]
     assert len(written) == 4
     assert all(not p.exists() and not p.parent.exists() for p in written)
+
+
+class NeverLoad:
+    def load_cert_chain(self, *args, **kwargs):
+        pytest.fail("TLS loading reached")
+
+
+@pytest.fixture
+def raw_identity(tmp_path):
+    cert, key = tmp_path / "cert", tmp_path / "key"
+    cert.write_bytes(b"certificate")
+    key.write_bytes(b"synthetic-private-marker")
+    return cert, key, check(sha256(cert.read_bytes()).hexdigest())
+
+
+@pytest.mark.parametrize("fault", ["cert", "key"])
+def test_partial_write_failure_removes_copies(raw_identity, monkeypatch, fault):
+    cert, key, require = raw_identity
+    original = measured._write_private
+    paths = []
+    def write(path, raw):
+        paths.append(path)
+        original(path, raw)
+        if path.name == fault + ".pem":
+            raise OSError("synthetic-private-marker")
+    monkeypatch.setattr(measured, "_write_private", write)
+    with pytest.raises(preflight.PlanError, match="^tls_identity_load_or_cleanup_unavailable$") as err:
+        measured.load_measured_identity(NeverLoad(), cert, key, require)
+    assert "synthetic-private-marker" not in str(err.value)
+    assert err.value.__cause__ is None and err.value.__suppress_context__
+    assert len(paths) == (1 if fault == "cert" else 2)
+    assert all(not p.parent.exists() for p in paths)
+
+
+@pytest.mark.parametrize("fault", ["directory", "certificate", "key"])
+def test_private_modes_checked_before_load(raw_identity, monkeypatch, fault):
+    cert, key, require = raw_identity
+    original = measured._write_private
+    temporary = measured.TemporaryDirectory
+    dirs = []
+    class ChangedDirectory(temporary):
+        def __enter__(self):
+            path = Path(super().__enter__())
+            dirs.append(path)
+            if fault == "directory":
+                path.chmod(0o755)
+            return str(path)
+    def write(path, raw):
+        original(path, raw)
+        if path.name == ("cert.pem" if fault == "certificate" else "key.pem"):
+            path.chmod(0o644)
+    monkeypatch.setattr(measured, "TemporaryDirectory", ChangedDirectory)
+    monkeypatch.setattr(measured, "_write_private", write)
+    with pytest.raises(preflight.PlanError, match="copy_permissions_invalid"):
+        measured.load_measured_identity(NeverLoad(), cert, key, require)
+    assert len(dirs) == 1 and not dirs[0].exists()
+
+
+def test_same_file_alias_refused(raw_identity, monkeypatch):
+    cert, _, require = raw_identity
+    monkeypatch.setattr(measured, "TemporaryDirectory",
+                        lambda **kw: pytest.fail("copy created"))
+    with pytest.raises(preflight.PlanError, match="file_alias"):
+        measured.load_measured_identity(NeverLoad(), cert, cert, require)
+
+
+def test_pin_mismatch_creates_no_temporary_files(raw_identity, monkeypatch):
+    cert, key, _ = raw_identity
+    monkeypatch.setattr(measured, "TemporaryDirectory",
+                        lambda **kw: pytest.fail("copy created"))
+    with pytest.raises(preflight.PlanError, match="certificate_pin_mismatch"):
+        measured.load_measured_identity(NeverLoad(), cert, key, check("a" * 64))
+
+
+@pytest.mark.parametrize("fault", ["raised", "silent"])
+def test_cleanup_failure_prevents_service_claim(plan, tls_material, identities, monkeypatch, fault):
+    args = options(plan, tls_material, identities)
+    temporary = measured.TemporaryDirectory
+    retained = []
+    class FailedCleanup(temporary):
+        def __exit__(self, *exc):
+            retained.append(self)
+            if fault == "raised":
+                raise OSError("synthetic-private-marker")
+    monkeypatch.setattr(measured, "TemporaryDirectory", FailedCleanup)
+    try:
+        with pytest.raises(preflight.PlanError, match="tls_identity_(load_or_cleanup_unavailable|cleanup_incomplete)") as err:
+            with service.open_provider_service(**args):
+                pytest.fail("listener reached")
+        assert not list(args["session_directory"].iterdir())
+        assert len(retained) == 1
+        assert "synthetic-private-marker" not in str(err.value)
+    finally:
+        for directory in retained:
+            directory.cleanup()
+
+
+def test_cleanup_failure_prevents_client_socket(plan, tls_material, identities, monkeypatch):
+    raw, pin, policy, _ = setup(plan, "clock")
+    ca, _, _ = tls_material
+    _, approved, _, _ = identities
+    ep = wire.Endpoint("clock", "localhost", 1, ca, sha256(ca.encode()).hexdigest(),
+        approved.server_leaf_sha256, approved.cert_path, approved.key_path, 2000)
+    callback = bind(raw, pin, policy, ep)
+    temporary = measured.TemporaryDirectory
+    retained = []
+    class FailedCleanup(temporary):
+        def __exit__(self, *exc):
+            retained.append(self)
+            raise OSError("synthetic-private-marker")
+    monkeypatch.setattr(measured, "TemporaryDirectory", FailedCleanup)
+    monkeypatch.setattr(wire.socket, "socket", lambda *a, **kw: pytest.fail("socket reached"))
+    try:
+        with pytest.raises(wire.ProviderTransportError, match="^provider_transport_unavailable$") as err:
+            callback("one", "a" * 64)
+        assert "synthetic-private-marker" not in str(err.value)
+        assert len(retained) == 1
+    finally:
+        for directory in retained:
+            directory.cleanup()

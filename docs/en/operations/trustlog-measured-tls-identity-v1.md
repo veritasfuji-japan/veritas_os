@@ -9,8 +9,15 @@ before OpenSSL loading. A private temporary directory holds exclusive
 Original-path rechecks remain; mismatch refuses before connection or
 session claim/listener. OpenSSL verifies the private key matches the
 certificate. No new private-key digest, output, log or persistence intended.
-Temporary files are removed on normal completion and exceptions; abrupt
-process death, filesystem persistence and secure erasure are not guaranteed.
+Directory and file type, effective-user ownership, exact 0700/0600 modes
+and file single-link count are checked before OpenSSL loads the copies.
+Write/load/cleanup OS errors are mapped to generic refusal codes without
+raw OS exception text; a surviving directory after normal cleanup refuses.
+No socket or session claim follows a failed load or cleanup. Cleanup is
+attempted on normal completion and exceptions, but cleanup failure, abrupt
+process death, filesystem persistence and secure erasure remain limitations.
+Retained files require trusted operator remediation; do not reuse the context.
+No guarantee against explicit inspection of Python exception internals.
 
 This closes the original certificate-path reopen gap under a trusted local
 operator, not a hostile same-user or root adversary. Temporary directory
@@ -20,4 +27,6 @@ checkout, role-input launch binding, independent time or cross-host proof.
 No production or CAGE changes. Existing session marker behavior unchanged.
 Next: measured verifier/custody input and runtime launch binding (3B).
 
-CI: 13 added cases + 645 retained = 658 expected.
+CI: 23 added cases + 645 retained = 668 expected. Includes partial writes,
+permission mutations, same-file alias, pin refusal before staging and
+raised/silent cleanup failures before service or client network activity.
