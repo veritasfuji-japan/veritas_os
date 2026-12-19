@@ -20,6 +20,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from scripts.validation import trustlog_cross_host_preflight_v1 as plan_contract
 from scripts.validation import trustlog_cross_host_local_measurement_v1 as local
 from scripts.validation import trustlog_rehearsal_provider_transport_v1 as wire
+from scripts.validation import trustlog_measured_tls_identity_v1 as measured_tls
 from veritas_os.audit.custody_tls_access import CustodyClientAccess
 from veritas_os.audit.custody_transport_deadline import ConnectionDeadline
 from veritas_os.audit.freshness_bound_snapshot import _bytes
@@ -204,13 +205,21 @@ def _server_cert_digest(cert_path):
 def service_identity(*, expected_sha256, policy, access, cert_path, port,
                      timeout_ms, max_observations, max_connections):
     """Public configuration digest retained outside the service before launch."""
+    return _service_identity(expected_sha256=expected_sha256, policy=policy,
+        access=access, cert_digest=_server_cert_digest(cert_path), port=port,
+        timeout_ms=timeout_ms, max_observations=max_observations,
+        max_connections=max_connections)
+
+
+def _service_identity(*, expected_sha256, policy, access, cert_digest, port,
+                      timeout_ms, max_observations, max_connections):
     return sha256(plan_contract.canonical_plan({
         "format": "trustlog-rehearsal-provider-service-config/v1",
         "plan_sha256": expected_sha256,
         "kind": "clock" if type(policy) is SignedClockPolicy else "status",
         "policy_sha256": policy.identity(),
         "signer_key_sha256": sha256(policy.public_key).hexdigest(),
-        "server_certificate_pem_sha256": _server_cert_digest(cert_path),
+        "server_certificate_pem_sha256": cert_digest,
         "client_ca_sha256": sha256(access.client_ca_pem.encode("ascii")).hexdigest(),
         "allowed_client_sha256": sorted(access.allowed_client_sha256),
         "loopback_port": port, "timeout_ms": timeout_ms,
@@ -291,7 +300,14 @@ def open_provider_service(
     require_config()
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
-    context.load_cert_chain(cert_path, key_path, password=lambda: b"")
+    def require_captured(digest):
+        actual = _service_identity(expected_sha256=expected_sha256, policy=policy,
+            access=access, cert_digest=digest, port=port, timeout_ms=timeout_ms,
+            max_observations=max_observations, max_connections=max_connections)
+        if actual != expected_service_sha256:
+            raise ProviderServiceError("provider_service_pin_mismatch")
+
+    measured_tls.load_measured_identity(context, cert_path, key_path, require_captured)
     access.configure(context)
     require_config()
     _claim_session(session_directory, json.loads(plan_raw),

@@ -19,6 +19,7 @@ from time import monotonic
 
 from scripts.validation import trustlog_cross_host_preflight_v1 as preflight
 from scripts.validation import trustlog_cross_host_local_measurement_v1 as local
+from scripts.validation import trustlog_measured_tls_identity_v1 as measured_tls
 from veritas_os.audit.custody_transport_deadline import ConnectionDeadline
 from veritas_os.audit.signed_clock_observation import SignedClockPolicy
 from veritas_os.audit.signed_epoch_status import EpochStatusPolicy
@@ -84,6 +85,10 @@ def endpoint_identity(endpoint, plan_sha256):
             os.close(fd)
     except (OSError, preflight.PlanError):
         raise ProviderTransportError("provider_client_certificate_unavailable") from None
+    return _endpoint_identity(endpoint, plan_sha256, cert_digest)
+
+
+def _endpoint_identity(endpoint, plan_sha256, cert_digest):
     return sha256(preflight.canonical_plan({
         "format": "trustlog-rehearsal-provider-endpoint/v1",
         "plan_sha256": plan_sha256, "kind": endpoint.kind,
@@ -126,8 +131,12 @@ def _request(endpoint, data, plan_sha256, expected_endpoint_sha256):
     context.load_verify_locations(cadata=endpoint.ca_pem)
     # No ambient root, DNS lookup, proxy, public address or automatic retry.
     # Certificate/key provisioning is trusted local operator configuration.
-    context.load_cert_chain(endpoint.client_cert, endpoint.client_key,
-                            password=lambda: b"")
+    def require_captured(digest):
+        if _endpoint_identity(endpoint, plan_sha256, digest) != expected_endpoint_sha256:
+            raise ProviderTransportError("provider_endpoint_pin_mismatch")
+
+    measured_tls.load_measured_identity(
+        context, endpoint.client_cert, endpoint.client_key, require_captured)
     _require_endpoint(endpoint, plan_sha256, expected_endpoint_sha256)
     deadline.remaining()
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as raw:
