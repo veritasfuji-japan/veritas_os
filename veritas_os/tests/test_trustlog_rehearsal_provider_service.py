@@ -229,6 +229,7 @@ def test_actual_tls_oversize_request(plan, tls_material, identities):
     with running(raw, pin, policy, signer, lambda: pytest.fail("observed"),
                  tls_material, identities) as (ep, results):
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         ctx.load_verify_locations(cadata=ep.ca_pem)
         ctx.load_cert_chain(ep.client_cert, ep.client_key)
         with socket.create_connection(("127.0.0.1", ep.port), timeout=2) as tcp:
@@ -338,6 +339,7 @@ def test_server_deadline_refuses_incomplete_requests(plan, tls_material, identit
                 sleep(1.0)
             else:
                 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                ctx.minimum_version = ssl.TLSVersion.TLSv1_2
                 ctx.load_verify_locations(cadata=ep.ca_pem)
                 ctx.load_cert_chain(ep.client_cert, ep.client_key)
                 with ctx.wrap_socket(tcp, server_hostname="localhost") as conn:
