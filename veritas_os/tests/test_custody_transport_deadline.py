@@ -18,6 +18,7 @@ from veritas_os.tests.test_signed_clock_observation import sample
 
 def _tls(port, ca):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_verify_locations(cadata=ca)
     return context.wrap_socket(
         socket.create_connection(("127.0.0.1", port), timeout=3),
@@ -159,4 +160,53 @@ def test_late_callback_does_not_return_success_receipt(profile, settings):
         with _tls(port, ca) as conn:
             conn.sendall(_get_head())
             assert not _read_response(conn)
+    assert len(calls) == 1
+
+
+def test_operation_cap_and_remaining_deadline_both_apply(monkeypatch):
+    now = 10.0
+    monkeypatch.setattr(transport, "monotonic", lambda: now)
+    deadline = transport.ConnectionDeadline(now, 10.0, 5.0)
+
+    class RecordingSocket:
+        def __init__(self):
+            self.timeouts = []
+
+        def settimeout(self, timeout):
+            self.timeouts.append(timeout)
+
+    sock = RecordingSocket()
+    deadline.arm(sock)
+    now = 14.0
+    deadline.arm(sock)
+    now = 18.0
+    deadline.arm(sock)
+    now = 20.0
+    with pytest.raises(TimeoutError, match="deadline_exceeded"):
+        deadline.arm(sock)
+    assert sock.timeouts == [5.0, 5.0, 2.0]
+
+
+@pytest.mark.parametrize("phase", ["handshake", "request_head"])
+def test_original_socket_operation_cap_preserved(settings, phase):
+    config, ca, calls = settings
+    # A longer connection lifetime must not relax the pre-existing
+    # maximum time for an individual socket operation.
+    with _running(config | {
+        "max_request_elapsed_ms": 500,
+        "transport_timeout_ms": 4000,
+        "max_observations": 1,
+    }) as port:
+        connection = (
+            socket.create_connection(("127.0.0.1", port), timeout=3)
+            if phase == "handshake" else _tls(port, ca)
+        )
+        with connection as idle:
+            started = time.monotonic()
+            if phase == "request_head":
+                idle.sendall(b"GET " + HEAD_PATH.encode() + b" HTTP/1.1\r\n")
+            assert idle.recv(1) == b""
+            assert time.monotonic() - started < 2.5
+        assert not calls
+        assert _request(port, ca)[0] == 200
     assert len(calls) == 1

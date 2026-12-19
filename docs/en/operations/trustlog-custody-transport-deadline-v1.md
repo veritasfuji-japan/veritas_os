@@ -5,7 +5,10 @@ HTTPS service, including the existing status and optional mTLS profile.
 An independent configurable transport_timeout_ms (100–30000 ms,
 default 10000) starts at accepted socket and covers TLS negotiation,
 request reading and response writes. Each socket operation is limited
-to the remaining absolute monotonic budget. TLS progress and partial
+to the smaller of the original max_request_elapsed_ms cap (default
+5000 ms) and the remaining absolute monotonic budget. This preserves
+the previous per-operation cap even when the new total deadline is
+longer. TLS progress and partial
 HTTP data do not renew it. Late results are not sent as a fresh
 successful response after a deadline check fails. Existing observation
 elapsed checks and maximum observation counts are not relaxed.
@@ -36,8 +39,12 @@ deployment or remote enforcement proof. Client DNS/TLS/read deadline
 hardening is a separate next step; existing client limits unchanged.
 No primary ledger, authorization, execution or external effect changes.
 
-Dedicated CI expects 19 new cases and 427 retained cases (446 total).
+Dedicated CI expects 22 new cases and 427 retained cases (449 total).
 Actual loopback TLS tests for stalled negotiation, intermittent header
 progress, oversized/malformed headers, EOF, normal subsequent request,
 late callback refusal, invalid limits; deterministic deadline
-non-renewal and monotonic regression tests. CI pending.
+non-renewal and monotonic regression tests. The test TLS client
+explicitly requires TLS 1.2 or newer. Three additional cases check
+the stricter cap selection, and real stalled handshake and request
+head refusal when the original operation cap is shorter than the
+connection deadline. CI pending.

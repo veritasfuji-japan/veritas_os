@@ -31,6 +31,7 @@ class ConnectionDeadline:
 
     started: float
     duration_seconds: float
+    operation_timeout_seconds: float | None = None
 
     def remaining(self) -> float:
         elapsed = monotonic() - self.started
@@ -39,8 +40,11 @@ class ConnectionDeadline:
         return self.duration_seconds - elapsed
 
     def arm(self, connection: socket.socket) -> None:
-        """Limit the next socket operation to the remaining total budget."""
-        connection.settimeout(self.remaining())
+        """Use the stricter of the original operation cap and remaining budget."""
+        remaining = self.remaining()
+        if self.operation_timeout_seconds is not None:
+            remaining = min(remaining, self.operation_timeout_seconds)
+        connection.settimeout(remaining)
 
 
 def read_request_head(

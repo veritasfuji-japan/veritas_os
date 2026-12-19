@@ -43,9 +43,11 @@ class _LoopbackTLS(HTTPServer):
 
     def __init__(self, port: int, handler: type[BaseHTTPRequestHandler],
                  context: ssl.SSLContext, timeout: float,
-                 client_access: CustodyClientAccess | None = None) -> None:
+                 client_access: CustodyClientAccess | None = None,
+                 *, operation_timeout: float) -> None:
         self._tls = context
         self._timeout = timeout
+        self._operation_timeout = operation_timeout
         self._client_access = client_access
         self.connection_deadline: ConnectionDeadline | None = None
         super().__init__(("127.0.0.1", port), handler)
@@ -53,7 +55,7 @@ class _LoopbackTLS(HTTPServer):
     def get_request(self) -> tuple[socket.socket, tuple[str, int]]:
         raw, address = super().get_request()
         connection = None
-        deadline = ConnectionDeadline(monotonic(), self._timeout)
+        deadline = ConnectionDeadline(monotonic(), self._timeout, self._operation_timeout)
         self.connection_deadline = deadline
         try:
             deadline.arm(raw)
@@ -105,8 +107,10 @@ def open_loopback_custody_service(
     Each eligible request must freshly satisfy it; no legacy fallback.
     Client access requires the authenticated-status configuration and
     checks the TLS peer before any HTTP request or observation budget.
-    An absolute accepted-connection deadline covers TLS and HTTP I/O;
-    trusted blocking callbacks are not forcibly cancelled.
+    An absolute accepted-connection deadline covers TLS and HTTP I/O.
+    The original max_request_elapsed_ms socket operation cap still applies;
+    the stricter remaining budget is used for each operation.
+    Trusted blocking callbacks are not forcibly cancelled.
     """
     if (
         not isinstance(history_path, Path) or not history_path.is_absolute()
@@ -291,7 +295,10 @@ def open_loopback_custody_service(
                 return
             self._respond(200, receipt)
 
-    server = _LoopbackTLS(port, Handler, context, transport_timeout_ms / 1000, client_access)
+    server = _LoopbackTLS(
+        port, Handler, context, transport_timeout_ms / 1000, client_access,
+        operation_timeout=max_request_elapsed_ms / 1000,
+    )
     try:
         yield server
     finally:
