@@ -16,4 +16,8 @@ provider policies are not yet bound to the measured public material by
 these wrappers; that is the next subphase. Tests include real SQLite
 reads and instrumented entrypoint path substitution, not full integrated
 network proof. A failed post-check cannot retract already sent responses.
-No production/CAGE changes. 12 additional cases + 668 = 680 expected.
+Recheck on normal and exceptional exit; compare exact staged inode and metadata,
+effective-user ownership and 0400 permissions. Detect same-byte replacement.
+Silent cleanup failure refuses successful completion; retained files need
+operator remediation. No production/CAGE changes.
+20 additional cases + 668 = 688 expected.

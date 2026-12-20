@@ -1,6 +1,8 @@
 """Frozen role inputs, real SQLite exports and actual path substitution."""
 from hashlib import sha256
 import sqlite3
+import json
+from pathlib import Path
 from contextlib import closing, contextmanager
 
 import pytest
@@ -106,7 +108,7 @@ def test_actual_entrypoint_arguments_use_staged_paths(exports, status_case, monk
     seen = []
     def inspect(**args):
         paths = [args["history_path"], args["epoch_context"].source_path,
-                 args["epoch_context"].retained_path"]
+                 args["epoch_context"].retained_path]
         if role == "verifier":
             paths.extend([args["snapshot_path"], args["witness_json_path"]])
         assert all(p.exists() and p.parent != folder for p in paths)
@@ -131,3 +133,77 @@ def test_missing_status_profile_refused(exports):
     raw, pin, repo, folder = exports
     with pytest.raises(preflight.PlanError, match="full_status_profile_required"):
         binding.verify_measured_inputs(raw, pin, repo, folder, {})
+
+
+@pytest.mark.parametrize("fault", ["mode", "replacement", "exception"])
+def test_staged_identity_changes_refused(exports, fault):
+    raw, pin, repo, folder = exports
+    with pytest.raises(preflight.PlanError, match="role_input_staged_changed"):
+        with binding.stage_role_inputs(raw, pin, "verifier", repo, folder) as paths:
+            path = paths["snapshot"]
+            if fault == "mode":
+                path.chmod(0o600)
+            elif fault == "replacement":
+                other = path.with_name("replacement")
+                other.write_bytes(path.read_bytes())
+                other.chmod(0o400)
+                other.replace(path)
+            else:
+                path.chmod(0o600)
+                path.write_bytes(b"changed")
+                raise RuntimeError("operation failed")
+    assert all(not path.exists() for path in paths.values())
+
+
+@pytest.mark.parametrize("fault", ["wal", "corrupt"])
+def test_pinned_unsafe_database_refused(exports, fault):
+    raw, _, repo, folder = exports
+    plan = json.loads(raw)
+    path = folder / "input-verifier_history"
+    if fault == "wal":
+        with closing(sqlite3.connect(path)) as conn:
+            assert conn.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        assert path.read_bytes()[18:20] == bytes((2, 2))
+    else:
+        data = bytearray(path.read_bytes())
+        data[100] = 255
+        path.write_bytes(data)
+    digest = sha256(path.read_bytes()).hexdigest()
+    for role in ("verifier", "custody"):
+        plan["input_sha256"][role + "_history"] = digest
+    raw = preflight.canonical_plan(plan)
+    with pytest.raises(preflight.PlanError, match="sqlite_export_invalid"):
+        with binding.stage_role_inputs(raw, sha256(raw).hexdigest(), "verifier", repo, folder):
+            pytest.fail("unsafe database staged")
+
+
+@pytest.mark.parametrize("role", ["verifier", "custody"])
+def test_missing_mtls_refused(exports, status_case, role):
+    raw, pin, repo, folder = exports
+    context, source, _ = status_case
+    configuration = {"epoch_context": context, "status_source": source()[0]}
+    with pytest.raises(preflight.PlanError, match="role_input_mtls_required"):
+        if role == "verifier":
+            binding.verify_measured_inputs(raw, pin, repo, folder, configuration)
+        else:
+            with binding.open_measured_custody(raw, pin, repo, folder, configuration):
+                pytest.fail("listener opened")
+
+
+def test_cleanup_failure_prevents_success(exports, monkeypatch):
+    raw, pin, repo, folder = exports
+    temporary = binding.TemporaryDirectory
+    retained = []
+    class FailedCleanup(temporary):
+        def __exit__(self, *exc):
+            retained.append(self)
+    monkeypatch.setattr(binding, "TemporaryDirectory", FailedCleanup)
+    try:
+        with pytest.raises(preflight.PlanError, match="role_input_cleanup_incomplete"):
+            with binding.stage_role_inputs(raw, pin, "custody", repo, folder) as paths:
+                assert all(p.exists() for p in paths.values())
+        assert len(retained) == 1
+        assert Path(retained[0].name).exists()
+    finally:
+        for directory in retained:
+            directory.cleanup()

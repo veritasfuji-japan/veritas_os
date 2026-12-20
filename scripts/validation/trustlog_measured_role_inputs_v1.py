@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import stat
 from tempfile import TemporaryDirectory
 
 from scripts.validation import trustlog_cross_host_preflight_v1 as preflight
@@ -58,6 +59,7 @@ def stage_role_inputs(plan_raw, expected_sha256, role, repo, directory):
         base = Path(temporary)
         private._require_private(base, directory=True)
         paths = {}
+        identities = {}
         fd = local._directory(directory)
         try:
             seen = set()
@@ -82,6 +84,7 @@ def stage_role_inputs(plan_raw, expected_sha256, role, repo, directory):
                     _sqlite_export(target, raw)
                 target.chmod(0o400)
                 paths[name] = target
+                identities[name] = local._identity(target.lstat())
             local._check_source(repo, plan["source_commit"])
             for name in names:
                 if name not in ("snapshot", "witness"):
@@ -89,19 +92,27 @@ def stage_role_inputs(plan_raw, expected_sha256, role, repo, directory):
         finally:
             os.close(fd)
         def recheck():
+            private._require_private(base, directory=True)
             handle = local._directory(base)
             try:
                 for name, path in paths.items():
                     if name not in ("snapshot", "witness"):
                         _no_sidecars(handle, path.name)
-                    digest, _, _ = local._read_at(handle, path.name, local.MAX_INPUT_BYTES)
-                    if digest != plan["input_sha256"][name]:
+                    digest, identity, _ = local._read_at(handle, path.name, local.MAX_INPUT_BYTES)
+                    info = path.lstat()
+                    if (digest != plan["input_sha256"][name]
+                            or identity != identities[name]
+                            or local._identity(info) != identity
+                            or info.st_uid != os.geteuid()
+                            or stat.S_IMODE(info.st_mode) != 0o400):
                         raise preflight.PlanError("role_input_staged_changed")
             finally:
                 os.close(handle)
         recheck()
-        yield dict(paths)
-        recheck()
+        try:
+            yield dict(paths)
+        finally:
+            recheck()
     if base.exists() or base.is_symlink():
         raise preflight.PlanError("role_input_cleanup_incomplete")
 
