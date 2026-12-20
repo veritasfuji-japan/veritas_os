@@ -8,11 +8,18 @@ from contextlib import contextmanager
 import json
 from hashlib import sha256
 from pathlib import Path
+import os
+import hmac
+import re
+import base64
+from cryptography import x509
+from cryptography.hazmat.primitives.serialization import Encoding
 import ssl
 from tempfile import TemporaryDirectory
 from dataclasses import replace
 
 from scripts.validation import trustlog_cross_host_preflight_v1 as preflight
+from scripts.validation import trustlog_cross_host_local_measurement_v1 as local
 from scripts.validation import trustlog_measured_role_inputs_v1 as inputs
 from scripts.validation import trustlog_measured_tls_identity_v1 as private
 from veritas_os.audit.authenticated_epoch_observation import EpochStatusSource
@@ -35,10 +42,15 @@ def _require(actual, expected, name):
 def _leaf(raw):
     try:
         text = raw.decode("ascii")
-        if (text.count("-----BEGIN CERTIFICATE-----") != 1
-                or text.count("-----END CERTIFICATE-----") != 1):
+        match = re.fullmatch(
+            r"-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=\r\n]+)"
+            r"-----END CERTIFICATE-----\r?\n?", text)
+        if match is None:
             raise ValueError("single certificate required")
-        return _digest(ssl.PEM_cert_to_DER_cert(text))
+        der = base64.b64decode("".join(match[1].splitlines()), validate=True)
+        if x509.load_der_x509_certificate(der).public_bytes(Encoding.DER) != der:
+            raise ValueError("certificate encoding mismatch")
+        return _digest(der)
     except (ValueError, UnicodeError):
         raise preflight.PlanError("public_config_certificate_invalid") from None
 
@@ -139,6 +151,23 @@ def bound_configuration(plan_raw, expected_sha256, role, configuration):
             for path, raw in ((cert_copy, cert), (key_copy, key)):
                 private._write_private(path, raw)
                 private._require_private(path)
+            identities = {path: local._identity(path.lstat())
+                          for path in (cert_copy, key_copy)}
+            base_identity = (base.stat().st_dev, base.stat().st_ino)
+
+            def recheck():
+                private._require_private(base, directory=True)
+                info = base.lstat()
+                if (info.st_dev, info.st_ino) != base_identity:
+                    raise preflight.PlanError("public_config_tls_staged_changed")
+                for path, expected in ((cert_copy, cert), (key_copy, key)):
+                    private._require_private(path)
+                    actual_identity, actual = private._capture(path)
+                    if (actual_identity != identities[path]
+                            or not hmac.compare_digest(actual, expected)):
+                        raise preflight.PlanError("public_config_tls_staged_changed")
+
+            recheck()
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT if role == "verifier"
                                      else ssl.PROTOCOL_TLS_SERVER)
             context.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -147,7 +176,11 @@ def bound_configuration(plan_raw, expected_sha256, role, configuration):
                 args["client_identity"] = replace(identity, cert_path=cert_copy, key_path=key_copy)
             else:
                 args.update(cert_path=cert_copy, tls_key_path=key_copy)
-            yield args
+            recheck()
+            try:
+                yield args
+            finally:
+                recheck()
         try:
             base.lstat()
         except FileNotFoundError:

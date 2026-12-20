@@ -141,3 +141,83 @@ def test_wrong_local_certificate_refused(config, identities, role):
     with pytest.raises(preflight.PlanError, match="public_config_mismatch:" + field):
         with binding.bound_configuration(raw, pin, role, args):
             pytest.fail("wrong leaf admitted")
+
+
+@pytest.mark.parametrize("role", ["verifier", "custody"])
+def test_wrong_key_refused(config, identities, role):
+    raw, pin, configs = config
+    args = dict(configs[role])
+    _, _, unlisted, _ = identities
+    if role == "verifier":
+        args["client_identity"] = replace(args["client_identity"], key_path=unlisted.key_path)
+    else:
+        args["tls_key_path"] = unlisted.key_path
+    with pytest.raises(preflight.PlanError, match="public_config_tls_unavailable"):
+        with binding.bound_configuration(raw, pin, role, args):
+            pytest.fail("wrong key admitted")
+
+
+@pytest.mark.parametrize("fault", ["mode", "replacement", "mutation", "exception"])
+def test_staged_tls_rechecked(config, fault):
+    raw, pin, configs = config
+    with pytest.raises(preflight.PlanError, match="tls_identity_copy_permissions_invalid|public_config_tls_staged_changed"):
+        with binding.bound_configuration(raw, pin, "custody", configs["custody"]) as args:
+            path = args["cert_path"]
+            if fault == "mode":
+                path.chmod(0o644)
+            elif fault == "replacement":
+                other = path.with_name("replacement")
+                other.write_bytes(path.read_bytes())
+                other.chmod(0o600)
+                other.replace(path)
+            else:
+                path.write_bytes(b"changed")
+                if fault == "exception":
+                    raise RuntimeError("controlled failure")
+    assert not path.exists()
+
+
+def test_cleanup_refusal(config, monkeypatch):
+    raw, pin, configs = config
+    retained = []
+    class FailedCleanup(binding.TemporaryDirectory):
+        def __exit__(self, *exc):
+            retained.append(self)
+    monkeypatch.setattr(binding, "TemporaryDirectory", FailedCleanup)
+    try:
+        with pytest.raises(preflight.PlanError, match="public_config_cleanup_incomplete"):
+            with binding.bound_configuration(raw, pin, "custody", configs["custody"]):
+                pass
+        assert len(retained) == 1
+    finally:
+        for directory in retained:
+            directory.cleanup()
+
+
+@pytest.mark.parametrize("field", ["deployment_id", "ledger_id", "epoch"])
+def test_scope_and_epoch_substitution(config, field):
+    raw, pin, configs = config
+    args = dict(configs["custody"])
+    if field == "epoch":
+        context = args["epoch_context"]
+        args["epoch_context"] = replace(context, anchor=replace(context.anchor, expected_epoch=2))
+    else:
+        args["scope"] = replace(args["scope"], **{field: "changed"})
+    with pytest.raises(preflight.PlanError, match="public_config_mismatch:" + field):
+        binding.require_configuration(raw, pin, "custody", args)
+
+
+@pytest.mark.parametrize("fault", ["multiple", "invalid", "trailing", "invalid_der"])
+def test_invalid_leaf_refused(config, fault):
+    _, _, configs = config
+    raw = configs["custody"]["cert_path"].read_bytes()
+    if fault == "multiple":
+        raw += raw
+    elif fault == "invalid":
+        raw = b"not a certificate"
+    elif fault == "trailing":
+        raw += b"unexpected"
+    else:
+        raw = b"-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\n"
+    with pytest.raises(preflight.PlanError, match="public_config_certificate_invalid"):
+        binding._leaf(raw)

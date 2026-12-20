@@ -16,4 +16,10 @@ same-user/root mutation, secure erasure or abrupt death. The plan does not
 pin every transport parameter, callback implementation or DNS resolution.
 Provider callback enforcement, full material provisioning and actual
 integrated network proof remain next. No production or CAGE changes.
-21 new cases + 688 retained = 709 expected.
+Strict single ASCII PEM certificate syntax and DER parsing; reject trailing
+material. Recheck private staging directory identity, exact file metadata,
+permissions, ownership and captured bytes before handing off and on normal
+or exceptional exit. Key bytes compared only in memory, never emitted.
+This does not eliminate the downstream path reopen race under a hostile
+same-user process, and post-check failure cannot retract sent responses.
+35 new cases + 688 retained = 723 expected.
