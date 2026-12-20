@@ -3,10 +3,11 @@
 No independent administration, live UTC, or execution authority is claimed.
 """
 from contextlib import closing, contextmanager, ExitStack
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from hashlib import sha256
 import json
 import sqlite3
+import ssl
 import subprocess
 from threading import Thread
 
@@ -15,6 +16,9 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from scripts.validation import trustlog_cross_host_preflight_v1 as preflight
 from scripts.validation import trustlog_measured_public_config_v1 as measured
+from scripts.validation import trustlog_provider_identity_separation_v1 as separation
+from veritas_os.audit.custody_tls_access import CustodyClientAccess, CustodyClientIdentity
+from veritas_os.tests.test_https_pinned_head_observer import _certs
 from scripts.validation import trustlog_rehearsal_provider_service_v1 as service
 from scripts.validation import trustlog_rehearsal_provider_transport_v1 as wire
 from veritas_os.audit.authenticated_epoch_observation import EpochStatusSource
@@ -168,10 +172,55 @@ def _provider(raw, pin, policy, signer, observe, server, access, approved, ca, d
     assert len(list(directory.iterdir())) == 1
 
 
+def _separate_material(folder):
+    ca, cert, key = _certs(folder / "server")
+    client_dir = folder / "client"
+    client_dir.mkdir()
+    client_ca, ca_key = client_dir / "ca.pem", client_dir / "ca.key"
+    client_cert, client_key = client_dir / "client.pem", client_dir / "client.key"
+    csr, ext = client_dir / "client.csr", client_dir / "ext.cnf"
+    ext.write_text("extendedKeyUsage=clientAuth\n")
+    def run(*args):
+        subprocess.run(["openssl", *args], check=True, capture_output=True)
+    run("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+        "-keyout", str(ca_key), "-out", str(client_ca), "-subj", "/CN=Provider Client CA")
+    run("req", "-newkey", "rsa:2048", "-nodes", "-keyout", str(client_key),
+        "-out", str(csr), "-subj", "/CN=Provider Client")
+    run("x509", "-req", "-days", "1", "-in", str(csr), "-CA", str(client_ca),
+        "-CAkey", str(ca_key), "-CAcreateserial", "-out", str(client_cert), "-extfile", str(ext))
+    client = CustodyClientIdentity(client_cert, client_key,
+                                   digest(ssl.PEM_cert_to_DER_cert(cert.read_text())))
+    access = CustodyClientAccess(client_ca.read_text(),
+                                (digest(ssl.PEM_cert_to_DER_cert(client_cert.read_text())),))
+    return separation.RoleTLS(ca, cert, key, access, client)
+
+
+@pytest.fixture
+def separated(provision, tmp_path):
+    raw, pin, _, _, _, _, server, _, _, _, _, _, access, approved, ca = provision
+    materials = {"custody": separation.RoleTLS(ca, server["cert_path"], server["tls_key_path"],
+                                               access, approved)}
+    for kind in ("clock", "status"):
+        materials[kind] = _separate_material(tmp_path / (kind + "-tls"))
+    manifest = separation.manifest_bytes(pin, materials)
+    manifest_pin = digest(manifest)
+    separation.require_separation(raw, pin, manifest, manifest_pin, materials)
+    return materials, manifest, manifest_pin
+
+
+@pytest.mark.parametrize("identity_profile", ["shared_baseline", "separated"])
 @pytest.mark.parametrize("scenario", ["active", "second_custody_status_revoked"])
-def test_full_measured_network_path(provision, tmp_path, scenario, record_property):
+def test_full_measured_network_path(provision, tmp_path, scenario, identity_profile, request, record_property):
     (raw, pin, repo, materials, originals, args, server, epoch, clock,
      clock_signer, status, status_signer, access, approved, ca) = provision
+    common_tls = separation.RoleTLS(ca, server["cert_path"], server["tls_key_path"], access, approved)
+    role_tls = {role: common_tls for role in separation.ROLES}
+    if identity_profile == "separated":
+        role_tls, manifest, manifest_pin = request.getfixturevalue("separated")
+        separation.require_separation(raw, pin, manifest, manifest_pin, role_tls)
+        record_property("provider_identity_manifest_sha256", manifest_pin)
+    record_property("tls_identity_profile", identity_profile)
+    clock_tls, status_tls = role_tls["clock"], role_tls["status"]
     plan = json.loads(raw)
     counts = {"clock": 0, "status": 0}
     artifacts = {"clock": [], "status": []}
@@ -195,11 +244,15 @@ def test_full_measured_network_path(provision, tmp_path, scenario, record_proper
         return request
     with ExitStack() as stack:
         clocks, clock_results = stack.enter_context(_provider(
-            raw, pin, clock, clock_signer, clock_observe, server, access, approved,
-            ca, tmp_path / "clock-sessions", expected))
+            raw, pin, clock, clock_signer, clock_observe,
+            {"cert_path": clock_tls.cert_path, "tls_key_path": clock_tls.key_path},
+            clock_tls.access, clock_tls.client, clock_tls.server_ca,
+            tmp_path / "clock-sessions", expected))
         statuses, status_results = stack.enter_context(_provider(
-            raw, pin, status, status_signer, status_observe, server, access, approved,
-            ca, tmp_path / "status-sessions", expected))
+            raw, pin, status, status_signer, status_observe,
+            {"cert_path": status_tls.cert_path, "tls_key_path": status_tls.key_path},
+            status_tls.access, status_tls.client, status_tls.server_ca,
+            tmp_path / "status-sessions", expected))
         common = {"epoch_context": epoch, "trusted_witness_key": args["trusted_witness_key"]}
         custody = stack.enter_context(measured.open_bound_custody(
             raw, pin, repo, materials["custody"], server | common | {
@@ -241,3 +294,34 @@ def test_full_measured_network_path(provision, tmp_path, scenario, record_proper
     record_property("plan_sha256", pin)
     record_property("execution_authority", False)
     record_property("independent_administration_verified", False)
+
+
+@pytest.mark.parametrize("fault", ["role_swap", "ca_swap", "client_swap", "wrong_pin",
+                                  "shared_role", "custody_plan"])
+def test_identity_separation_refuses(provision, separated, fault):
+    raw, pin = provision[:2]
+    materials, manifest, manifest_pin = separated
+    materials = dict(materials)
+    clock, status = materials["clock"], materials["status"]
+    if fault == "role_swap":
+        materials["clock"], materials["status"] = status, clock
+    elif fault == "ca_swap":
+        materials["clock"] = replace(clock, server_ca=status.server_ca)
+    elif fault == "client_swap":
+        materials["clock"] = replace(clock, client=replace(status.client,
+            server_leaf_sha256=clock.client.server_leaf_sha256), access=status.access)
+    elif fault == "wrong_pin":
+        manifest_pin = "f" * 64
+    elif fault == "shared_role":
+        materials["clock"] = status
+        manifest = separation.manifest_bytes(pin, materials)
+        manifest_pin = digest(manifest)
+    else:
+        materials["custody"], materials["clock"] = clock, materials["custody"]
+        manifest = separation.manifest_bytes(pin, materials)
+        manifest_pin = digest(manifest)
+    reason = {"role_swap": "manifest_material_mismatch", "ca_swap": "manifest_material_mismatch",
+              "client_swap": "manifest_material_mismatch", "wrong_pin": "manifest_pin_mismatch",
+              "shared_role": "identity_reused", "custody_plan": "custody_plan_mismatch"}[fault]
+    with pytest.raises(preflight.PlanError, match=reason):
+        separation.require_separation(raw, pin, manifest, manifest_pin, materials)
