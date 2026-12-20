@@ -38,6 +38,8 @@ PRODUCT_EXACT = frozenset({
     ".github/workflows/main.yml",
     ".github/workflows/production-validation.yml",
     "openapi.yaml",
+    # Reviewed product architecture proposal only; not an architecture prefix.
+    "docs/en/architecture/required-control-evidence-commitment-v1.md",
     "docs/en/validation/bind-coverage-evidence.latest.json",
     "docs/en/validation/bind-coverage-evidence.latest.md",
 })
