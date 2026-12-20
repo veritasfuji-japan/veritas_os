@@ -42,11 +42,10 @@ def _parse_timestamp(value: str) -> datetime:
     return parsed
 
 
-class RequiredControlCommitmentBody(BaseModel):
-    """All fields mandatory, including an explicit nullable approval digest."""
+class _RequiredControlEvidenceFields(BaseModel):
+    """Shared verified evidence fields; no consumption claim."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
-    format_version: Literal["required-control-evidence-commitment/v1"]
     control_type: Literal["authoritative_reconciliation"]
     profile_id: Identifier
     profile_digest: Hash
@@ -76,7 +75,6 @@ class RequiredControlCommitmentBody(BaseModel):
     verifier_trust_policy_hash: Hash
     verification_time: Timestamp
     evidence_valid_until: Timestamp
-    consumed_at: Timestamp
     current_runtime_risk_hash: Hash
     current_authority_proof_digest: Hash
     current_human_approval_proof_digest: Hash | None
@@ -88,6 +86,24 @@ class RequiredControlCommitmentBody(BaseModel):
         if isinstance(data, dict) and data.get("required") is not True:
             raise RCECValidationError("RCEC_REQUIRED_FLAG_INVALID")
         return data
+
+class RequiredControlPreparedEvidence(_RequiredControlEvidenceFields):
+    """Non-authorizing, unconsumed evidence from one rehearsal verification."""
+
+    format_version: Literal["required-control-prepared-evidence/v1"]
+
+    @model_validator(mode="after")
+    def validate_prepared_window(self):
+        if _parse_timestamp(self.verification_time) >= _parse_timestamp(self.evidence_valid_until):
+            raise RCECValidationError("RCEC_TIME_WINDOW_INVALID")
+        return self
+
+
+class RequiredControlCommitmentBody(_RequiredControlEvidenceFields):
+    """Historical consumption fields; not a proof of database commit."""
+
+    format_version: Literal["required-control-evidence-commitment/v1"]
+    consumed_at: Timestamp
 
     @model_validator(mode="after")
     def validate_window(self):

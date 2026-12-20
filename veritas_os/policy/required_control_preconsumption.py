@@ -32,12 +32,16 @@ from veritas_os.policy.required_control_deployment_profile import (
     RequiredControlDeploymentProfile,
     RequiredControlExpectedContext,
 )
+from veritas_os.policy.required_control_evidence_commitment import (
+    RequiredControlPreparedEvidence,
+    canonical_timestamp,
+)
 from veritas_os.policy.required_control_policy_selection import (
     select_required_control_policy,
 )
 
 
-async def rehearse_required_control_preconsumption(
+async def prepare_required_control_evidence(
     artifact: Any,
     *,
     issuance_source_inputs: NativeAuthorizationSourceInputs,
@@ -50,14 +54,11 @@ async def rehearse_required_control_preconsumption(
     expected: RequiredControlExpectedContext,
     reconciliation_capability_proof: VerifiedReconciliationCapabilityEvidence,
     reconciliation_capability_trust_policy: ReconciliationCapabilityVerifierTrustPolicy,
-) -> NoReturn:
-    """Require native and capability checks, then stop at the persistence hold.
+) -> RequiredControlPreparedEvidence:
+    """Derive non-authorizing evidence from fresh native and capability checks.
 
-    No store, credential resolver, transport, optional policy, raw evidence
-    or previously selected policy is accepted. The final refusal indicates
-    checks completed at this boundary, not consumption or authorization to
-    proceed. In this rehearsal, operation_id is the verified intended_action;
-    route/effect-boundary provenance remains a trusted deployment assumption.
+    No consumed_at, consumption record, store or permit is produced.
+    Deployment custody and route provenance remain trusted prerequisites.
     """
     if not isinstance(governance_inputs, RealBindAuthorizationGovernanceInputs):
         raise NativeAuthorizationConsumptionError("NABC_GOVERNANCE_INPUTS_REQUIRED")
@@ -73,7 +74,7 @@ async def rehearse_required_control_preconsumption(
         governance_inputs=governance_inputs,
         trust_inputs=trust_inputs,
     )
-    _, context, _ = _recheck_native_consumption_inputs(
+    risk, context, governance = _recheck_native_consumption_inputs(
         authorization,
         governance_inputs=governance_inputs,
         current_source_inputs=current_source_inputs,
@@ -110,6 +111,77 @@ async def rehearse_required_control_preconsumption(
     if reconciliation_capability_proof.evidence.valid_until is None:
         raise NativeAuthorizationConsumptionError("RCEC_EVIDENCE_EXPIRY_REQUIRED")
 
-    # RCEC-04 must introduce atomic commitment persistence before this hold
-    # can be replaced. Never call the legacy v1 record writer here.
+    proof = reconciliation_capability_proof
+    return RequiredControlPreparedEvidence(
+        format_version="required-control-prepared-evidence/v1",
+        control_type="authoritative_reconciliation",
+        profile_id=profile.profile_id,
+        profile_digest=selected.profile_digest,
+        policy_epoch=profile.policy_epoch,
+        route_id=profile.route_id,
+        effect_boundary_id=profile.effect_boundary_id,
+        required_policy_id=policy_id,
+        required_policy_digest=selected.policy_digest,
+        required=True,
+        authorization_id=authorization.authorization_id,
+        authorization_hash=authorization.authorization_hash,
+        execution_intent_id=authorization.execution_intent_id,
+        execution_intent_hash=authorization.execution_intent_hash,
+        bind_context_hash=authorization.bind_context_hash,
+        idempotency_key=authorization.idempotency_key,
+        endpoint_identity_binding_digest=context.endpoint_identity_binding_digest,
+        target_configuration_digest=profile.policy.target_configuration_digest,
+        credential_reference_digest=context.credential_reference_digest,
+        credential_scope_binding_digest=context.credential_scope_binding_digest,
+        capability_class=proof.evidence.capability_class.value,
+        evidence_digest=evidence_digest,
+        verification_proof_hash=proof_hash,
+        verifier_id=proof.verifier_id,
+        verifier_policy_id=proof.verifier_policy_id,
+        verifier_policy_hash=proof.verifier_policy_hash,
+        verifier_trust_policy_id=proof.trust_policy_id,
+        verifier_trust_policy_hash=proof.trust_policy_hash,
+        verification_time=canonical_timestamp(current),
+        evidence_valid_until=canonical_timestamp(
+            datetime.fromisoformat(proof.evidence.valid_until)
+        ),
+        current_runtime_risk_hash=risk.packet_hash,
+        current_authority_proof_digest=governance.authority_proof.verification_proof_hash,
+        current_human_approval_proof_digest=(
+            governance.human_approval_proof.verification_proof_hash
+            if governance.human_approval_proof
+            else None
+        ),
+        current_runtime_authority_digest=governance.runtime_result_digest,
+    )
+
+
+async def rehearse_required_control_preconsumption(
+    artifact: Any,
+    *,
+    issuance_source_inputs: NativeAuthorizationSourceInputs,
+    governance_inputs: RealBindAuthorizationGovernanceInputs,
+    trust_inputs: BindAuthorizationTrustInputs,
+    current_source_inputs: NativeAuthorizationSourceInputs,
+    current_runtime_risk_packet: Any,
+    now: datetime,
+    profiles: tuple[RequiredControlDeploymentProfile, ...],
+    expected: RequiredControlExpectedContext,
+    reconciliation_capability_proof: VerifiedReconciliationCapabilityEvidence,
+    reconciliation_capability_trust_policy: ReconciliationCapabilityVerifierTrustPolicy,
+) -> NoReturn:
+    """Retain the unconditional no-write hold after successful preparation."""
+    await prepare_required_control_evidence(
+        artifact,
+        issuance_source_inputs=issuance_source_inputs,
+        governance_inputs=governance_inputs,
+        trust_inputs=trust_inputs,
+        current_source_inputs=current_source_inputs,
+        current_runtime_risk_packet=current_runtime_risk_packet,
+        now=now,
+        profiles=profiles,
+        expected=expected,
+        reconciliation_capability_proof=reconciliation_capability_proof,
+        reconciliation_capability_trust_policy=reconciliation_capability_trust_policy,
+    )
     raise NativeAuthorizationConsumptionError("RCEC_ATOMIC_PERSISTENCE_NOT_AVAILABLE")
