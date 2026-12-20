@@ -274,3 +274,38 @@ def test_shallow_compatible_inputs_reject_mutated_frozen_bytes(tmp_path):
     target.write_bytes(target.read_bytes() + b"\n")
     with pytest.raises(AssertionError):
         frozen_test_inputs(tmp_path)
+
+
+RCEC_SPEC = "docs/en/architecture/required-control-evidence-commitment-v1.md"
+
+
+def test_rcec_spec_only_routes_product_without_legacy_success():
+    result = route.classify([RCEC_SPEC])
+    assert result["scope"] == "PRODUCT_ONLY"
+    assert result["historical_review_required"] is False
+    assert result["non_product_paths"] == []
+    assert result["legacy_live_gate_satisfied"] is None
+    assert result["phase5e_review_ready"] is False
+    assert result["execution_authority"] is False
+    assert result["scope_is_not_legacy_verification"] is True
+
+
+@pytest.mark.parametrize("path", [
+    "docs/en/architecture/required-control-evidence-commitment-v2.md",
+    "docs/en/architecture/unknown.md",
+    "docs/en/architecture/cage-rcec.md",
+    "docs/ja/architecture/required-control-evidence-commitment-v1.md",
+    RCEC_SPEC + ".bak",
+    "scripts/governance/route_cage_historical_review.py",
+    "tests/governance/test_cage_historical_review_scope.py",
+    "artifacts/cage/phase5e-review-manifest.json",
+    route.LEGACY,
+])
+def test_rcec_spec_does_not_exempt_other_paths(path):
+    result = route.classify([RCEC_SPEC, path])
+    assert result["scope"] == "HISTORICAL_REVIEW_REQUIRED"
+    assert result["historical_review_required"] is True
+    assert result["non_product_paths"] == [path]
+    assert result["legacy_live_gate_satisfied"] is None
+    assert result["phase5e_review_ready"] is False
+    assert result["execution_authority"] is False
