@@ -489,3 +489,142 @@ def test_operator_halt_blocks_decide_after_api_replacement(monkeypatch, tmp_path
         assert request(worker, "POST", "/v1/decide", {"query": "blocked"},
                        expected=503)["status"] == "HALTED"
         assert request(worker, "GET", "/v1/system/halt-status") == halt
+
+
+@pytest.mark.postgresql
+@pytest.mark.contention
+@pytest.mark.skipif(not os.getenv("VERITAS_DATABASE_URL"), reason="requires migrated PostgreSQL")
+@pytest.mark.parametrize(
+    ("intent_id", "receipt_id"),
+    [
+        pytest.param(
+            "b1b2c3d4e5f64abc8defabcdefabcdef",
+            "a1b2c3d4e5f64abc8defabcdefabcdef",
+            id="control-uuid",
+        ),
+        pytest.param(
+            "b1b2c3d4e5f64abc8defa08012345678",
+            "a1b2c3d4e5f64abc8defa09012345678",
+            id="phone-shaped-uuid",
+        ),
+    ],
+)
+def test_resume_audit_queue_preserves_native_uuid_lineage(
+    monkeypatch, tmp_path, intent_id, receipt_id,
+):
+    """Real outbox insert/commit/read/publish must preserve both lineage IDs."""
+    from uuid import UUID
+
+    from veritas_os.core import shared_halt, shared_halt_audit
+    from veritas_os.logging import paths, trust_log
+    from veritas_os.logging.encryption import decrypt, encrypt, generate_key
+    from veritas_os.policy.bind_artifacts import (
+        BindReceipt,
+        ExecutionIntent,
+        FinalOutcome,
+        find_bind_receipts,
+    )
+
+    assert UUID(hex=intent_id).version == UUID(hex=receipt_id).version == 4
+    assert UUID(hex=intent_id).hex == intent_id
+    assert UUID(hex=receipt_id).hex == receipt_id
+    deployment = "bri02-test-" + uuid4().hex
+    halt_id = "bri02-fixture-" + uuid4().hex
+    monkeypatch.setenv("VERITAS_ENV", "test")
+    monkeypatch.setenv("VERITAS_POSTURE", "dev")
+    monkeypatch.setenv("VERITAS_DEPLOYMENT_ID", deployment)
+    monkeypatch.setenv("VERITAS_HALT_BACKEND", "postgresql")
+    monkeypatch.setenv("VERITAS_ENCRYPTION_KEY", generate_key())
+    monkeypatch.setenv("VERITAS_TRUSTLOG_ENCRYPTION_PROVIDER", "env")
+    # Use isolated native files, real rotation helper, and no external mirror.
+    for module in (trust_log, paths):
+        monkeypatch.setattr(module, "LOG_DIR", tmp_path)
+        monkeypatch.setattr(module, "LOG_JSONL", tmp_path / "trust_log.jsonl")
+    monkeypatch.setattr(trust_log, "LOG_JSON", tmp_path / "trust_log.json")
+    monkeypatch.setattr(trust_log, "_append_stats", {"success": 0, "failure": 0})
+    monkeypatch.setattr(trust_log, "append_signed_decision", lambda *a, **k: {})
+    monkeypatch.setattr(trust_log, "local_worm_mirror_required", lambda: False)
+    monkeypatch.setattr(trust_log, "resume_s3_mirror_required", lambda: False)
+
+    intent = ExecutionIntent(
+        execution_intent_id=intent_id,
+        decision_id="dec-bri02",
+        request_id="req-bri02",
+        approval_context={"note": "Contact test@example.invalid"},
+    )
+    receipt = BindReceipt(
+        bind_receipt_id=receipt_id,
+        execution_intent_id=intent_id,
+        decision_id=intent.decision_id,
+        final_outcome=FinalOutcome.COMMITTED,
+        revalidation_context={"note": "Contact test@example.invalid"},
+    )
+
+    # Only insert a synthetic outbox row. Never change deployment halt state
+    # or exercise a real resume operation. Each transaction is committed
+    # before the next read, and cleanup touches only our unique test row.
+    try:
+        finalized = shared_halt_audit.queue_resume_audit(
+            halt_id, intent, receipt, encrypt_audit=encrypt,
+        )
+        with shared_halt.transaction() as conn:
+            row = conn.execute(
+                """SELECT receipt, audit_entries, published_at
+                   FROM deployment_resume_receipts
+                   WHERE deployment_id=%s AND halt_id=%s""",
+                (deployment, halt_id),
+            ).fetchone()
+        assert row is not None
+        persisted_receipt, encrypted, published_at = row
+        assert published_at is None
+        assert persisted_receipt == finalized
+        assert persisted_receipt["bind_receipt_id"] == receipt_id
+        assert encrypted.startswith("ENC:")
+        queued = json.loads(decrypt(encrypted))
+        assert [entry["kind"] for entry in queued] == [
+            "governance.execution_intent", "governance.bind_receipt",
+        ]
+        assert queued[0]["execution_intent"]["execution_intent_id"] == intent_id
+        assert queued[1]["bind_receipt"]["bind_receipt_id"] == receipt_id
+
+        assert shared_halt_audit.publish_next_resume_audit() is True
+        with shared_halt.transaction() as conn:
+            published = conn.execute(
+                """SELECT published_at FROM deployment_resume_receipts
+                   WHERE deployment_id=%s AND halt_id=%s""",
+                (deployment, halt_id),
+            ).fetchone()
+        assert published is not None and published[0] is not None
+        assert shared_halt_audit.publish_next_resume_audit() is False
+
+        lines = trust_log.LOG_JSONL.read_text(encoding="utf-8").splitlines()
+        assert len(lines) == 2
+        assert all(line.startswith("ENC:") for line in lines)
+        intent_entry, bind_entry = [json.loads(decrypt(line)) for line in lines]
+        assert intent_entry["kind"] == "governance.execution_intent"
+        assert bind_entry["kind"] == "governance.bind_receipt"
+        assert "test@example.invalid" not in json.dumps(
+            [intent_entry, bind_entry], ensure_ascii=False,
+        )
+        assert "〔メール〕" in intent_entry["execution_intent"]["approval_context"]["note"]
+        assert "〔メール〕" in bind_entry["bind_receipt"]["revalidation_context"]["note"]
+        # Keep the same observation shape for control and adverse IDs.
+        matches = find_bind_receipts(bind_receipt_id=receipt_id)
+        assert (
+            intent_entry["execution_intent_id"] == intent_id,
+            intent_entry["execution_intent"]["execution_intent_id"] == intent_id,
+            bind_entry["execution_intent_id"] == intent_id,
+            bind_entry["bind_receipt"]["execution_intent_id"] == intent_id,
+            bind_entry["bind_receipt_id"] == receipt_id,
+            bind_entry["bind_receipt"]["bind_receipt_id"] == receipt_id,
+            len(matches),
+        ) == (True, True, True, True, True, True, 1)
+        assert matches[0].execution_intent_id == intent_id
+        assert matches[0].final_outcome == FinalOutcome.COMMITTED
+    finally:
+        with shared_halt.transaction() as conn:
+            conn.execute(
+                """DELETE FROM deployment_resume_receipts
+                   WHERE deployment_id=%s AND halt_id=%s""",
+                (deployment, halt_id),
+            )
