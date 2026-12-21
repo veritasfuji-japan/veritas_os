@@ -1,0 +1,125 @@
+# GEAI-001 — historical audit reconciliation ledger v1
+
+2026-12-21. **DRAFT INVESTIGATION RECORD / OPEN / NO APPROVAL OR MERGE WAIVER.**
+
+Scope: PRs #2679–#2723; reference main `f3cdd6d834fd59d5933d2eb22611d2e615e3f73a`.
+45 inspected, 44 merged, 35 merged with a failed historical-review check
+on the observed final PR head, nine merged with historical-review skipped,
+one open. These are observed check states, not a count of authenticated
+exception approvals. Older PRs outside this interval are not assessed.
+The severity P0 is a proposed governance priority, not a confirmed
+execution incident.
+
+## Source-bound inventory
+
+F = merged, historical job failed; S = merged, historical job skipped;
+O = open, historical job failed at observed historical head. For F,
+the retrieved job logs showed HTTP 404 in artifact metadata lookup
+after historical pytest passed (4 cases for #2680, 12 for other F rows).
+No claim of a specific cause for every 404. All F rows have exception
+authorization UNKNOWN and change-impact assessment INCOMPLETE.
+A skipped check is neither historical success nor evidence of authorization.
+Source links identify live GitHub records; this ledger is not an archival
+copy of those logs.
+
+| PR | Observed head | Merge commit | Historical job | Status |
+| --- | --- | --- | --- | --- |
+| [#2679](https://github.com/veritasfuji-japan/veritas_os/pull/2679) | `6811606c0c911a33cf98000a98fe244a8357fa6f` | `36ead540118a92ac6705fa557474fd5d5b54c4cb` | [154165121849](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50011710128/job/154165121849) | F |
+| [#2680](https://github.com/veritasfuji-japan/veritas_os/pull/2680) | `b01d831eeef8091b572fcbcbf55ce49d0c127aab` | `e08cfcb98476c2e34444057a4c73428c4e37230e` | [153425042532](https://github.com/veritasfuji-japan/veritas_os/actions/runs/49798624441/job/153425042532) | F |
+| [#2681](https://github.com/veritasfuji-japan/veritas_os/pull/2681) | `df8117d8cf758eb52ed6d1ff5798f405c95dbad2` | `e0de2eaf55fd3d3c174bb4073cc126458da99fa8` | [153941875423](https://github.com/veritasfuji-japan/veritas_os/actions/runs/49944723382/job/153941875423) | S |
+| [#2682](https://github.com/veritasfuji-japan/veritas_os/pull/2682) | `4920a6c9a86885e118abc1a597bc005aa1ae8107` | `4f02485a51c55998674ba484e4c8a441dc12ab4b` | [154212720860](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50025337675/job/154212720860) | F |
+| [#2683](https://github.com/veritasfuji-japan/veritas_os/pull/2683) | `268919e91fb2f7e6ec17283e1c1c6800b6e77e57` | Not merged | [155700979225](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50461089221/job/155700979225) | O |
+| [#2684](https://github.com/veritasfuji-japan/veritas_os/pull/2684) | `137606c21c55a48a186652e86f60c441b13886d1` | `d5ce385de6cdae367d0ed669796d9caa475937fd` | [154259318232](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50038308968/job/154259318232) | S |
+| [#2685](https://github.com/veritasfuji-japan/veritas_os/pull/2685) | `f93f5f065c13f0ff45d33cb067cb071c380ccfc5` | `d21c1ac457826895160c2c9fe8b4a8d1ab512ddc` | [154352481665](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50066288151/job/154352481665) | F |
+| [#2686](https://github.com/veritasfuji-japan/veritas_os/pull/2686) | `b797d399fac615b5f15ffc5b49163184a36d5a71` | `6adedb09631928b6ca3c466ffb3a1defe5317cfe` | [154396058734](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50079192556/job/154396058734) | F |
+| [#2687](https://github.com/veritasfuji-japan/veritas_os/pull/2687) | `8321c487056d4e9185d9c89ffc44c3c9ef6395bb` | `f4dd706eb86f65c4208371c7770417ffb05dec2a` | [154427129613](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50088011274/job/154427129613) | F |
+| [#2688](https://github.com/veritasfuji-japan/veritas_os/pull/2688) | `9ed4b0e8b6b52fe83de307c42ad97280e41be128` | `0b06ebfe4d4d8669a32ddac0543dd6e3d8a0c6c0` | [154813397009](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50197856478/job/154813397009) | F |
+| [#2689](https://github.com/veritasfuji-japan/veritas_os/pull/2689) | `f43ca213f54a700a597f1f006eb01862f9b8ffdd` | `f24463bdc0aba5a894e7367f8e0574cdbb1da999` | [154834025524](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50203604538/job/154834025524) | F |
+| [#2690](https://github.com/veritasfuji-japan/veritas_os/pull/2690) | `aeecfe91517169d602e0dbf25964664ca9d0c1c8` | `6487844e97bd3aec45c1f0af1a98662b152cc11c` | [154852709190](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50209433989/job/154852709190) | F |
+| [#2691](https://github.com/veritasfuji-japan/veritas_os/pull/2691) | `b15f3406cc9e08c4b7ce45e431fe76a5c9a1d590` | `7918ee559f7d528c10e6c11c3dd44749b98699a3` | [154879642036](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50217606359/job/154879642036) | F |
+| [#2692](https://github.com/veritasfuji-japan/veritas_os/pull/2692) | `bb65d7d6fc1c12f0771daedf54b994078af0d5bd` | `eabce2828d86795d74b4a92987f9d6ef1e39bf4b` | [154920182327](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50230785006/job/154920182327) | F |
+| [#2693](https://github.com/veritasfuji-japan/veritas_os/pull/2693) | `c34f5f6e4b0158bd7fd48a18411792ed740211a3` | `fcdf8afcf3b691487af4f5748aaffb79cfaf3448` | [154933846110](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50234404186/job/154933846110) | F |
+| [#2694](https://github.com/veritasfuji-japan/veritas_os/pull/2694) | `ccbe1e11403f0fc3c078f296c78e9dc7eb05cb80` | `3fcb61ad44b884269d1cc7884d5e8359e643ad61` | [154969288541](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50245708202/job/154969288541) | F |
+| [#2695](https://github.com/veritasfuji-japan/veritas_os/pull/2695) | `dab3fe95b246380785c1b93b2ede7b9b86621496` | `c158c148d49c04a769c191c15edbf80901ff3bd7` | [155016578103](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50259811446/job/155016578103) | F |
+| [#2696](https://github.com/veritasfuji-japan/veritas_os/pull/2696) | `657675bf9cf4efafc7d115f5533fb00c3a251dc0` | `5282cee7e0e433b205729e2e945696934c091380` | [155054412605](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50270671842/job/155054412605) | F |
+| [#2697](https://github.com/veritasfuji-japan/veritas_os/pull/2697) | `1b31fcc6fcf6a67caf4c8bb15f8f2b7577a961b5` | `0f24b8a40582e161f760ffc26c220cf7c54548ff` | [155101191817](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50284549478/job/155101191817) | F |
+| [#2698](https://github.com/veritasfuji-japan/veritas_os/pull/2698) | `f93f2bdbd56c5ac5e36560d0be7fcc2ad31e09e3` | `969be3b256038e2aaed0d715ce3bc11752df136b` | [155126918431](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50291381554/job/155126918431) | F |
+| [#2699](https://github.com/veritasfuji-japan/veritas_os/pull/2699) | `7db2a1e0678d2840eca64de9ba5136e7e4100a8d` | `0d80af27f4dad9a00e92fef528a63551026b37a1` | [155272645522](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50334416553/job/155272645522) | F |
+| [#2700](https://github.com/veritasfuji-japan/veritas_os/pull/2700) | `a11baaa4d29e951ff4665d45dae97951f4fa64c7` | `31611fac67394c6ac50eb63ebdb48c6a281582ee` | [155295849281](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50341433078/job/155295849281) | F |
+| [#2701](https://github.com/veritasfuji-japan/veritas_os/pull/2701) | `290d2acd5f65d380765471086fd1373fe5f4f4d2` | `0785f6fb99abf18b997a9ea9a1db27b8847b319a` | [155324002508](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50349667931/job/155324002508) | F |
+| [#2702](https://github.com/veritasfuji-japan/veritas_os/pull/2702) | `dc7852a3f6b549f214f70a08363489a224848c7d` | `15f9c2b8a7c087d754fb3cb4e3bf5b83e78a0f1f` | [155396826981](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50370285632/job/155396826981) | F |
+| [#2703](https://github.com/veritasfuji-japan/veritas_os/pull/2703) | `8d4587660d27049aac4f038fed182b349aa30d08` | `42f52ec10ee0be9f731541cdac0246a61d205284` | [155556798748](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50416677447/job/155556798748) | F |
+| [#2704](https://github.com/veritasfuji-japan/veritas_os/pull/2704) | `c6b6c47f2de0832bdaa8981380fc936ee41f4fe9` | `041843eac2a8f057795173601ccae35c92c05552` | [155578443308](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50423028405/job/155578443308) | F |
+| [#2705](https://github.com/veritasfuji-japan/veritas_os/pull/2705) | `4edcb6865b51eff0d5268d34d262b150182ef0b8` | `f58eeb2fb50653a90d7736b28b883221b0bab9a2` | [155617694173](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50434695918/job/155617694173) | F |
+| [#2706](https://github.com/veritasfuji-japan/veritas_os/pull/2706) | `aca9736d45f5c1c7005f53243c1320665fa0ef7d` | `b255957fac64765e86c77081aa08cab4b8f6392f` | [155661013489](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50448470576/job/155661013489) | F |
+| [#2707](https://github.com/veritasfuji-japan/veritas_os/pull/2707) | `287b841ac95527f2d98a00d41182ee88dd29cebd` | `cee2b0a5523cb653e6b7415e3a0c5a807e61e42e` | [155680903241](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50454642117/job/155680903241) | F |
+| [#2708](https://github.com/veritasfuji-japan/veritas_os/pull/2708) | `c844fb5212ed7ac69969f0cd29dbc83d8b8af6bf` | `a27b8998e4e14b06c6dc1ea07bbcc8120a83f902` | [155715535072](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50465665836/job/155715535072) | F |
+| [#2709](https://github.com/veritasfuji-japan/veritas_os/pull/2709) | `5500ec286ecbc3583c3e1d73d2f9fc7eb464ddca` | `34b7598cacc993355225b67d378edbe65fa05e68` | [155767655370](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50482547408/job/155767655370) | F |
+| [#2710](https://github.com/veritasfuji-japan/veritas_os/pull/2710) | `2aa04bf454c753e824ccfa5e5ffc0704659c9847` | `5d42d70e35d57ad528145e41fee0287327951f64` | [155997045161](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50556382996/job/155997045161) | F |
+| [#2711](https://github.com/veritasfuji-japan/veritas_os/pull/2711) | `542188493d0316d9fe50186e9fe25637ef429895` | `bc180072c22203b93b83091eadd9d5fd2d5a7e40` | [156126568986](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50597918026/job/156126568986) | F |
+| [#2712](https://github.com/veritasfuji-japan/veritas_os/pull/2712) | `24b00a0b18e2cabc1d6639a2725d618cde4e5cbe` | `b3b1d23e7d8fa84c4a2d56f09660653f9d291c7c` | [156201171690](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50621834477/job/156201171690) | F |
+| [#2713](https://github.com/veritasfuji-japan/veritas_os/pull/2713) | `72e11515ae57309874a4aba80bd7de683d5227c2` | `f4a24ea9ff7769c91f49d60e070d71fc54c129d4` | [156216216768](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50626544039/job/156216216768) | F |
+| [#2714](https://github.com/veritasfuji-japan/veritas_os/pull/2714) | `673e0fb103ae24e5beb2fac95b0076aa20029097` | `c15d40f90ac99afa5770e162b6f2bf93ec1feb34` | [156232649663](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50631420706/job/156232649663) | F |
+| [#2715](https://github.com/veritasfuji-japan/veritas_os/pull/2715) | `5782c82d4dc0a93c78ac025b62c6bd0e308dae54` | `690b8f7acccabee28b4e3548219c8a51824cb34b` | [156266096788](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50642221746/job/156266096788) | S |
+| [#2716](https://github.com/veritasfuji-japan/veritas_os/pull/2716) | `e9688f416be41f2caaed2a7c3d401bfa9f72a9cc` | `692a451666d6e345e2d88f979550b22b3b3ac187` | [156255145541](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50639064367/job/156255145541) | F |
+| [#2717](https://github.com/veritasfuji-japan/veritas_os/pull/2717) | `e280e6f4e45f00588a765f6fe7c1c75778e471b4` | `d94fb823ca322950aa5c75af176f392758d4e0e9` | [156282689000](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50647722902/job/156282689000) | S |
+| [#2718](https://github.com/veritasfuji-japan/veritas_os/pull/2718) | `3bd19803c34bad1ec44e8523bcf228bae4221278` | `1fe8d7ccda896df02390c1c67dc7478d4cf76466` | [156304680881](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50654840247/job/156304680881) | S |
+| [#2719](https://github.com/veritasfuji-japan/veritas_os/pull/2719) | `83537c79a830f6f8765441d95b0b312f94595f46` | `38a2c946ccb33909cb51d135b76814dd4c35306d` | [156319194278](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50659529739/job/156319194278) | S |
+| [#2720](https://github.com/veritasfuji-japan/veritas_os/pull/2720) | `b21f3e045f505466f793d480e87c966bba471580` | `2b801a07d8c76b4bcd29d099b74c71cc03035305` | [156340792240](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50665920764/job/156340792240) | S |
+| [#2721](https://github.com/veritasfuji-japan/veritas_os/pull/2721) | `c528eeef48f316457ac3bd71f07b3ff50467ce4b` | `3ffd2cf6f647e23db7ededf0ec0424dd418d42a7` | [156435462209](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50696394527/job/156435462209) | S |
+| [#2722](https://github.com/veritasfuji-japan/veritas_os/pull/2722) | `36b0f3b99906687bd5c2f1ae1bcdcae8c12fe9a7` | `f3cdd6d834fd59d5933d2eb22611d2e615e3f73a` | [156514481125](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50721129383/job/156514481125) | S |
+| [#2723](https://github.com/veritasfuji-japan/veritas_os/pull/2723) | `d549c0b25f6e5f48c76de4949e42e0c515e7900d` | `6e68ee1ad87c6c2c42240279330071617d4e0e88` | [156491423988](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50713974494/job/156491423988) | F |
+
+#2683 subsequently updated to `c3e004375900337de929f1fb2215f4ebbf6584cd`;
+still draft, 94 success / one failed historical check
+([job 156575926600](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50740926028/job/156575926600)).
+This does not alter the retrospective counts.
+
+## Observed boundaries and unresolved conditions
+
+- #2679 separately failed candidate retrieval of 5B ID 10536845406
+  ([job 154162693870](https://github.com/veritasfuji-japan/veritas_os/actions/runs/50011709908/job/154162693870));
+  404 after recorded retention deadline, consistent with expiry, not proof of deletion.
+- #2679 records original 5A unavailable and private preservation of original
+  5B–D. Seven-archive integrity was previously recorded; fresh readback not
+  performed in this review. Reproduction never equals original recovery.
+- All 35 F PR changed-file lists were examined: four primarily CAGE
+  (#2679, #2680, #2716, #2723), one CPU runtime (#2682), 30 TrustLog
+  (#2685–#2714, including shared E2E CI change #2710).
+  Selected related diffs of six PRs examined, not exhaustive source review.
+- The comparison between #2679 merge and reference main found identical
+  Git blobs and returned contents for five verifier/observer modules and
+  three records (transition, candidate and custody observation).
+  Direct imports inspected; no direct TrustLog implementation import found
+  in those modules. This does not prove transitive or runtime isolation.
+- Full check pagination for heads with more than 100 checks, merge-time
+  chronology and formal exception authorization still require reconciliation.
+  The failure occurred before merge for #2679, #2680, #2682 and #2685–#2694
+  based on observed check timestamps; remaining F rows require explicit
+  timestamp reconciliation. No inference of a protection bypass from a
+  failed optional check alone.
+- Observed required checks on main: test (py3.11), test (py3.12);
+  non-admin enforcement. No protection change authorized by this ledger.
+
+## Disposition and closure requirements
+
+Retain historical failure records. Do not rerun until green as a substitute
+for missing original evidence. No blanket revert or blanket exception.
+Reconcile each F record with actual merge-time results, approval scope,
+approver and evidence; retain UNKNOWN where no verified record exists.
+Assess applicable change impact, including indirect dependencies and
+shared workflow/environment controls; correct individual defects if found.
+Restore seven exact private archives and verify with the frozen verifier;
+ask CAGE whether original 5A can be recovered. Separately review #2683
+and any successor trust/approval implementation. Adoption must never
+retroactively satisfy historical retrieval or confer execution authority.
+
+Product development resumption requires a separately reviewed impact
+policy and applicable required checks; it is distinct from bilateral
+CAGE successor adoption. Hold #2724/#2725 and keep #2683 draft pending
+review; these are recommendations, not enforced branch restrictions.
+
+GEAI-001 OPEN; CAGE successor BLOCKED_PENDING_VERIFIED_DUAL_APPROVAL.
+No measurement admission, joint execution, execution authority, production
+readiness or endorsement. No independent attestation. This record itself
+is not an approval, signature, recovery receipt or evidence of closure.
