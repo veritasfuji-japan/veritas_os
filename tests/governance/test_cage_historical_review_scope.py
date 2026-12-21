@@ -351,3 +351,76 @@ def test_rcec_inventory_never_exempts_mixed_or_unknown_paths(path):
     assert result["legacy_live_gate_satisfied"] is None
     assert result["phase5e_review_ready"] is False
     assert result["execution_authority"] is False
+
+
+def test_rcec_workflow_path_only_never_exempts():
+    assert route.classify([route.RCEC_WORKFLOW])["historical_review_required"] is True
+
+
+@pytest.mark.parametrize("event_kind", ["push", "pull_request"])
+@pytest.mark.parametrize("case,required", [
+    ("exact_addition", False),
+    ("wrong_blob", True),
+    ("executable", True),
+    ("symlink", True),
+    ("modify", True),
+    ("delete", True),
+    ("similar_path", True),
+    ("mixed_cage", True),
+    ("mixed_router", True),
+    ("mixed_unknown", True),
+])
+def test_workflow_scope_requires_exact_new_regular_blob(
+    source_bound_repo, tmp_path, monkeypatch, event_kind, case, required,
+):
+    git, base = source_bound_repo
+    # Test-only pin for a local inert fixture; production constant is separate.
+    content = "name: reviewed fixture\n"
+    blob = hashlib.sha1(
+        b"blob " + str(len(content.encode())).encode() + b"\x00" + content.encode()
+    ).hexdigest()
+    monkeypatch.setattr(route, "RCEC_WORKFLOW_BLOB", blob)
+    target = tmp_path / route.RCEC_WORKFLOW
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if case in {"modify", "delete"}:
+        target.write_text("name: old fixture\n")
+        git("add", ".")
+        git("commit", "-qm", "existing workflow")
+        base = git("rev-parse", "HEAD")
+    if event_kind == "pull_request":
+        git("checkout", "-qb", "candidate")
+    if case == "delete":
+        target.unlink()
+    elif case == "similar_path":
+        target.with_suffix(".yaml").write_text(content)
+    elif case == "symlink":
+        target.symlink_to("other.yml")
+    else:
+        target.write_text("name: substituted\n" if case == "wrong_blob" else content)
+    if case in {"mixed_cage", "mixed_router", "mixed_unknown"}:
+        path = {
+            "mixed_cage": "artifacts/cage/extra.json",
+            "mixed_router": "scripts/governance/route_cage_historical_review.py",
+            "mixed_unknown": ".github/workflows/unknown.yml",
+        }[case]
+        other = tmp_path / path
+        other.parent.mkdir(parents=True, exist_ok=True)
+        other.write_text("fixture")
+    git("add", "-A")
+    if case == "executable":
+        git("update-index", "--chmod=+x", route.RCEC_WORKFLOW)
+    git("commit", "-qm", "candidate")
+    head = git("rev-parse", "HEAD")
+    if event_kind == "pull_request":
+        git("checkout", "-q", "main")
+        git("merge", "--no-ff", "-qm", "synthetic merge", "candidate")
+        source = git("rev-parse", "HEAD")
+        event = {"pull_request": {"head": {"sha": head}, "base": {"sha": base}}}
+    else:
+        source = head
+        event = {"before": base, "after": head}
+    result = route.evaluate(event, source)
+    assert result["historical_review_required"] is required
+    assert result["legacy_live_gate_satisfied"] is None
+    assert result["phase5e_review_ready"] is False
+    assert result["execution_authority"] is False

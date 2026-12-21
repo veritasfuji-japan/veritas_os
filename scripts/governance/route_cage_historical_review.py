@@ -46,6 +46,10 @@ PRODUCT_EXACT = frozenset({
     "docs/en/validation/bind-coverage-evidence.latest.json",
     "docs/en/validation/bind-coverage-evidence.latest.md",
 })
+# One reviewed workflow addition, not a standing path exemption.
+RCEC_WORKFLOW = ".github/workflows/rcec-route-inventory-evidence.yml"
+RCEC_WORKFLOW_BLOB = "390ee5987d640f0def1326788eefc79789f686a3"
+
 PRODUCT_PREFIXES = (
     "veritas_os/api/", "veritas_os/core/", "veritas_os/policy/",
     "veritas_os/memory/", "veritas_os/tests/",
@@ -98,9 +102,13 @@ def is_product_path(path):
     return path in PRODUCT_EXACT or any(path.startswith(prefix) for prefix in PRODUCT_PREFIXES)
 
 
-def classify(paths):
+def _classify(paths, *, reviewed_workflow_addition=False):
     paths = sorted(set(paths))
-    outside = [path for path in paths if not is_product_path(path)]
+    outside = [
+        path for path in paths
+        if not is_product_path(path)
+        and not (path == RCEC_WORKFLOW and reviewed_workflow_addition is True)
+    ]
     required = not paths or bool(outside)
     return {
         "scope": "HISTORICAL_REVIEW_REQUIRED" if required else "PRODUCT_ONLY",
@@ -112,6 +120,32 @@ def classify(paths):
         "execution_authority": False,
         "scope_is_not_legacy_verification": True,
     }
+
+
+def classify(paths):
+    # Path-only callers cannot establish the reviewed workflow addition.
+    return _classify(paths)
+
+
+def _workflow_entry(ref):
+    # Exact path, NUL-delimited output. Git object identity includes mode.
+    raw = git("ls-tree", "-z", ref, "--", RCEC_WORKFLOW)
+    if not raw:
+        return None
+    expected = (
+        f"100644 blob {RCEC_WORKFLOW_BLOB}\t{RCEC_WORKFLOW}\0"
+    ).encode()
+    return raw == expected
+
+
+def _reviewed_workflow_addition(comparisons):
+    # Every comparison touching the path must be an absent -> pinned regular
+    # blob transition. Unchanged comparisons must not contradict that claim.
+    # Both PR ancestor/head and base/synthetic merge are independently checked.
+    return bool(comparisons) and all(
+        _workflow_entry(before) is None and _workflow_entry(after) is True
+        for before, after in comparisons
+    )
 
 
 def changed_paths(base, head):
@@ -135,12 +169,16 @@ def evaluate(event, source):
                 "PR synthetic merge parents do not match event")
         check_frozen(lambda p: show(head, p), lambda p: show(ANCHOR, p))
         ancestor = git("merge-base", base, head).decode().strip()
-        paths = changed_paths(ancestor, head) + changed_paths(base, source)
+        comparisons = [(ancestor, head), (base, source)]
     else:
         head, base = event["after"], event["before"]
         require(head == source and base != "0" * 40, "push source or prior commit unavailable")
-        paths = changed_paths(base, head)
-    return {**classify(paths), "source_sha": source, "base_sha": base, "head_sha": head,
+        comparisons = [(base, head)]
+    paths = [path for before, after in comparisons for path in changed_paths(before, after)]
+    reviewed_addition = (
+        RCEC_WORKFLOW in paths and _reviewed_workflow_addition(comparisons)
+    )
+    return {**_classify(paths, reviewed_workflow_addition=reviewed_addition), "source_sha": source, "base_sha": base, "head_sha": head,
             "format_version": "veritas-cage-historical-review-scope/v1"}
 
 
