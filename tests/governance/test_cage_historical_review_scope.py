@@ -430,3 +430,54 @@ def test_workflow_scope_requires_exact_new_regular_blob(
     assert result["legacy_live_gate_satisfied"] is None
     assert result["phase5e_review_ready"] is False
     assert result["execution_authority"] is False
+
+
+@pytest.mark.parametrize("paths,expected", [
+    (["frontend/app/page.tsx"], {"PRODUCT_CI"}),
+    (["veritas_os/policy/bind_artifacts.py"], {"PRODUCT_CI", "EVIDENCE_INTEGRITY"}),
+    (["veritas_os/logging/redact.py"], {"PRODUCT_CI", "EVIDENCE_INTEGRITY",
+                                      "CAGE_HISTORICAL", "ROUTING_REVIEW"}),
+    (["artifacts/cage/phase5e-review-manifest.json"], {"PRODUCT_CI", "EVIDENCE_INTEGRITY",
+                                                     "CAGE_HISTORICAL", "ROUTING_REVIEW"}),
+    (["frontend/app/page.tsx", "artifacts/cage/extra.json"],
+     {"PRODUCT_CI", "EVIDENCE_INTEGRITY", "CAGE_HISTORICAL", "ROUTING_REVIEW"}),
+    (["scripts/governance/route_cage_historical_review.py"],
+     {"PRODUCT_CI", "EVIDENCE_INTEGRITY", "CAGE_HISTORICAL", "ROUTING_REVIEW"}),
+    (["unknown.txt"], {"PRODUCT_CI", "EVIDENCE_INTEGRITY",
+                       "CAGE_HISTORICAL", "ROUTING_REVIEW"}),
+    ([], {"PRODUCT_CI", "EVIDENCE_INTEGRITY", "CAGE_HISTORICAL", "ROUTING_REVIEW"}),
+    ([".github/workflows/main.yml"], {"PRODUCT_CI", "ROUTING_REVIEW"}),
+    (["veritas_os/api/../policy/file.py"], {"PRODUCT_CI", "EVIDENCE_INTEGRITY",
+                                          "CAGE_HISTORICAL", "ROUTING_REVIEW"}),
+])
+def test_validation_domain_observation_never_authorizes(paths, expected):
+    observation = route.classify(paths)["validation_observation"]
+    assert set(observation["validation_domains"]) == expected
+    assert observation["mode"] == "OBSERVATION_ONLY"
+    assert observation["semantic_independence_verified"] is False
+    assert observation["authorizes_merge"] is False
+    assert observation["changes_historical_routing"] is False
+
+
+def test_bind_uuid_repair_scope_stays_historical_pending_review():
+    paths = [
+        "veritas_os/logging/redact.py",
+        "veritas_os/policy/bind_artifacts.py",
+        "veritas_os/tests/test_bind_artifacts.py",
+        "veritas_os/tests/test_bind_target_catalog_consistency.py",
+    ]
+    result = route.classify(paths)
+    assert result["historical_review_required"] is True
+    assert result["legacy_live_gate_satisfied"] is None
+    assert result["validation_observation"]["unresolved_paths"] == [
+        "veritas_os/logging/redact.py",
+    ]
+    assert "EVIDENCE_INTEGRITY" in result["validation_observation"]["validation_domains"]
+
+
+def test_observation_does_not_override_exact_reviewed_addition():
+    result = route._classify([route.RCEC_WORKFLOW], reviewed_workflow_addition=True)
+    assert result["historical_review_required"] is False
+    assert result["validation_observation"]["unresolved_paths"] == [route.RCEC_WORKFLOW]
+    assert result["validation_observation"]["authorizes_merge"] is False
+    assert result["legacy_live_gate_satisfied"] is None

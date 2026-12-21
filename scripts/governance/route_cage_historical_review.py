@@ -102,6 +102,40 @@ def is_product_path(path):
     return path in PRODUCT_EXACT or any(path.startswith(prefix) for prefix in PRODUCT_PREFIXES)
 
 
+def observe_validation_domains(paths):
+    """Conservative path hints only; never grant an exemption or a PASS."""
+    domains = {"PRODUCT_CI"}
+    unresolved = []
+    for path in sorted(set(paths)):
+        if not isinstance(path, str) or not path:
+            unresolved.append(path)
+            continue
+        lower = path.casefold()
+        if "cage" in lower:
+            domains.add("CAGE_HISTORICAL")
+        if lower.startswith(("veritas_os/logging/", "veritas_os/security/",
+                             "veritas_os/policy/", "veritas_os/core/",
+                             "veritas_os/governance/", "artifacts/")):
+            domains.add("EVIDENCE_INTEGRITY")
+        if lower.startswith((".github/workflows/", "scripts/governance/",
+                             "tests/governance/")):
+            domains.add("ROUTING_REVIEW")
+        if not is_product_path(path):
+            unresolved.append(path)
+    # An unknown path may touch any boundary. A path hint is not a semantic
+    # finding of independence, even when all paths are recognized.
+    if unresolved or not paths:
+        domains.update(("EVIDENCE_INTEGRITY", "CAGE_HISTORICAL", "ROUTING_REVIEW"))
+    return {
+        "mode": "OBSERVATION_ONLY",
+        "validation_domains": sorted(domains),
+        "unresolved_paths": unresolved,
+        "semantic_independence_verified": False,
+        "authorizes_merge": False,
+        "changes_historical_routing": False,
+    }
+
+
 def _classify(paths, *, reviewed_workflow_addition=False):
     paths = sorted(set(paths))
     outside = [
@@ -119,6 +153,7 @@ def _classify(paths, *, reviewed_workflow_addition=False):
         "phase5e_review_ready": False,
         "execution_authority": False,
         "scope_is_not_legacy_verification": True,
+        "validation_observation": observe_validation_domains(paths),
     }
 
 
