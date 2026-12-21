@@ -309,3 +309,45 @@ def test_rcec_spec_does_not_exempt_other_paths(path):
     assert result["legacy_live_gate_satisfied"] is None
     assert result["phase5e_review_ready"] is False
     assert result["execution_authority"] is False
+
+
+RCEC_INVENTORY_PATHS = [
+    "scripts/governance/audit_rcec_route_inventory.py",
+    "artifacts/rcec/route-inventory-baseline-v1.json",
+    "docs/en/operations/rcec-route-inventory-v1.md",
+    "veritas_os/tests/test_rcec_route_inventory.py",
+]
+
+
+@pytest.mark.parametrize("paths", [[p] for p in RCEC_INVENTORY_PATHS] + [RCEC_INVENTORY_PATHS])
+def test_rcec_inventory_routes_product_without_legacy_success(paths):
+    result = route.classify(paths)
+    assert result["scope"] == "PRODUCT_ONLY"
+    assert result["historical_review_required"] is False
+    assert result["non_product_paths"] == []
+    assert result["legacy_live_gate_satisfied"] is None
+    assert result["phase5e_review_ready"] is False
+    assert result["execution_authority"] is False
+    assert result["scope_is_not_legacy_verification"] is True
+
+
+@pytest.mark.parametrize("path", [
+    "scripts/governance/audit_rcec_route_inventory_v2.py",
+    "scripts/governance/audit_rcec_route_inventory.py.bak",
+    "scripts/governance/unknown.py",
+    "artifacts/rcec/route-inventory-baseline-v2.json",
+    "artifacts/rcec/route-inventory-baseline-v1.json.bak",
+    "artifacts/rcec/unknown.json",
+    "artifacts/cage/phase5e-review-manifest.json",
+    "scripts/governance/route_cage_historical_review.py",
+    "tests/governance/test_cage_historical_review_scope.py",
+    route.LEGACY,
+])
+def test_rcec_inventory_never_exempts_mixed_or_unknown_paths(path):
+    result = route.classify(RCEC_INVENTORY_PATHS + [path])
+    assert result["scope"] == "HISTORICAL_REVIEW_REQUIRED"
+    assert result["historical_review_required"] is True
+    assert result["non_product_paths"] == [path]
+    assert result["legacy_live_gate_satisfied"] is None
+    assert result["phase5e_review_ready"] is False
+    assert result["execution_authority"] is False
