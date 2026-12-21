@@ -544,3 +544,71 @@ test design/execution followed by independently reviewed sandbox setup.
 Do not represent the current observation as G1/G4 success.
 No new product changes or merge admission requested. GEAI-001 OPEN;
 CAGE successor BLOCKED; product recovery admission BLOCKED.
+
+## 10. Stage A bounded synthetic execution record — 2026-12-22 JST
+
+**NON-AUTHORIZING LOCAL REFERENCE MODEL / NOT PRODUCT IMPLEMENTATION.**
+Reference proposal head `eb6028fb86666fafa7471a67ad8889c9bbd18afd`, reference product main
+`f3cdd6d834fd59d5933d2eb22611d2e615e3f73a`. A local pytest run used temporary synthetic Git repositories
+and separate reference-policy directories; no production repository data,
+real CAGE archives, real enrolled keys or remote mutation. Test Ed25519
+keys were generated in memory. The test model does not issue or execute
+merge authorizations.
+
+Observed environment: Linux x86-64, Python 3.13.5, Git 2.47.3,
+pytest 9.0.2, cryptography 46.0.4. These are observed versions,
+not a hash-locked dependency environment.
+
+Command:
+```sh
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q --junitxml=results.xml
+```
+
+Observed result: **39 passed in 2.33s; zero failures/skips**. The JUnit XML
+was independently parsed for the 39 case records. Scope by GR group:
+
+| Group | Executed cases | Bounded observation |
+| --- | ---: | --- |
+| GR01 | 1 | Ordinary synthetic checks pass |
+| GR02 | 1 | Historical failure without recovery approval denies |
+| GR03 | 1 | Synthetic recovery eligible, original failure preserved |
+| GR04 | 6 | Additional failure, skipped/cancelled/neutral/unknown or missing checks deny |
+| GR05 | 6 | Policy pin and candidate object/path/mode/type changes deny |
+| GR06 | 7 | Wrong signed producer/source/tree/attempt/digest, wrong key or duplicate check denies |
+| GR07 | 11 | Missing/incorrect approval, expiry/future issuance, identity/context mismatch, duplicate ID, same controller/key/principal, revocation fixtures deny |
+| GR08 | 4 | Prior-use fixture and base/tree drift deny; no concurrency or durable reservation |
+| GR10 | 2 | Unknown state or missing policy denies; no live platform outage trial |
+
+GR09, GR11 and GR12 were not executed. GR08 and GR10 are partial.
+The model inspects actual local Git object inventories but supports only
+a direct-child candidate topology. It uses a deliberately narrow exact
+fixture-path policy; it does not prove arbitrary product semantic scope.
+The test clock, trust/revocation state, check evidence digests, expected
+policy pin and used-approval records are synthetic harness inputs.
+No trusted-time service, independent artifact verification, durable
+reservation, actual independent administration, complete canonical
+schema security review, evaluator deployment pin enforcement, GitHub
+check producer binding, merge queue, or production race guarantee is
+established. No platform permission or actual merge was exercised.
+All returned outcomes explicitly set merge authorization, execution
+authorization and CAGE baseline adoption to false.
+
+Evidence package generated and checked locally (not committed):
+`GEAI003_StageA_20261222.zip`, 8461 bytes,
+SHA-256 `aed53cf33b3333ae29b70eb10844d1f48a41dc3a2aab3d2909061afcd22aef9b`.
+ZIP CRC and internal SHA256SUMS verification succeeded for all six
+listed payloads. Selected exact-byte identities:
+- shadow.py: 092c13a4a8ce9639cb589b2269f4c4eb319c7617a31d6bdccb531db135860abf
+- test_shadow.py: 6af246ac84ae6ec442b7d1f4d52cf1a6f2ee10c3120ec22a275926da5c3ef756
+- REPORT.json: 880cbf277def1dfb8b020e440fc33e74397ba9fac6b123134eb19d2a41428fca
+- results.xml: c7541a347eb65f4b17d7b4da5758c53bf15bae26af7f13fa4fbfb5998bb06c4b
+
+The original evidence package is available for maintainer review; separate
+durable second-store custody/readback is not established. A rerun creates
+new test keys/commit IDs and is a new observation, not byte-identical
+historical evidence. Do not deploy this reference model as an admission
+service or treat these 39 results as a full pass of the GR01–GR12 plan.
+G1 remains BLOCKED, G2 has a bounded local reference result only, G3/G4
+remain unfulfilled; independent reviewer/controller agreement and a
+separately authorized disposable GitHub rehearsal remain necessary.
+No production settings change, merge, or CAGE successor adoption.
