@@ -293,3 +293,130 @@ GEAI-001 OPEN. #2683, #2724, #2725, #2726 and this proposal remain recommended H
 This proposal adds no implementation, exemptions, signatures or required
 checks. CAGE successor BLOCKED_PENDING_VERIFIED_DUAL_APPROVAL.
 Measurement Admission NO-GO; Joint Execution NO-GO.
+
+## 8. Bounded recovery readiness record — 2026-12-22 JST
+
+**DRAFT / READ-ONLY PREPARATION / NOT AN ADMISSION DECISION.** This supplement
+updates rollout prerequisites using the recorded observations. It does not
+amend any frozen CAGE input or existing check/protection requirement.
+
+Reference main: `f3cdd6d834fd59d5933d2eb22611d2e615e3f73a`.
+GEAI-001 draft ledger #2726: `0ba3e82c75b9b653bb876c3abe3ff16cb4d216c4`.
+CAGE bilateral review proposal #2683: `44ef5aec3d7f64312244b65a7ace10423bd5b9cd`.
+
+### 8.1. Current evidence and blocking conditions
+
+R0 source-bound retrospective: 45/45 recorded references reconciled;
+35 historical failure completions preceded their merges. Nine skipped
+historical checks remain skipped. No APPROVED review submissions were
+found and authenticated historical exception authority remains UNKNOWN.
+All 35 failed-check PR diffs received bounded static classification
+(4 direct CAGE changes, 31 other product/shared changes). This does not
+constitute exhaustive semantic clearance or historical effective-rule
+reconstruction. Three fixed historical inputs and eight successor files
+matched the recorded source snapshots; the legacy workflow matched the
+known trigger and additive custody-test transformations. Private seven
+archive byte counts, SHA-256 and CRC were reverified; independent
+second-store readback and bilateral adoption remain outstanding.
+R0 is partially satisfied, not closed.
+
+R1 current repository API observation: main is marked protected; the
+branch summary reports enabled protection and required status contexts
+test (py3.11) and test (py3.12), both associated with App ID 15368,
+with enforcement_level non_admins. The detailed protection endpoint
+returned HTTP 403; the effective-branch-rules endpoint was not supported
+by the current connector. The rulesets listing with includes_parents=true
+returned an empty list, which is not evidence that no effective inherited
+rules or other protection mechanisms exist. Historical effective settings,
+administrator enforcement, direct-push privileges, bypass actors, merge
+queue constraints and check producer provenance are not verified.
+Do not infer permission from a PR mergeable flag.
+
+At this proposal's preceding head `4a5aaa4a1f58fa9a374faac03c4ea29a62b02185`, check-run observations
+were 90 success, four failure and one skipped (95 total). The recorded
+historical failure is run 50758904029 job 156633748061. The ordinary CI
+run 50758903916 includes failed test (py3.11) job 156643445874, failed
+test (py3.12) job 156643445816, failed Python 3.11 shard 4 job
+156634594130 and skipped coverage job 156643448533. The failed shard
+recorded a BindReceipt reload count of zero. A deterministic native
+UUID redaction counterexample was independently reproduced on #2728;
+#2729 demonstrated a bounded repair on its own head (14/14 added
+cases across Python 3.11 and 3.12). The original failing UUID is unknown.
+#2730 has an unrun new PostgreSQL probe and a failed E2E check.
+Those separate draft candidates and their results do not satisfy this
+proposal's applicable checks or establish full product repair. A
+historical-retrieval-only recovery authorization must deny any candidate
+with a separate failed, skipped-required or unknown applicable check.
+No retry or new head can erase the prior failure record.
+
+### 8.2. Owner-side read-only configuration verification
+
+Before R2 can become more than a local non-authorizing reference model,
+the repository owner and independent reviewer should jointly inspect
+the following in the actual repository/account context. Capture dated
+redacted screenshots or exact machine-readable configuration privately,
+with repository identity and content hashes; record UNKNOWN if a setting
+is unavailable. Never include credentials, access tokens or private keys.
+No settings are to be changed in this step.
+
+| ID | Read-only observation | Current status |
+| --- | --- | --- |
+| GA01 | Effective branch protection and applicable repository/organization rulesets, including inheritance and target patterns | Partial; detail unavailable |
+| GA02 | Exact required check contexts, expected producers and actual check-run source bindings | Partial; two contexts and App ID observed |
+| GA03 | Enforce against administrators; bypass roles/actors, direct-push and force-push restrictions | Unknown |
+| GA04 | Required review rules, stale-review dismissal, reviewer independence and merge authorization roles | Unknown |
+| GA05 | Allowed merge methods, up-to-date base requirement, merge queue and exact candidate identity guarantee | Unknown |
+| GA06 | Audit-log visibility, config change history/retention and private evidence custody | Unknown |
+| GA07 | Independent reviewer/controller and policy/evaluator ownership with separate credentials | Not established |
+| GA08 | Disposable protected rehearsal environment with independently approved bootstrap and emergency restrictive rollback | Not established |
+
+The owner may supply evidence through a private review channel. Current
+API inability to read settings must not be worked around by granting
+broader production privileges to the development agent. Use the
+minimum read-only access needed for verification. Distinguish evidence
+of current configuration from evidence of historical settings.
+
+### 8.3. Decision gates and bounded next steps
+
+| Gate | Required condition | Current disposition |
+| --- | --- | --- |
+| G0 | Ledger identities, chronology, retained evidence and bounded impact map | Observed; unresolved exceptions/semantic impact retained |
+| G1 | GA01-GA08 verified, independent policy authority and exact policy/dependency pins agreed | BLOCKED |
+| G2 | Isolated shadow evaluator, no candidate secrets, every output non-authorizing, explicit disagreements retained | NOT IMPLEMENTED |
+| G3 | Counterexample suite and independent review; no self-authorization | NOT RUN |
+| G4 | Disposable protected rehearsal proves producer binding, direct/admin push refusal or controlled bypass, exact candidate and race handling, rollback | NOT RUN |
+| G5 | Separate owner/reviewer authorization for exact control-plane deployment and verified restrictive ordering | NOT AUTHORIZED |
+| G6 | Fresh exact-candidate ordinary product admission or individually authorized narrow recovery under the deployed policy | BLOCKED |
+
+The independent reviewer for repository recovery need not be the CAGE
+technical reviewer; no actual individual is appointed here. A VERITAS
+repository owner cannot substitute for the independent reviewer. The CAGE
+technical acceptance protocol and its keys remain distinct. If either
+independent role or enforcement is unavailable, the respective procedure
+stays blocked. Do not require bilateral CAGE acceptance for every unrelated
+future product change, but do not assume independence on the basis of
+a path name or a favorable CI tally.
+
+For the initial recovery candidate, limit scope to documentation or
+isolated non-authorizing shadow control. Verify all applicable nonhistorical
+checks, explicitly retain the historical failure, bind an exact candidate
+to any subsequently approved recovery policy, and permit no unrelated
+product code or self-alteration of the admission control. Do not bundle
+#2729 or other product fixes into a governance-only recovery exception.
+If an additional product defect requires remediation, review that as a
+separate candidate with normal applicable requirements. No broad waiver,
+blind rerun, automatic rollback, branch protection relaxation or new
+production rule is authorized by this document.
+
+Practical next step: obtain owner-side read-only settings evidence
+(GA01-GA06) and an independently administered reviewer/controller
+agreement (GA07), then review a disposable environment plan (GA08).
+A local synthetic shadow design may be reviewed without production
+credentials but cannot establish G1, enforce G4, or grant merge authority.
+No new PR proliferation is required for this documentation step.
+Keep #2683, #2724-#2730 and #2726 on their existing hold/review-only
+dispositions; this is a recommendation, not an enforced freeze.
+
+GEAI-001 OPEN; CAGE successor BLOCKED_PENDING_VERIFIED_DUAL_APPROVAL;
+product recovery admission BLOCKED; Measurement Admission and Joint
+Execution NO-GO.
