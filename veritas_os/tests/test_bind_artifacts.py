@@ -277,3 +277,54 @@ def test_previous_bind_hash_chaining_uses_existing_trustlog(trustlog_env) -> Non
     assert second_stored.prev_bind_hash == hash_bind_receipt(
         replace(first_stored, trustlog_hash="")
     )
+
+
+@pytest.mark.parametrize(
+    "receipt_id",
+    [
+        pytest.param("a1b2c3d4e5f64abc8defabcdefabcdef", id="control-uuid"),
+        pytest.param("a1b2c3d4e5f64abc8defa09012345678", id="phone-shaped-uuid"),
+    ],
+)
+def test_bind_receipt_uuid_survives_native_trustlog_roundtrip(
+    trustlog_env, monkeypatch, receipt_id,
+) -> None:
+    """A native receipt identity must survive PII masking and encrypted readback."""
+    from uuid import UUID
+
+    from veritas_os.logging import trust_log
+    from veritas_os.logging.encryption import decrypt
+    import json
+
+    assert UUID(hex=receipt_id).version == 4
+    assert UUID(hex=receipt_id).hex == receipt_id
+    # Isolate the optional signed mirror only. Use the real native prepare,
+    # redact, encrypt, append, fsync, decrypt, and receipt lookup functions.
+    monkeypatch.setattr(trust_log, "append_signed_decision", lambda *a, **k: None)
+    receipt = BindReceipt(
+        bind_receipt_id=receipt_id,
+        execution_intent_id="ei-roundtrip",
+        decision_id="dec-roundtrip",
+        final_outcome=FinalOutcome.COMMITTED,
+        revalidation_context={"note": "Contact test@example.invalid"},
+    )
+    stored = append_bind_receipt_trustlog(receipt)
+    assert stored.bind_receipt_id == receipt_id
+    lines = trust_log.LOG_JSONL.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    assert lines[0].startswith("ENC:")
+    entry = json.loads(decrypt(lines[0]))
+    assert entry["kind"] == "governance.bind_receipt"
+    # A successful lookup must not come from a disabled privacy control.
+    assert "test@example.invalid" not in json.dumps(entry, ensure_ascii=False)
+    assert "〔メール〕" in entry["bind_receipt"]["revalidation_context"]["note"]
+    matches = find_bind_receipts(bind_receipt_id=receipt_id)
+    # Report only synthetic identifier comparisons and counts, not log contents.
+    assert (
+        entry["bind_receipt_id"] == receipt_id,
+        entry["bind_receipt"]["bind_receipt_id"] == receipt_id,
+        len(matches),
+    ) == (True, True, 1)
+    assert matches[0].bind_receipt_id == receipt_id
+    assert matches[0].trustlog_hash == stored.trustlog_hash
+    assert matches[0].final_outcome == FinalOutcome.COMMITTED
