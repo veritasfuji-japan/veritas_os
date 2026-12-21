@@ -1,13 +1,15 @@
 # CAGE dual approval and trust root — proposed specification v1
 
-Date: 2026-12-17. Status: **DRAFT FOR BILATERAL TECHNICAL REVIEW; NOT AGREED; NOT IMPLEMENTED; ACTIVATION BLOCKED**.
+Originally drafted: 2026-12-17. Revised: 2026-12-21. Status: **DRAFT FOR BILATERAL TECHNICAL REVIEW; NOT AGREED; NOT IMPLEMENTED; ACTIVATION BLOCKED**.
 
 ## 1. Scope and dependency
 
 This proposal specifies a possible successor to the locked transition in
 [PR #2679](https://github.com/veritasfuji-japan/veritas_os/pull/2679), reviewed
-at `6811606c0c911a33cf98000a98fe244a8357fa6f`. That PR remains open as
-of drafting. Its frozen transition v1 is not amended by this document.
+at `6811606c0c911a33cf98000a98fe244a8357fa6f`, merged on 2026-12-17
+as `36ead540118a92ac6705fa557474fd5d5b54c4cb`. Its frozen transition v1
+is not amended by this document. Merge of the custody implementation
+was not approval of the transition.
 
 Reference transition ID: `CAGE-PHASE5E-TRANSITION-20261216-V1`.
 Legacy manifest Git blob: `f6e63a3d0ac48f2b054ba60e49240f2abb071ed5`.
@@ -30,6 +32,53 @@ No live review readiness, external effect, Bind authority, Human Approval
 for execution, endorsement, certification or production claim is granted.
 The reviewer's participation is in a specifically verified technical role,
 not assumed organizational or employer authorization.
+
+### 1.1. GEAI-001: accumulated historical-audit failures
+
+A bounded retrospective on 2026-12-21, referenced to main
+`f3cdd6d834fd59d5933d2eb22611d2e615e3f73a`, inspected PRs #2679 through #2723:
+45 PRs, 44 merged and one open (#2683). Of the 44 merged PRs, 35 had
+a failed historical-review check on the final PR head and nine had
+that check skipped. The 35 failure-job logs all showed HTTP 404 during
+artifact metadata retrieval after the historical pytest checks passed.
+This is a common observed failure mechanism, not proof of 35 separate
+implementation defects or of a specific cause for every 404.
+Final-head check state alone does not establish the state at merge time
+or a recorded exception approval; those reconciliations and the full
+change-impact assessment remain open.
+
+PR #2679 also failed its separate live candidate retrieval job on
+original 5B artifact 10536845406 after the recorded retention deadline.
+The custody record documents private preservation of original 5B-D;
+5A original remains unavailable. Earlier seven-archive verification
+records exist, but fresh private archive readback is still required
+for any future adoption. No restored or reproduced archive is an
+original 5A substitute.
+
+A bounded source comparison from the #2679 merge to the referenced main
+found identical contents and Git blobs for five custody/transition/
+availability verifier modules and three custody/candidate/transition
+records. This is not complete dependency or execution assurance.
+GEAI-001 remains OPEN. The current development recommendation is to
+hold #2724 and #2725 pending governance review; this document does not
+enforce a repository freeze or confer a merge exception.
+
+Two decisions must remain separate:
+
+- **CAGE successor adoption:** requires the bilateral trust, evidence,
+  currentness and atomic adoption conditions below. It cannot retroactively
+  approve historical PR merges or make the original live check succeed.
+- **Product development resumption:** requires a separately reviewed
+  change-impact policy, recorded exception reconciliation and appropriate
+  required checks. It must not depend on assuming bilateral CAGE approval,
+  nor use this proposal to waive a failed or unknown applicable check.
+
+Retain the original manifest, original failed logs and missing-evidence
+status. Any successor has a distinct identity and limited scope.
+No change to CI routing or repository protection is proposed here.
+The detailed retrospective ledger and formal exception records are not
+yet complete; this subsection is a bounded investigation summary,
+not an independent attestation or bilateral agreement.
 
 ## 2. Distinct boundaries
 

@@ -96,3 +96,25 @@ async def test_sandbox_startup_failure_closes_pool_without_serving(sandbox_pool,
         async with app.router.lifespan_context(app):
             pytest.fail("must not serve after failed database initialization")
     pool.close.assert_awaited_once()
+
+
+def test_decision_e2e_startup_keeps_pinned_origin_and_loopback():
+    root = Path(__file__).resolve().parents[2]
+    workflow = yaml.load(
+        (root / ".github/workflows/reproducible-decision-to-effect-e2e.yml").read_text(),
+        Loader=yaml.BaseLoader,
+    )
+    job = next(iter(workflow["jobs"].values()))
+    step = next(s for s in job["steps"] if s.get("name") == "Start independent sandbox HTTPS service")
+    command = step["run"]
+    assert "--host 127.0.0.1" in command
+    assert "--port 443" in command
+    assert "--cacert" in command and "--noproxy '*'" in command
+    assert "https://sandbox.example.invalid/v1/operations" in command
+    assert 'test "$status" = "404"' in command
+    assert "SSE_NOT_FOUND_NOT_PROOF_OF_NO_EFFECT" in command
+    assert command.index("SANDBOX_LOOPBACK_PORT_UNAVAILABLE") < command.index("scripts/run_native_v2_sandbox_service.py")
+    assert command.index("SANDBOX_PROCESS_EXITED") < command.index("status=\"$(curl")
+    assert "--connect-timeout 1 --max-time 2" in command
+    upload = next(s for s in job["steps"] if s.get("name") == "Upload Decision-to-Effect proof artifacts")
+    assert "/tmp/veritas-decision-e2e/port-before.log" in upload["with"]["path"]
