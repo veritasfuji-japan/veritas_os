@@ -14,6 +14,7 @@ from veritas_os.policy.required_control_deployment_profile import (
     RequiredControlProfileError,
 )
 from veritas_os.policy.required_control_preconsumption import (
+    prepare_required_control_evidence,
     rehearse_required_control_preconsumption,
 )
 from veritas_os.tests.test_reconciliation_capability_consumption_gate import (
@@ -195,3 +196,55 @@ async def test_no_optional_policy_or_store_argument(consumable, no_writes):
         await rehearse_required_control_preconsumption(
             artifact, **args, consumption_store=None
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("capability", [
+    ReconciliationCapabilityClass.AUTHORITATIVE_QUERY,
+    ReconciliationCapabilityClass.AUTHORITATIVE_EVIDENCE,
+])
+async def test_prepared_evidence_binds_verified_inputs_without_consumption(
+    consumable, no_writes, capability,
+):
+    artifact, original, _ = consumable
+    args = inputs(original, capability)
+    result = await prepare_required_control_evidence(artifact, **args)
+    proof = args["reconciliation_capability_proof"]
+    profile = args["profiles"][0]
+    assert result.format_version == "required-control-prepared-evidence/v1"
+    assert result.authorization_id == artifact.authorization_id
+    assert result.authorization_hash == artifact.authorization_hash
+    assert result.execution_intent_id == artifact.execution_intent_id
+    assert result.execution_intent_hash == artifact.execution_intent_hash
+    assert result.bind_context_hash == artifact.bind_context_hash
+    assert result.idempotency_key == artifact.idempotency_key
+    assert result.profile_digest == profile.digest()
+    assert result.required_policy_digest == profile.policy.digest()
+    assert result.evidence_digest == proof.evidence_digest
+    assert result.verification_proof_hash == proof.verification_proof_hash
+    assert result.capability_class == capability.value
+    assert result.current_runtime_risk_hash == original["current_runtime_risk_packet"].packet_hash
+    assert result.verification_time == original["now"].isoformat()
+    assert result.evidence_valid_until == proof.evidence.valid_until
+    assert "consumed_at" not in result.model_dump()
+    assert "commitment_hash" not in result.model_dump()
+    assert "execution_permission" not in result.model_dump()
+    from veritas_os.policy.required_control_evidence_commitment import (
+        build_required_control_commitment,
+        RCECValidationError,
+    )
+    with pytest.raises(RCECValidationError, match="BODY_TYPE_INVALID"):
+        build_required_control_commitment(result)
+
+
+@pytest.mark.asyncio
+async def test_preparation_refuses_unsealed_proof(consumable, no_writes):
+    artifact, original, _ = consumable
+    args = inputs(original)
+    args["reconciliation_capability_proof"] = (
+        VerifiedReconciliationCapabilityEvidence.model_validate(
+            args["reconciliation_capability_proof"].model_dump(mode="python")
+        )
+    )
+    with pytest.raises(native.NativeAuthorizationConsumptionError, match="RECONCILIATION_CAPABILITY_REJECTED"):
+        await prepare_required_control_evidence(artifact, **args)
