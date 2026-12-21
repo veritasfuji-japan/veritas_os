@@ -40,6 +40,9 @@ PRODUCT_EXACT = frozenset({
     "openapi.yaml",
     # Reviewed product architecture proposal only; not an architecture prefix.
     "docs/en/architecture/required-control-evidence-commitment-v1.md",
+    # Reviewed bounded product-source inventory; not CAGE evidence or policy.
+    "scripts/governance/audit_rcec_route_inventory.py",
+    "artifacts/rcec/route-inventory-baseline-v1.json",
     "docs/en/validation/bind-coverage-evidence.latest.json",
     "docs/en/validation/bind-coverage-evidence.latest.md",
 })
