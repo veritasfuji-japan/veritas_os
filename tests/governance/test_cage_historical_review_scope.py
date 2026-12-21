@@ -408,9 +408,15 @@ def test_workflow_scope_requires_exact_new_regular_blob(
         other.write_text("fixture")
     git("add", "-A")
     if case == "executable":
+        target.chmod(0o755)
         git("update-index", "--chmod=+x", route.RCEC_WORKFLOW)
     git("commit", "-qm", "candidate")
     head = git("rev-parse", "HEAD")
+    if case == "executable":
+        assert git("ls-tree", head, "--", route.RCEC_WORKFLOW) == (
+            f"100755 blob {blob}\t{route.RCEC_WORKFLOW}"
+        )
+    assert git("status", "--porcelain") == ""
     if event_kind == "pull_request":
         git("checkout", "-q", "main")
         git("merge", "--no-ff", "-qm", "synthetic merge", "candidate")
