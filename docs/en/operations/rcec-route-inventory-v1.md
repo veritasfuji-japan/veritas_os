@@ -45,3 +45,19 @@ Further review must include dynamic imports, aliases assigned at runtime,
 higher-order/indirect calls, decorators, other languages, SDKs, migrations,
 workers outside these prefixes, deployment credentials and target-side
 enforcement. No source-level complete reachability claim is made.
+
+
+## Fixed snapshot CI reproduction
+
+The separate RCEC Fixed Route Inventory Evidence workflow checks out
+`f3cdd6d834fd59d5933d2eb22611d2e615e3f73a`, not the PR's synthetic merge or moving main.
+It verifies the pinned tree and auditor/baseline/router blobs and reproduces
+the 554-file audit with Python 3.12. The one expected router change from
+#2723 remains visible as REVIEW_REQUIRED (exit 1); any other drift, missing
+file, parsing failure or unexpected authority flag fails the reproduction.
+The job retains the JSON report, original baseline, both source and workflow
+commit identities, tool versions, audit exit code and SHA-256 manifest.
+All candidates remain unreviewed. A successful job is a reproduction result,
+not route coverage, enrollment, CAGE historical approval or permission.
+The workflow is deliberately fixed-snapshot, not a continuously updated
+main audit; a new snapshot requires explicit review and repinning.

@@ -1,0 +1,110 @@
+name: RCEC Fixed Route Inventory Evidence
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/rcec-route-inventory-evidence.yml'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/rcec-route-inventory-evidence.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fixed-inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      AUDITED_COMMIT: f3cdd6d834fd59d5933d2eb22611d2e615e3f73a
+      BASELINE_COMMIT: 3ffd2cf6f647e23db7ededf0ec0424dd418d42a7
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: f3cdd6d834fd59d5933d2eb22611d2e615e3f73a
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify pinned inputs and run bounded inventory
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p reports/rcec
+          test "$(git rev-parse HEAD)" = "$AUDITED_COMMIT"
+          test "$(git rev-parse HEAD^{tree})" = 85007d578be8cb8491e12604d968b5a9e989060e
+          test "$(git rev-parse "$BASELINE_COMMIT^{tree}")" = 4722deb62b4fb11316f299ccbd97dc7001186e7c
+          test "$(git rev-parse HEAD:artifacts/rcec/route-inventory-baseline-v1.json)" = 46fe3bcec26e33cc9e538b5103dc75383242e4ee
+          test "$(git rev-parse HEAD:scripts/governance/audit_rcec_route_inventory.py)" = c44bf49524e4b7f2b9af7975ceea07cfec1105e7
+          test "$(git rev-parse HEAD:scripts/governance/route_cage_historical_review.py)" = 9302973d457e8202a596892149a1c1c62c3429fa
+          git diff --exit-code HEAD --
+          test -z "$(git status --porcelain --untracked-files=no)"
+          printf '%s\n' "$AUDITED_COMMIT" > reports/rcec/source.commit
+          printf '%s\n' "$GITHUB_SHA" > reports/rcec/workflow.commit
+          python --version > reports/rcec/python.version
+          git --version > reports/rcec/git.version
+          cp artifacts/rcec/route-inventory-baseline-v1.json reports/rcec/baseline.json
+          rc=0
+          python scripts/governance/audit_rcec_route_inventory.py --commit "$AUDITED_COMMIT" > reports/rcec/inventory.json || rc=$?
+          printf '%s\n' "$rc" > reports/rcec/audit.exit
+          # One historically reviewed router change is expected. The audit's
+          # REVIEW_REQUIRED status is retained, never rewritten as a clean match.
+          test "$rc" -eq 1
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          r = json.loads(Path("reports/rcec/inventory.json").read_text())
+          expected = {
+              "format_version": "rcec-route-inventory-report/v1",
+              "baseline_commit": os.environ["BASELINE_COMMIT"],
+              "observed_commit": os.environ["AUDITED_COMMIT"],
+              "baseline_file_count": 554,
+              "observed_file_count": 554,
+              "python_parsed": 533,
+              "non_python_byte_checked": 21,
+              "added": [],
+              "removed": [],
+              "changed": ["scripts/governance/route_cage_historical_review.py"],
+              "read_or_parse_errors": [],
+              "status": "REVIEW_REQUIRED",
+              "scope_is_bounded": True,
+              "working_tree_attested": False,
+              "all_routes_proven": False,
+              "enrollment_approved": False,
+              "execution_authority": False,
+              "measurement_admission": "NO-GO",
+          }
+          for key, value in expected.items():
+              if type(r.get(key)) is not type(value) or r[key] != value:
+                  raise SystemExit(f"unexpected inventory field: {key}")
+          calls = r["candidate_calls"]
+          if not isinstance(calls, list) or not calls or r["candidate_call_count"] != len(calls):
+              raise SystemExit("invalid candidate count")
+          if any(c["classification"] != "UNREVIEWED_CANDIDATE" for c in calls):
+              raise SystemExit("unexpected candidate classification")
+          print(f"Bounded audit reproduced: {len(calls)} unreviewed call candidates")
+          print("REVIEW_REQUIRED retained; no enrollment or execution authority")
+          PY
+      - name: Record report digests
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd reports/rcec
+          find . -maxdepth 1 -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 -r sha256sum > SHA256SUMS
+          test -s SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - name: Preserve inventory evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rcec-fixed-route-inventory-${{ github.run_id }}-${{ github.run_attempt }}
+          path: reports/rcec/
+          if-no-files-found: error
+          retention-days: 90
