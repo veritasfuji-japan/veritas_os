@@ -123,3 +123,121 @@ GEAI-001 OPEN; CAGE successor BLOCKED_PENDING_VERIFIED_DUAL_APPROVAL.
 No measurement admission, joint execution, execution authority, production
 readiness or endorsement. No independent attestation. This record itself
 is not an approval, signature, recovery receipt or evidence of closure.
+
+## Reconciliation supplement — 2026-12-22 JST
+
+**DRAFT / observational record only.** This supplement preserves the earlier
+snapshot and supersedes its unresolved readback, check pagination and chronology
+items only. It does not close GEAI-001, establish merge authority, or certify a
+historical exception.
+
+### Exact reference and chronology readback
+
+The 44 merged PR head/merge pairs and all 45 historical check IDs, run links
+and conclusions matched the source-bound inventory. #2683 remains open;
+its old head/check pair was retrieved and its updated head is recorded above.
+The check-run API was queried per recorded head with per_page=100 and page 2
+where required. Counts matched total_count for every head, including #2689,
+#2698 and #2700–#2704. These are returned check-run snapshots, not a complete
+archive of every attempt, status transition, or merge-time protection setting.
+For all 35 F rows the recorded check completion preceded merged_at by
+1304–34240 seconds. Nine S rows remain skipped;
+no historical pass is inferred. Among the returned checks, the only additional
+failure beyond the listed historical checks was #2679's already-recorded
+candidate-live-source-archives job. The open O row uses its historical head.
+
+All timestamps below are UTC. Review counts describe submitted reviews, not
+exception approvals. See each source-bound PR and job link in the earlier table.
+
+| PR | Historical status | Check completed_at | PR merged_at | Checks read/total | Review submissions |
+| --- | --- | --- | --- | --- | --- |
+| #2679 | F | 2026-12-17T08:40:47Z | 2026-12-17T09:52:54Z | 100/100 | 0 |
+| #2680 | F | 2026-12-16T12:40:26Z | 2026-12-16T13:51:05Z | 95/95 | 0 |
+| #2681 | S | 2026-12-17T00:48:47Z | 2026-12-17T03:22:04Z | 96/96 | 1 COMMENTED |
+| #2682 | F | 2026-12-17T10:00:14Z | 2026-12-17T10:55:14Z | 97/97 | 0 |
+| #2683 | O | 2026-12-19T07:43:17Z | Not merged | 95/95 | 0 |
+| #2684 | S | 2026-12-17T11:15:06Z | 2026-12-17T13:35:17Z | 97/97 | 0 |
+| #2685 | F | 2026-12-17T13:47:05Z | 2026-12-17T14:40:03Z | 97/97 | 0 |
+| #2686 | F | 2026-12-17T14:46:59Z | 2026-12-17T15:22:16Z | 97/97 | 0 |
+| #2687 | F | 2026-12-17T15:29:31Z | 2026-12-18T01:00:11Z | 97/97 | 0 |
+| #2688 | F | 2026-12-18T01:08:50Z | 2026-12-18T01:38:34Z | 98/98 | 0 |
+| #2689 | F | 2026-12-18T01:53:26Z | 2026-12-18T02:22:12Z | 101/101 | 0 |
+| #2690 | F | 2026-12-18T02:34:22Z | 2026-12-18T03:26:33Z | 97/97 | 0 |
+| #2691 | F | 2026-12-18T03:37:55Z | 2026-12-18T04:31:18Z | 97/97 | 0 |
+| #2692 | F | 2026-12-18T05:18:14Z | 2026-12-18T05:39:58Z | 97/97 | 0 |
+| #2693 | F | 2026-12-18T05:48:45Z | 2026-12-18T07:05:56Z | 97/97 | 0 |
+| #2694 | F | 2026-12-18T07:11:52Z | 2026-12-18T08:42:53Z | 97/97 | 0 |
+| #2695 | F | 2026-12-18T08:50:11Z | 2026-12-18T09:51:04Z | 97/97 | 0 |
+| #2696 | F | 2026-12-18T09:59:52Z | 2026-12-18T11:16:50Z | 98/98 | 0 |
+| #2697 | F | 2026-12-18T11:24:54Z | 2026-12-18T11:58:43Z | 97/97 | 0 |
+| #2698 | F | 2026-12-18T12:13:11Z | 2026-12-18T16:05:13Z | 102/102 | 0 |
+| #2699 | F | 2026-12-18T16:13:38Z | 2026-12-18T16:41:45Z | 97/97 | 0 |
+| #2700 | F | 2026-12-18T16:49:35Z | 2026-12-18T17:24:16Z | 104/104 | 0 |
+| #2701 | F | 2026-12-18T17:33:30Z | 2026-12-18T18:20:30Z | 106/106 | 0 |
+| #2702 | F | 2026-12-18T19:24:01Z | 2026-12-18T19:59:07Z | 109/109 | 0 |
+| #2703 | F | 2026-12-19T00:17:56Z | 2026-12-19T01:04:21Z | 106/106 | 1 COMMENTED |
+| #2704 | F | 2026-12-19T01:11:08Z | 2026-12-19T02:54:26Z | 111/111 | 0 |
+| #2705 | F | 2026-12-19T03:02:43Z | 2026-12-19T04:00:42Z | 97/97 | 0 |
+| #2706 | F | 2026-12-19T05:23:17Z | 2026-12-19T05:49:35Z | 97/97 | 0 |
+| #2707 | F | 2026-12-19T06:33:01Z | 2026-12-19T07:15:33Z | 97/97 | 0 |
+| #2708 | F | 2026-12-19T08:33:37Z | 2026-12-19T09:08:00Z | 97/97 | 0 |
+| #2709 | F | 2026-12-19T11:37:32Z | 2026-12-19T12:34:26Z | 97/97 | 2 COMMENTED |
+| #2710 | F | 2026-12-19T23:58:27Z | 2026-12-20T07:20:00Z | 97/97 | 0 |
+| #2711 | F | 2026-12-20T07:47:30Z | 2026-12-20T08:33:57Z | 97/97 | 0 |
+| #2712 | F | 2026-12-20T11:56:59Z | 2026-12-20T12:37:46Z | 97/97 | 0 |
+| #2713 | F | 2026-12-20T12:49:06Z | 2026-12-20T13:18:22Z | 97/97 | 0 |
+| #2714 | F | 2026-12-20T13:35:49Z | 2026-12-20T14:03:18Z | 97/97 | 0 |
+| #2715 | S | 2026-12-20T15:16:37Z | 2026-12-20T16:01:27Z | 95/95 | 0 |
+| #2716 | F | 2026-12-20T14:45:25Z | 2026-12-20T15:12:17Z | 96/96 | 0 |
+| #2717 | S | 2026-12-20T16:05:41Z | 2026-12-20T17:06:08Z | 98/98 | 0 |
+| #2718 | S | 2026-12-20T17:11:13Z | 2026-12-20T17:52:42Z | 98/98 | 0 |
+| #2719 | S | 2026-12-20T17:54:41Z | 2026-12-20T18:51:30Z | 98/98 | 0 |
+| #2720 | S | 2026-12-20T18:59:09Z | 2026-12-20T23:42:37Z | 98/98 | 0 |
+| #2721 | S | 2026-12-20T23:45:22Z | 2026-12-21T00:17:22Z | 98/98 | 0 |
+| #2722 | S | 2026-12-21T03:29:05Z | 2026-12-21T04:04:59Z | 96/96 | 0 |
+| #2723 | F | 2026-12-21T02:27:20Z | 2026-12-21T03:25:20Z | 96/96 | 0 |
+
+### Recorded review/exception boundary
+
+The repository issue listing reported zero conversation comments for every
+one of these 45 PRs. All 45 PR review collections were read: 42 empty,
+four COMMENTED submissions across three PRs, zero APPROVED submissions.
+The four inline comments were CodeQL diagnostics, not exception approvals:
+#2681 review 6376726652 / comment 4950325888 (alert 451);
+#2703 review 6417335629 / comment 4982674696 (alert 452);
+#2709 reviews 6422704295 and 6422837096 / comments 4987151599 and 4987262366
+(alerts 453 and 454). Their presence does not establish approval or resolution.
+The 45 current PR bodies were retrieved and screened for exception/waiver,
+historical failure and approval language. No authenticated, exact-candidate
+historical-failure exception record was established. This is bounded to the
+retrieved GitHub records; private/out-of-band decisions, deleted records,
+body edit history, admin audit logs, and historical effective branch rules
+were not verified. All F exception authorization remains UNKNOWN, not proven
+unauthorized. A merge with a failed check alone does not prove bypass of a
+required check. No retrospective approval is manufactured here.
+
+### Private evidence readback
+
+Seven exact private archive copies were retrieved and re-read against the
+fixed reference main's transition, candidate and custody observation records.
+All seven byte counts, SHA-256 values and ZIP CRC checks matched. Five internal
+runtime-report SHA-256 values and both supporting source.commit values matched.
+The pinned validation merge is 2dbfd3600273dcbfa9c08f993805a547e01696bb.
+No new live runtime replay, independent storage attestation, current GitHub
+availability or second-store readback is claimed. Original 5A remains missing;
+reproduction remains separately identified. No private storage paths, IDs,
+raw ZIPs or private receipts are committed. This does not constitute dual
+approval or adoption of a successor baseline.
+
+### Remaining work and disposition
+
+Per-PR semantic/indirect change-impact assessment remains incomplete.
+Current/historical effective protection and exception authority remain unknown.
+Separate #2683 trust enrollment and bilateral successor approval; #2727
+recovery/admission design and independently enforced rehearsal remain pending.
+#2728–#2730 BRI investigation is parked without approval or merge; #2730's
+new PostgreSQL probe was not run on its stacked base, and its E2E check failed.
+Do not treat a partial repair as green or expand this incident into an
+unbounded product-development program. No new PR or protection change is
+requested by this supplement. GEAI-001 OPEN; CAGE successor BLOCKED;
+Measurement Admission and Joint Execution NO-GO.
