@@ -241,3 +241,136 @@ Do not treat a partial repair as green or expand this incident into an
 unbounded product-development program. No new PR or protection change is
 requested by this supplement. GEAI-001 OPEN; CAGE successor BLOCKED;
 Measurement Admission and Joint Execution NO-GO.
+
+## Bounded change-impact supplement — 2026-12-22 JST
+
+**DRAFT / static scope assessment, not merge acceptance.** Reference main
+`f3cdd6d834fd59d5933d2eb22611d2e615e3f73a`; prior ledger head `efd22e93de00b65ccf21597f6c22c033b4790c6e`.
+All 35 F PR patches were retrieved across the available changed-file pages;
+no returned file patch was absent. The review inspected file identities,
+change hunks, affected modules/workflows, and selected existing shared code
+diffs. This is not exhaustive semantic review of every changed line, complete
+runtime reachability analysis, or proof of isolation from all indirect effects.
+
+D = direct CAGE evidence/verifier/routing or associated CI change (4 PRs).
+I = other product, TrustLog, shared governance, infrastructure or rehearsal
+change (31 PRs); no direct historical-input/verifier change identified in the
+returned diff, not an independent exemption or a conclusion of no impact.
+Formal exception authorization remains UNKNOWN for all F rows.
+
+| PR | Changed files | Impact scope | Observed changed boundary |
+| --- | ---: | --- | --- |
+| #2679 | 20 | D | Custody records, five offline verifiers/observer, new workflows; additive legacy custody test; shared Redis CI change |
+| #2680 | 5 | D | Historical router, scope workflow, legacy trigger changes; routing is candidate-controlled |
+| #2682 | 11 | I | Separate CPU image/dependency profile, runtime entrypoint, inspection scripts and CI |
+| #2685 | 5 | I | Existing witness verifier error-count optimization; scaling tests/benchmark |
+| #2686 | 5 | I | Pinned ledger linkage and isolated benchmark/CI |
+| #2687 | 4 | I | Freshness-bound snapshot verification |
+| #2688 | 5 | I | Observed source linkage and current-head checks |
+| #2689 | 7 | I | Composed verification; existing witness and linkage refactor |
+| #2690 | 4 | I | Pinned HTTPS head observer |
+| #2691 | 4 | I | Durable SQLite head history |
+| #2692 | 4 | I | Signed clock observation |
+| #2693 | 4 | I | Operational snapshot verification |
+| #2694 | 4 | I | Loopback custody HTTPS service |
+| #2695 | 4 | I | Trust epoch pins |
+| #2696 | 5 | I | Durable epoch store and epoch verification refactor |
+| #2697 | 4 | I | Independent pin adoption |
+| #2698 | 5 | I | Operational epoch observation and integration |
+| #2699 | 4 | I | Signed epoch status |
+| #2700 | 6 | I | Authenticated epoch observation, custody service and operational checks |
+| #2701 | 5 | I | Shared external clock challenge lifecycle and signed clock observation |
+| #2702 | 7 | I | Custody mTLS access, observer, operational verification |
+| #2703 | 5 | I | Custody transport deadline and service |
+| #2704 | 4 | I | Verifier transport deadline |
+| #2705 | 3 | I | Cross-process rehearsal tests/workflow; no production module changed |
+| #2706 | 4 | I | Cross-host preflight reference script and workflow |
+| #2707 | 4 | I | Cross-host local measurement and dedicated workflow |
+| #2708 | 4 | I | Rehearsal provider transport and dedicated workflow |
+| #2709 | 4 | I | Rehearsal provider service and dedicated workflow |
+| #2710 | 8 | I | Measured TLS identity; shared Decision-to-Effect E2E listener/health preflight change |
+| #2711 | 4 | I | Measured role inputs and dedicated workflow |
+| #2712 | 4 | I | Measured public configuration and dedicated workflow |
+| #2713 | 3 | I | Integrated rehearsal tests/workflow; no production module changed |
+| #2714 | 4 | I | Provider identity separation rehearsal and dedicated workflow |
+| #2716 | 2 | D | Exact RCEC architecture-document path added to scope allowlist |
+| #2723 | 2 | D | Exact RCEC inventory script/manifest paths added to scope allowlist |
+
+### Fixed historical and successor inputs
+
+Read back original anchor 9b03feb46010220db5c7cbd2714ee83a332ab4e7
+and reference main directly. Returned content and Git blob identity matched
+for the following three historical inputs:
+
+- artifacts/cage/phase5e-review-manifest.json: f6e63a3d0ac48f2b054ba60e49240f2abb071ed5
+- docs/en/validation/veritas-cage-phase5e-review-packet.md: 0227144197d1f6db438ad00598522d6095b043f4
+- tests/governance/test_cage_phase5e_review_packet.py: 164f0fb6aacd4d6dc79d5fd1e6f6d938f89709ff
+
+The legacy workflow changed from d0f9d428c6773034253db6f00db62b1de3f1a701
+to de89ec3e14a6525b3059a1b6525b48d093cbc713. Exact returned content matched
+an independently applied two-part transformation: replace push/PR triggers
+with workflow_dispatch/workflow_call/weekly schedule; add the original-custody
+test to the legacy pytest command. No other content difference observed.
+The metadata query still checks the frozen artifact IDs/name/digest and
+workflow identity; historical HTTP 404 remains a failure, not a pass.
+The scope workflow 4611b75fa46ce768cf0834d421fcd1077c90e2a1 and router
+9302973d457e8202a596892149a1c1c62c3429fa remain candidate-controlled.
+#2716/#2723 add only three exact allowlist paths in the router and tests;
+path classification is not independent content/semantic adjudication.
+
+Compare #2679 merge 36ead540118a92ac6705fa557474fd5d5b54c4cb to reference
+main: ahead 133, behind 0, 143 returned net changed paths. The only CAGE-named
+paths in that comparison are the scope router and scope test. No net changes
+listed to common Python package initializers, root dependency/test config,
+or CAGE workflow files; the separate CPU requirements file is new.
+Net comparison is not proof that no transient change occurred in history.
+Direct retrieval at both commits independently matched returned contents and
+Git blob identities for all eight previously listed successor files:
+
+| File | Git blob at both revisions |
+| --- | --- |
+| scripts/governance/verify_cage_baseline_transition.py | ec7a2ad4713f2f3b556d36f34ed4166cc0ad2912 |
+| scripts/governance/verify_cage_phase5_custody_audit.py | 43352d5ed7a2deaf94485a49393cbae20d341535 |
+| scripts/governance/verify_cage_phase5_original_custody.py | 11141bd45a170531985585f237eee0439149e3f9 |
+| scripts/governance/verify_cage_phase5_rebaseline.py | a42f017143c85cd3cdcb299aa2c32b5f8977d4a2 |
+| scripts/governance/observe_cage_phase5_live_availability.py | ba05b93575b8d5a12b4a57ddbe3f6645326d64b7 |
+| artifacts/cage/phase5e-baseline-transition-v1.json | 2f209a4de0f33581aaa1cba7c16eef280bec14ea |
+| artifacts/cage/phase5e-rebaseline-candidate-v1.json | 4e4851a65abcb43e02531579a411a1cab16c9cb2 |
+| artifacts/cage/phase5-custody-observation-2026-12-16.json | 94d5d4a6e6817aa016fe743352d2029f6fc4b2e0 |
+
+### Indirect boundaries and residuals
+
+The five inspected verifier/observer modules import standard-library modules
+and each other (custody audit -> transition -> rebaseline -> original custody;
+live observer -> transition). No direct import of changed TrustLog, external
+clock, CPU runtime or rehearsal code was observed. Historical and scope CI
+install pytest 9.0.3 rather than the product package; the separate historical
+5A reproduction checks out a pinned historical VERITAS revision and CAGE SHA.
+This is bounded static evidence, not an independently executed dependency
+closure, runner integrity attestation, or full runtime compatibility result.
+The scope router does not prove candidate-controlled imports, runner,
+workflow producers or all other shared paths are trustworthy.
+#2685 counts per-row witness verification errors by list length delta;
+#2689 introduces shared linkage callbacks while the old entrypoint still
+calls the original linkage resolver. #2701 changes the shared clock proof
+registry, expiry and capacity behavior. #2710 changes the separate E2E
+listener from wildcard to loopback with port and liveness preflight; the
+historical CAGE metadata workflow is not modified by these four PRs.
+These are real product/shared-control changes; their general correctness,
+production assurance and cross-system execution effects are outside this
+bounded CAGE historical-evidence review. No new defect disposition from
+mere path membership. No automatic rollback, approval, exception or product
+release is inferred.
+
+### Recovery disposition
+
+The observed static changes do not explain recovery of missing original 5A
+or remove the need for independently approved successor adoption. Keep
+historical retrieval failure distinct from private seven-archive custody.
+Prioritize #2683 bilateral trust-root and exact-candidate approval design,
+then #2727 independently enforced recovery admission rehearsal. The bounded
+impact map is sufficient to identify these next review dependencies; it is
+not sufficient to mark all 35 PRs fully semantically cleared. Retain those
+remaining qualification requirements and UNKNOWN exception status. BRI
+remains parked. GEAI-001 OPEN; CAGE baseline BLOCKED; no Measurement
+Admission, Joint Execution, production readiness or endorsement.
