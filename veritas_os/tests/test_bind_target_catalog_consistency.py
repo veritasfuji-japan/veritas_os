@@ -358,3 +358,19 @@ def test_bind_route_markers_align_with_catalog_metadata() -> None:
         assert catalog_entry is not None
         assert catalog_entry.target_type == metadata.target_type
         assert catalog_entry.target_path_type == metadata.target_path_type
+
+def test_management_compliance_commit_reloads_phone_shaped_native_receipt_uuid(
+    monkeypatch, tmp_path,
+) -> None:
+    """Replay the original HTTP failure boundary with a deterministic native UUID."""
+    from uuid import UUID
+
+    from veritas_os.policy import bind_artifacts
+
+    monkeypatch.setattr(
+        bind_artifacts, "uuid4",
+        lambda: UUID(hex="a1b2c3d4e5f64abc8defa09012345678"),
+    )
+    test_management_http_reaches_expected_bind_and_preserves_state_on_refusal(
+        monkeypatch, tmp_path, ("PUT", "/v1/compliance/config"), "commit",
+    )

@@ -432,7 +432,13 @@ def append_execution_intent_trustlog(intent: ExecutionIntent) -> dict[str, Any]:
     """Append ``ExecutionIntent`` to TrustLog using existing hash-chain/sign path."""
     from veritas_os.logging.trust_log import append_trust_log
 
-    return append_trust_log(build_execution_intent_trustlog_entry(intent))
+    from veritas_os.logging.redact import _mark_native_bind_uuid_pair
+
+    entry = build_execution_intent_trustlog_entry(intent)
+    # This typed writer is an internal trust boundary; callers must supply
+    # native lineage identifiers, never arbitrary user-controlled payloads.
+    _mark_native_bind_uuid_pair(entry, "execution_intent", "execution_intent_id")
+    return append_trust_log(entry)
 
 
 def append_bind_receipt_trustlog(receipt: BindReceipt) -> BindReceipt:
@@ -447,7 +453,12 @@ def append_bind_receipt_trustlog(receipt: BindReceipt) -> BindReceipt:
     bind_receipt_hash = hash_bind_receipt(candidate)
     candidate = replace(candidate, bind_receipt_hash=bind_receipt_hash)
 
-    entry = append_trust_log(build_bind_receipt_trustlog_entry(candidate.to_dict()))
+    from veritas_os.logging.redact import _mark_native_bind_uuid_pair
+
+    native_entry = build_bind_receipt_trustlog_entry(candidate.to_dict())
+    for field_name in ("bind_receipt_id", "execution_intent_id"):
+        _mark_native_bind_uuid_pair(native_entry, "bind_receipt", field_name)
+    entry = append_trust_log(native_entry)
     trustlog_hash = str(entry.get("sha256") or "")
     return replace(candidate, trustlog_hash=trustlog_hash)
 
