@@ -354,3 +354,94 @@ or evidence that the CAGE successor is implemented.
 
 **Default and only current operational outcome:
 BLOCKED_PENDING_VERIFIED_DUAL_APPROVAL.**
+
+## 11. Review handoff and current prerequisite record — 2026-12-22 JST
+
+**REVIEW ONLY / NOT APPROVAL / NO KEY ENROLLMENT.** This dated supplement
+updates observations in section 1.1 without amending the frozen transition,
+candidate, original manifests or earlier investigation record. See GEAI-001
+ledger [#2726](https://github.com/veritasfuji-japan/veritas_os/pull/2726)
+at draft head `0ba3e82c75b9b653bb876c3abe3ff16cb4d216c4`; reference product main `f3cdd6d834fd59d5933d2eb22611d2e615e3f73a`.
+
+### 11.1. Evidence available for bilateral review
+
+The seven private archives were re-read from retained storage on 2026-12-22
+and matched the frozen byte counts, SHA-256 digests and ZIP CRC checks.
+Five internal runtime-report digests and both supporting source.commit
+values matched. This is private custody evidence, not a new runtime
+reproduction, independent attestation or current second-store readback.
+Three original historical inputs and eight successor verifier/record
+files matched their respective fixed source revisions. The historical
+workflow differs only by the previously documented trigger and additive
+custody-test changes.
+
+The current GitHub run artifact listings were independently retrieved.
+The four original run listings were empty, including missing original 5A.
+The four reproduction/supporting artifact records remain listed with matching
+names, SHA-256 digests, byte counts and expiry metadata; no new byte download
+from those GitHub listings is claimed.
+
+| Artifact ID | Evidence kind | Run ID | Current run listing |
+| --- | --- | --- | --- |
+| 10478654845 | Missing original 5A | 35179717567 | Not listed |
+| 10536845406 | Preserved original 5B | 35319465545 | Not listed |
+| 10540642551 | Preserved original 5C | 35330302873 | Not listed |
+| 10580168941 | Preserved original 5D | 35431274973 | Not listed |
+| 16966087139 | Reproduced 5A | 49726618492 | Listed, not expired |
+| 16969290912 | Candidate verification | 49730867562 | Listed, not expired |
+| 16969505342 | Counterexample evidence | 49730867562 | Listed, not expired |
+| 16969550159 | Supplemental reproduction | 49730867473 | Listed, not expired |
+
+The original-ID direct metadata endpoint was not available through the
+current connector; an empty authorized run listing is not proof of deletion
+or universal unavailability. Original 5A remains unrecovered. Preserve
+all original failure records. If original 5A is later recovered, verify
+its exact frozen digest and reassess the candidate in a separate version;
+do not silently substitute an archive or alter the frozen record.
+
+GEAI-001 now records 45/45 source-reference reconciliation, 35/35 historical
+failure completions before merge, zero APPROVED review submissions and no
+established authenticated exception record in the retrieved GitHub records.
+The 35 change patches received bounded static classification, four directly
+CAGE-related and 31 other product/shared/rehearsal changes. No exhaustive
+semantic clearance, historical protection reconstruction or authenticated
+exception approval is claimed. The adoption decision is not a retroactive
+PR waiver. Product recovery admission remains a separate governance problem.
+
+### 11.2. Review prerequisites and responsible parties (proposed)
+
+| ID | Responsible party | Required decision/evidence | Current state |
+| --- | --- | --- | --- |
+| TR01 | Both | Confirm whether mixed-provenance technical review is acceptable; preserve missing-original status | Awaiting bilateral review |
+| TR02 | CAGE-side contact | Check for an independently retained original 5A archive or verifiable recovery reference | Awaiting response; not recovered |
+| TR03 | Both | Confirm willing and authorized individual role holders and independently administered custody controllers | Not established |
+| TR04 | Both | Agree authenticated out-of-band verification channel, genesis/pin procedure, enrollment challenge and compromise recovery | Proposed only |
+| TR05 | Both | Agree exact schema, canonical bytes, evidence inventory and source snapshot, domain-separated vectors | Proposed only |
+| TR06 | Both | Agree relying verifier, independently current trust/adoption heads, revocation source and time policy | Proposed only |
+| TR07 | Both | Review separate implementation and isolation/atomicity/negative-test evidence | Not implemented |
+| TR08 | Both | Independently verify seven exact archives under reviewed verifier and record current integrity evidence | Prior local readback only; fresh bilateral verification pending |
+| TR09 | Each signer independently | Enroll separately controlled public key, establish possession and authorized role; never exchange private keys | Not enrolled |
+| TR10 | Both, then relying verifier | Sign the same exact registered context, verify currentness and atomically adopt within approved scope | Blocked |
+
+TR01–TR06 are review decisions, not operational permission. No actual
+reviewer assignment or organizational authorization is presumed. A contact
+may decline, propose a different qualified reviewer, or request changes.
+The maintainer cannot generate or control the other party's key or sign
+on their behalf. Do not request operational signatures, collect private
+keys or activate a successor on the basis of a favorable message or PR
+review. Enrollment follows agreement and implementation review; test
+keys never become production trust roots. If independent custody or role
+authorization cannot be established, keep the baseline blocked.
+
+### 11.3. Next handoff and limits
+
+Request review of this proposal and original-5A recovery availability,
+not immediate adoption, signatures or endorsement. A review-only response
+may be recorded as feedback with source and date; silence is not consent.
+No public attribution of an individual or employer authorization is inferred.
+Keep this PR Draft pending external technical feedback; no merge exception
+is requested. Existing branch protection, CI, evidence and runtime code
+remain unchanged. This supplement is not a trust record, approval envelope
+or acceptance receipt.
+
+**Current result: BLOCKED_PENDING_VERIFIED_DUAL_APPROVAL.**
