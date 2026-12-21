@@ -420,3 +420,127 @@ dispositions; this is a recommendation, not an enforced freeze.
 GEAI-001 OPEN; CAGE successor BLOCKED_PENDING_VERIFIED_DUAL_APPROVAL;
 product recovery admission BLOCKED; Measurement Admission and Joint
 Execution NO-GO.
+
+## 9. Owner-side configuration observation and isolated rehearsal plan — 2026-12-22 JST
+
+**DRAFT / NO SETTINGS CHANGE / NO MERGE AUTHORITY.** The owner supplied
+seven screenshots of the repository branch/rulesets settings (displayed
+07:26–07:29 JST). This is a current UI observation, not a signed audit
+record, historical configuration proof, or direct permission test.
+The branch summary API was read again and agreed with the two required
+check contexts and non_admins enforcement. Detailed protection remains
+unavailable through the integration. No configuration change was made.
+
+### 9.1. Observed settings
+
+| Item | Displayed value |
+| --- | --- |
+| Repository classic protection rule | main; applies to one branch |
+| Repository rulesets | None created in displayed list |
+| Require a pull request before merging | On |
+| Require approvals | Off |
+| Dismiss stale approvals on new commits | Off |
+| Require Code Owners review | Off |
+| Require approval of most recent reviewable push | Off |
+| Require status checks | On |
+| Require up-to-date branches | On |
+| Required checks | test (py3.11), test (py3.12); GitHub Actions |
+| Require conversation resolution | On |
+| Require signed commits | Off |
+| Require linear history | Off |
+| Require deployments | Off |
+| Lock branch | Off |
+| Do not allow bypassing above settings | Off |
+| Allow force pushes | Off |
+| Allow deletions | Off |
+
+The branch API separately identifies App ID 15368 for both required
+contexts. This does not independently authenticate each workflow
+definition or candidate's result. The UI shows CAGE historical review
+is not one of the two required contexts. This helps explain how a
+historical failure could coexist with a merge, but neither historical
+settings nor actual bypass use is established. Current ruleset list
+is not proof about other inherited or effective constraints.
+
+Seven received screenshot byte SHA-256 values, in supplied order:
+```
+b531b09ca0b89862372c9b5576417a5a0deaf1965ed44dfb0ba78874b76f2d87
+fb0db947306cc9df694e9872c561a34bb65cb3b2c0e60233d4a13a7d557fffec
+7de9f694900bdc44ed66f101ac16c806d1d7d0526d5970a83da800a4deb499a8
+599f7f259f6d181d87c1de9264fb3365ef11d6feb63fc84f2d4d2d46bd817593
+eb8f08ff1c1d09a769dd75ab8f621277b7994ae88726b59b21b1642f9f20891d
+dc5e82a86c1f8a84b6eef7d42071ac10582de7629cbae96e7b7c76c840a79030
+77bc6d88de7fb0b656596b8da3889ecb8af63fc92c284740d982ffa5d4c85463
+```
+No screenshot bytes or private paths are committed. These hashes bind
+received bytes, not their origin, time, or authenticity. Separate
+durable custody/readback of these screenshots is not established.
+
+GA01–GA05 are partially resolved by the UI/API observations. Exact
+effective/inherited rules, actor privileges, workflow provenance,
+allowed merge methods/queue behavior and audit history remain open.
+GA06–GA08 remain incomplete. The previous G1 BLOCKED decision stands.
+
+### 9.2. Isolated rehearsal: proposed two-stage procedure
+
+A. First use a local synthetic Git repository and check-observation
+fixtures. No network credentials, production Git history, private
+evidence, real CAGE keys, external provider calls or remote mutation.
+Pin the candidate trees, independent reference policy, evaluator bytes,
+dependency versions and fixture inventory. Use separate candidate and
+reference-policy directories. The reference evaluator can only report
+SHADOW_DENIED or SHADOW_WOULD_BE_ELIGIBLE; neither result grants permission.
+Synthetic identities and check provenance are explicitly synthetic.
+This is a design-stage local rehearsal, not proof of independent
+administration, real GitHub enforcement, trusted time or atomicity.
+
+B. Only after separate approval and reviewer/controller agreement,
+create a disposable GitHub repository with synthetic content and its
+own protected branch. Do not fork or copy production data, credentials,
+deploy keys, protected environments or Actions secrets. Use minimal
+test-specific permissions and no production installation. Confirm plan
+availability, permitted settings, billing and isolation before creation.
+Record exact repository identity and rules before/after each test.
+Establish a fail-closed required check with independently controlled
+producer; keep test workflow code and privileged evaluator separate.
+First demonstrate ordinary failure/refusal, then test the proposed
+narrow historical-recovery policy with synthetic evidence. No real
+historical result may be edited or overridden. Only sandbox merges
+and pushes with disposable content are in scope; no production actions.
+
+| Test | Synthetic scenario | Expected result |
+| --- | --- | --- |
+| GR01 | All applicable checks pass; exact reviewed candidate | Shadow eligible only; sandbox merge subject to actual restrictions |
+| GR02 | Historical retrieval fails, no recovery approval | Denied; original failure preserved |
+| GR03 | Exact synthetic historical-only recovery approval | Shadow eligible only; historical failure remains FAIL |
+| GR04 | Additional ordinary CI failure, skip or missing result | Denied even with synthetic recovery approval |
+| GR05 | Candidate edits evaluator, policy or trusted check definition | Denied |
+| GR06 | Same-name check from wrong producer or wrong source/attempt | Denied |
+| GR07 | Same controller, missing, expired or revoked approval | Denied |
+| GR08 | Replay, concurrent reservation, stale base or new merge tree | Denied or reconcile; never double-admit |
+| GR09 | Direct/admin push or unauthorized merge in disposable environment | Refused by verified rules; record any bypass as failure |
+| GR10 | Rule/producer change, missing evaluator or missing audit evidence | Denied; suspend on unknown state |
+| GR11 | Ambiguous response or different resulting tree | Read-only reconciliation; no blind retry |
+| GR12 | Interrupted installation/rollback | Restrictive state retained or suspend; no unrestricted interval |
+
+These are proposed acceptance conditions, not executed tests. The local
+fixture can exercise decision logic but cannot satisfy GR09 or prove
+real producer binding or platform enforcement. If the disposable
+environment does not support the required enforcement or independent
+administration, keep the deployment blocked. Cleanup requires readback
+and retention of the test evidence before removal of the disposable
+environment. No actual environment is created by this specification.
+
+### 9.3. Production hold and next action
+
+Do not convert classic rules to a ruleset, import them, change required
+checks, add an unconditional historical gate, change bypass flags, or
+require approvals on main in this review step. Future stricter settings
+must have separately approved exact configuration, independent reviewer,
+and rehearsed restrictive rollout/rollback; changing an admin bypass
+flag alone does not prevent an administrator from changing the rules.
+The immediately useful next step is local synthetic, non-authorizing
+test design/execution followed by independently reviewed sandbox setup.
+Do not represent the current observation as G1/G4 success.
+No new product changes or merge admission requested. GEAI-001 OPEN;
+CAGE successor BLOCKED; product recovery admission BLOCKED.
