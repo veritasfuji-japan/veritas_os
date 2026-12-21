@@ -612,3 +612,66 @@ G1 remains BLOCKED, G2 has a bounded local reference result only, G3/G4
 remain unfulfilled; independent reviewer/controller agreement and a
 separately authorized disposable GitHub rehearsal remain necessary.
 No production settings change, merge, or CAGE successor adoption.
+
+## 11. Stage A2 — local durable reservation and fault observation — 2026-12-22 JST
+
+**SYNTHETIC NON-AUTHORIZING REFERENCE MODEL ONLY.** Reference proposal
+head `ba9d70df254ab7c744e93bcddcb1184315cb7ee6`; reference main `f3cdd6d834fd59d5933d2eb22611d2e615e3f73a`.
+Parent archive GEAI003_StageA_20261222.zip SHA-256
+aed53cf33b3333ae29b70eb10844d1f48a41dc3a2aab3d2909061afcd22aef9b.
+The original shadow.py and test_shadow.py were copied unchanged. New
+ledger.py and test_ledger.py exercise a separate local SQLite reservation
+model. No network/remote mutation, production repository or real credentials
+are used. SQLite version 3.46.1; synchronous=FULL, separate connections,
+BEGIN IMMEDIATE, unique session/approval constraints. The test clock,
+reference policy, evidence, identities and outcome observations are
+synthetic fixtures. This is not an independently administered service.
+
+Final pytest run: 60 passed in 4.33s; zero failures/skips/warnings.
+39 retained cases, 21 additional cases (GR08: 6, GR10: 4, GR11: 7,
+GR12: 4). JUnit XML parsed and exact case count checked. Earlier separate
+iteration: 58 passed with two fork deprecation warnings; switched to spawn
+and added two cases for the final run. Earlier log is retained separately.
+
+| Boundary | Local observation |
+| --- | --- |
+| Same signed synthetic recovery context, 32 concurrent threads | 1 RESERVED, 31 DENIED; 1 attempt row and 2 consumed approval rows |
+| Reopen, readback and prior session/approval reuse | Readback succeeds, reuse denied; new distinct synthetic context can reserve after matching observation |
+| Drift before reservation | Denied, no reservation |
+| Actual child process exit before commit | NOT_FOUND; 0 attempts and 0 consumed |
+| Actual child process exit after commit | RESERVED; 1 attempt and 2 consumed; retry denied |
+| Injected lost acknowledgement | UNKNOWN followed by read-only RESERVED lookup; retry denied |
+| Missing observation | UNKNOWN; outstanding reservation blocks new attempts |
+| Synthetic observation mismatches attempt/base/head/tree | MISMATCH; persistent suspension; subsequent reservation denied |
+| Missing/corrupt store or missing control row | No eligible reservation; no automatic recreation |
+| Explicit suspension / injected precommit exception | Persistent restrictive state / no committed attempt |
+
+Every returned result is synthetic, with authorizes_merge,
+authorizes_execution and adopts_cage_baseline false. This is a single
+local SQLite boundary, not a distributed transaction with GitHub.
+MATCHED describes a caller-supplied synthetic observation, not an
+actual merge outcome. Real external check evidence, currentness,
+trusted time, independent identities, remote reconciliation, Git ref
+race protection and administrator resistance are not established.
+Process termination is not power-loss durability, disk-fault testing
+or resistance to privileged store rollback/reinitialization. GR09
+remains unexecuted; GR08/10/11/12 remain partial at platform level.
+No actual installation/rollback or protected-branch enforcement
+was performed. G1 remains BLOCKED; G2 has local evidence only;
+G3/G4 remain unfulfilled.
+
+Evidence archive GEAI003_StageA2_20261222.zip, 13363 bytes,
+SHA-256 9fc00f8e20b9eb942c5aa8082317815cba2721878f4d5eb620866e86038593fa.
+ZIP CRC and nine internal SHA256SUMS payload entries verified.
+Selected exact-byte hashes:
+- ledger.py: d1dca86e22ae7d2e37795211bc6d178d8a723780b5dad28e904604332e45d41d
+- test_ledger.py: a3f8444254afb64ed4b9b8bc69a6de010b4d713194bb619adbaa0a1f68eda87e
+- REPORT.json: ee11602aa342e02dad6fa43c0f8cd08f9c46beaa0e2eb031549ab47ce241d6d0
+- results.xml: 34acbc5eb0a9e03d5d7abd93c8ab07bba10c89a4bbef34b2fb92643655aa18a3
+
+No raw private archives or credentials committed; independent second-store
+custody/readback not established. Next gate: separate approval of disposable
+GitHub Stage B setup and identification of independent reviewer/controller;
+verify plan, isolation and actual protection settings before creation.
+No production settings change, merge, activation or CAGE adoption.
+GEAI-001 OPEN; CAGE successor BLOCKED; product recovery admission BLOCKED.
