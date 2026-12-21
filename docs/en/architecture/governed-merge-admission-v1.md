@@ -1,6 +1,6 @@
 # Governed merge admission — proposed recovery architecture v1
 
-2026-12-21. DRAFT / NOT IMPLEMENTED / NOT APPROVED.
+2026-12-21. Revised draft: governed recovery admission detail. DRAFT / NOT IMPLEMENTED / NOT APPROVED.
 Reference main: f3cdd6d834fd59d5933d2eb22611d2e615e3f73a. GEAI-001 remains OPEN.
 This is a design for review, not permission to merge any PR.
 
@@ -108,6 +108,141 @@ atomic merge admission until platform enforcement and race boundaries
 are demonstrated. Unknown merge outcome requires reconciliation, not
 blind retry.
 
+## 4A. Bootstrap and governed recovery admission
+
+### A. Trust anchor and separation of duties
+
+The repository owner must explicitly authorize the bootstrap procedure
+through an authenticated channel outside the candidate PR. An independently
+verified reviewer, not the candidate author or sole administrator, must
+approve the exact recovery policy and proposed change. Distinct accounts
+alone do not establish independent control. The reviewer role and actual
+identity/key custody remain to be agreed; no person is assigned here.
+
+Proposed deployment: a separately administered GitHub App or equivalent
+external relying service, with an independently pinned policy digest,
+evaluator release, installation/repository identity, and permitted check
+producer. Its signing key and administrative credentials never enter the
+candidate checkout or candidate CI. Read-only observation and merge
+execution use distinct credentials. A GitHub App identity alone is not
+proof of evaluator provenance. Require independently reviewed deployment
+configuration, current key status, policy head and authenticated records.
+Genesis, rotation, revocation, compromise recovery and external head
+protection require explicit approval. No self-enrollment or trust on first
+use. CAGE approval keys and merge-admission keys have separate domains
+and roles; neither can substitute for the other.
+
+### B. Recovery class and eligibility
+
+A proposed RECOVERY_ONLY disposition is not normal product admission,
+a historical PASS, or a CAGE adoption. It is a narrow prospective
+authorization to repair a documented governance blockage. It is not
+available until an independent bootstrap decision and enforcement
+rehearsal have succeeded. No historical check is edited or re-reported as
+success. The failed check stays applicable under the old policy; a new
+explicitly approved recovery policy must name the exact failed check and
+permit proceeding despite that specific result, not call it NOT_APPLICABLE.
+
+The initial recovery class is limited to documentation and non-authorizing
+shadow controls, with exact changed-file/object inventory, independently
+verified no activation and no mutation of frozen evidence, runtime
+authorization, legacy workflow, protected rules or deployed evaluator.
+Executable shadow code requires isolation and all applicable checks.
+A later enforcement installation is a separate control-plane change,
+not eligible under the initial recovery class. Product features and
+unrelated changes must be split out. Unknown scope, additional failure,
+missing evidence, unverified provenance, or inability to demonstrate
+containment denies recovery. The approved recovery action cannot extend
+its own scope, renew itself or change its approval rules.
+
+### C. One-candidate recovery authorization
+
+Before any production recovery action, independently record and authenticate
+a canonical recovery context containing repository ID, PR number, base/head
+commits and trees, exact candidate tree and merge strategy, complete change
+inventory digest, reason/incident ID, failed check identity and exact run
+attempt and evidence digest, all other required checks and results,
+policy/evaluator digests, current trust/revocation head, reviewer and owner
+roles, session nonce, issue/expiry time, rollback plan and explicit
+nonclaims. Sign separate domain-bound statements for the same context.
+Require distinct authorized owner and reviewer principals, verified
+current credentials and no self-approval by the candidate author acting
+as reviewer. Freeze canonical schemas and cross-language vectors before
+implementation. No actual signatures are requested by this document.
+
+Proposed maximum authorization lifetime: 24 hours, subject to independent
+review and trusted clock policy; use the whole clock uncertainty interval.
+One authorization covers one candidate and one attempt, not a PR number
+alone. Changes to base, head, candidate, check attempt, policy, trust state
+or evidence invalidate it. No automatic renewal or reusable blanket waiver.
+Preserve denial and expiration records. Approval of a design document is
+not approval of a recovery attempt. The detailed incident ledger must
+remain available, with unknown historical approvals explicitly unknown.
+
+### D. Enforcement and race boundary
+
+First rehearse in a disposable protected repository/branch. Verify actual
+rulesets, required check producer binding, administrator and App bypass
+permissions, allowed merge strategies, direct push restrictions, merge
+queue behavior and audit log visibility. The owner must independently
+record the before/after configuration and an emergency suspension plan.
+If the platform cannot enforce the intended restriction, remain in shadow
+mode; do not compensate with a broad administrator bypass.
+
+Install and verify the independent restrictive admission control before
+any approved adjustment of applicable legacy requirements. A temporary
+control-plane installation procedure, if needed, requires its own exact
+configuration diff, independently authenticated owner/reviewer decision,
+bounded maintenance window, exclusion of concurrent merges, readback and
+fail-closed rollback. No unrestricted intermediate state is acceptable.
+If that ordering cannot be demonstrated, do not change production rules.
+
+Immediately before the permitted operation, independently re-read current
+base/head, candidate identity, check provenance and results, trust status
+and policy head. Durably reserve the single-use authorization with unique
+session/attempt identity; reconcile uncertain reservation before proceeding.
+Use platform-supported head preconditions and protected merge queue or
+equivalent base/candidate protection. A head precondition alone is not a
+base/tree compare-and-swap. If the platform cannot ensure the reviewed
+candidate is the candidate merged, refuse automated operation. Do not
+claim a distributed atomic transaction between a local ledger and GitHub.
+After an ambiguous merge response, reconcile exact PR/merge/tree/audit
+state read-only; never blindly retry. Retain mismatch as an incident and
+suspend further admissions. Mark success only after actual merged identity
+and applicable evidence are confirmed. Rollback is separately authorized,
+never an automatic unrestricted push.
+
+### E. Evidence retention
+
+For each decision preserve original raw API observations and logs, exact
+check producer/run/attempt and source identifiers, signed authorization,
+policy/evaluator bytes, candidate inventory, timestamps and outcome in
+a private access-controlled evidence store. Hash exact bytes at capture,
+read back and compare SHA-256, maintain at least two separately controlled
+copies, track retention deadline and periodically verify restore. Proposed
+review/readback interval: 30 days, shortened as needed before expiry.
+Do not upload private archives, credentials or identity records to public
+CI. Mutable backups and hashes do not establish WORM, independent
+notarization or trusted time. Any missing source remains explicitly
+missing; regeneration is separately labeled. Evidence retention failure
+blocks reliance on that evidence; it does not make an old failure pass.
+
+### F. Minimum recovery tests and acceptance conditions
+
+Test missing/duplicate owner or reviewer, same principal/controller,
+candidate-authored policy, unauthorized bootstrap, stale/revoked trust,
+wrong candidate/check attempt, expired authorization, reuse, concurrent
+reservation, missing evidence, scope expansion and unrelated product
+change. Exercise old 404 preserved alongside a synthetic valid recovery
+context; additional failed check must deny. Test untrusted check
+producer, direct/admin push, base advance, queue regeneration, ambiguous
+merge acknowledgement, post-merge tree mismatch, retention loss and
+rollback interruption. Require a positive isolated rehearsal and negative
+counterexamples with exact source and environment pins. Synthetic results
+cannot establish live independent identity or production enforcement.
+The first shadow evaluator must always emit non-authorizing results.
+No bootstrap or recovery approval exists today.
+
 ## 5. Recovery and rollout (no changes authorized here)
 
 R0: Reconcile all 45 ledger rows against original API results, including
@@ -122,7 +257,8 @@ required-check or legacy workflow changes. Compare results to current
 router and retain disagreements. All outputs non-authorizing.
 R3: Run adversarial tests, independently review policy and actual
 dependency scope, attest exact deployed control source and check producer.
-R4: Separately approve and rehearse fail-closed required admission
+R4: Separately approve the bootstrap and recovery contract in section 4A;
+rehearse fail-closed required admission
 enforcement on a disposable protected branch; confirm admin bypass,
 merge queue, stale status, direct push and rollback behavior.
 R5: Only after explicit owner approval and independent verification,
@@ -153,7 +289,7 @@ remains governed by #2683 and a separate implemented successor protocol.
 
 ## 7. Current disposition
 
-GEAI-001 OPEN. #2683, #2724, #2725, #2726 remain recommended HOLD.
+GEAI-001 OPEN. #2683, #2724, #2725, #2726 and this proposal remain recommended HOLD.
 This proposal adds no implementation, exemptions, signatures or required
 checks. CAGE successor BLOCKED_PENDING_VERIFIED_DUAL_APPROVAL.
 Measurement Admission NO-GO; Joint Execution NO-GO.
