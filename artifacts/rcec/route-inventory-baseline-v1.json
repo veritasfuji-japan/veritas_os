@@ -1,0 +1,2792 @@
+{
+  "format_version": "rcec-route-inventory-baseline/v1",
+  "source_commit": "3ffd2cf6f647e23db7ededf0ec0424dd418d42a7",
+  "source_tree": "4722deb62b4fb11316f299ccbd97dc7001186e7c",
+  "scope": [
+    "scripts/",
+    "veritas_os/api/",
+    "veritas_os/core/",
+    "veritas_os/policy/",
+    "veritas_os/storage/"
+  ],
+  "suffixes": [
+    ".py",
+    ".sql",
+    ".java",
+    ".sh"
+  ],
+  "files": [
+    {
+      "path": "scripts/architecture/check_core_complexity_budget.py",
+      "mode": "100644",
+      "blob_sha": "f414d7f423147b46c6c4a1aad7e76a2143ae2910"
+    },
+    {
+      "path": "scripts/architecture/check_responsibility_boundaries.py",
+      "mode": "100644",
+      "blob_sha": "5f161daff9db871f47b7ffd17fe07ccc18167741"
+    },
+    {
+      "path": "scripts/audit_large_consolidation.py",
+      "mode": "100644",
+      "blob_sha": "9b266606a0fca3eb0e3bc78a86e72d3cae74e84c"
+    },
+    {
+      "path": "scripts/audit_large_consolidation_phase2.py",
+      "mode": "100644",
+      "blob_sha": "94ac1d546444112b47d3d67450e2413b705ebd03"
+    },
+    {
+      "path": "scripts/backup_postgres.sh",
+      "mode": "100755",
+      "blob_sha": "c95d32443937bbf1745f6f1626e96e53575a5d18"
+    },
+    {
+      "path": "scripts/benchmarks/run_performance_metrics.py",
+      "mode": "100644",
+      "blob_sha": "43075f595822d083249079a948bffa7540905e48"
+    },
+    {
+      "path": "scripts/benchmarks/trustlog_pinned_ledger_lookup.py",
+      "mode": "100644",
+      "blob_sha": "d8038f77421c11682e9e63d57d845ca3bb8eebb5"
+    },
+    {
+      "path": "scripts/benchmarks/trustlog_verification_scaling.py",
+      "mode": "100644",
+      "blob_sha": "0c7d9de218ba9ba3c59c58ac6716c2d8caaa8e1a"
+    },
+    {
+      "path": "scripts/check_bilingual_docs.py",
+      "mode": "100644",
+      "blob_sha": "c701b124bfdeb42a37f0e71e1e80afa841ba08e3"
+    },
+    {
+      "path": "scripts/check_governance_observation.py",
+      "mode": "100644",
+      "blob_sha": "6d01a829cf12051ab094214a983102af804806bc"
+    },
+    {
+      "path": "scripts/ci/collect_heavy_cases.py",
+      "mode": "100644",
+      "blob_sha": "264944600b37c6270ec9adce5624e3347220e1d4"
+    },
+    {
+      "path": "scripts/ci/execute_heavy_cases.py",
+      "mode": "100644",
+      "blob_sha": "321acc5d01e56ed044e383e68d94c255c8d3c46a"
+    },
+    {
+      "path": "scripts/ci/inspect_cpu_runtime.py",
+      "mode": "100644",
+      "blob_sha": "4814c95690d4dbb941e6e9bba15ce73180b5c684"
+    },
+    {
+      "path": "scripts/ci/measure_ci_wallclock.py",
+      "mode": "100644",
+      "blob_sha": "cc6b908b1e056309ca4baa9bf84dd3a28fb25a80"
+    },
+    {
+      "path": "scripts/ci/partition_heavy_pytest_cases.py",
+      "mode": "100644",
+      "blob_sha": "3e3420047d3963585b25ad2ddf14899cd633e19e"
+    },
+    {
+      "path": "scripts/ci/plan_heavy_case_cutover.py",
+      "mode": "100644",
+      "blob_sha": "6f8ee5233e279b4d82ac6aac9033079454f97564"
+    },
+    {
+      "path": "scripts/ci/pnpm_audit_gate.py",
+      "mode": "100644",
+      "blob_sha": "ea68ab3589927c70b86fa16ed2ded43f7ac55b47"
+    },
+    {
+      "path": "scripts/ci/probe_cpu_runtime.py",
+      "mode": "100644",
+      "blob_sha": "62a5a76f3af375af2c0a8dbe44bd2775fe365aa1"
+    },
+    {
+      "path": "scripts/ci/publish_scanned_oci.sh",
+      "mode": "100644",
+      "blob_sha": "f4554b9534fa84bcd78b446b635afc9de620246c"
+    },
+    {
+      "path": "scripts/ci/select_pytest_shard.py",
+      "mode": "100644",
+      "blob_sha": "589cde2959579d4f06eb9366191cb1bed62da491"
+    },
+    {
+      "path": "scripts/ci/slow_pytest_shard.py",
+      "mode": "100644",
+      "blob_sha": "6bf7cbcd177c1d338900bf2899e660d11131f02c"
+    },
+    {
+      "path": "scripts/ci/validate_heavy_case_collection.py",
+      "mode": "100644",
+      "blob_sha": "00a9ce44da89604a92edcc63c1970ebc35e59502"
+    },
+    {
+      "path": "scripts/ci/validate_heavy_case_junit.py",
+      "mode": "100644",
+      "blob_sha": "71d0e9f934708bec118532a7ba29065c0fedb95e"
+    },
+    {
+      "path": "scripts/ci/validate_pytest_slow_junit.py",
+      "mode": "100644",
+      "blob_sha": "dc6d8927da2432843373fb6448aeae14bc94e5b2"
+    },
+    {
+      "path": "scripts/ci/validate_pytest_slow_shards.py",
+      "mode": "100644",
+      "blob_sha": "485042842b502b7b3de29b0f5fe4a0f5842ccf24"
+    },
+    {
+      "path": "scripts/ci/verify_cpu_bind_capture.py",
+      "mode": "100644",
+      "blob_sha": "d787c1311a915daa4e3dd6c3fe5a75f98e496c57"
+    },
+    {
+      "path": "scripts/ci/verify_cpu_image.sh",
+      "mode": "100644",
+      "blob_sha": "1851ddefc30d21d9bcf87adf8fe3fddb50a168bc"
+    },
+    {
+      "path": "scripts/compose_validation.sh",
+      "mode": "100755",
+      "blob_sha": "e3e0e1fd172e1f85246ef459f637479843db211a"
+    },
+    {
+      "path": "scripts/demo/build_reviewer_evidence_artifact_manifest.py",
+      "mode": "100755",
+      "blob_sha": "39acc18a82359403221c1623a6f135bd60c048fb"
+    },
+    {
+      "path": "scripts/demo/build_reviewer_evidence_bundle.py",
+      "mode": "100755",
+      "blob_sha": "c4c15a88e394e16c38a1a6f5b432bc5184d572a2"
+    },
+    {
+      "path": "scripts/demo/build_reviewer_evidence_step_summary.py",
+      "mode": "100755",
+      "blob_sha": "c368b198adcf649f05293c36e9f26b2b1c30a67b"
+    },
+    {
+      "path": "scripts/demo/build_runtime_proof_evidence_manifest.py",
+      "mode": "100644",
+      "blob_sha": "38b9546737b5fb20abb623fca8d417c872181a2b"
+    },
+    {
+      "path": "scripts/demo/build_runtime_proof_summary.py",
+      "mode": "100644",
+      "blob_sha": "9efc30a20b96492357f910905298936c40aa899d"
+    },
+    {
+      "path": "scripts/demo/check_reviewer_evidence_packet_fixture.py",
+      "mode": "100755",
+      "blob_sha": "34ae8cb1cc98e79a247bae770ad62afd9ed441c6"
+    },
+    {
+      "path": "scripts/demo/export_context_bound_approval_replay_packet.py",
+      "mode": "100644",
+      "blob_sha": "c99b4d704e71306bd4dab9c21cc8da75297e42cd"
+    },
+    {
+      "path": "scripts/demo/export_human_approval_alternatives_evidence.py",
+      "mode": "100644",
+      "blob_sha": "2b58631f26dc9d05c4301e15bcb12f0c6e5286cd"
+    },
+    {
+      "path": "scripts/demo/export_human_approval_engagement_timing_evidence.py",
+      "mode": "100644",
+      "blob_sha": "405a0785a5fb3dcc40d851ed0bc5adefd42ffd8b"
+    },
+    {
+      "path": "scripts/demo/export_reviewer_evidence_packet.py",
+      "mode": "100644",
+      "blob_sha": "4ae074bf7621435b690a9d1bfa5c906494301018"
+    },
+    {
+      "path": "scripts/demo/generate_evaluation_drift_detection.py",
+      "mode": "100755",
+      "blob_sha": "4be7d6ef78178c0630f393651de39753f96e7f6d"
+    },
+    {
+      "path": "scripts/demo/generate_evaluation_governance_reviewer_demo_report.py",
+      "mode": "100755",
+      "blob_sha": "069b27b16cc3c5c07990a1b721ea97d4513c9f7d"
+    },
+    {
+      "path": "scripts/demo/generate_legitimacy_impact_review.py",
+      "mode": "100755",
+      "blob_sha": "b6d9d13583969a251b38919aea12eacffff4af42"
+    },
+    {
+      "path": "scripts/demo/generate_outcome_delta_attribution.py",
+      "mode": "100755",
+      "blob_sha": "212ae2605f07020bd2f6f8c21f07c372ffa7cae0"
+    },
+    {
+      "path": "scripts/demo/generate_reviewer_evidence_packet_from_evaluation_governance_chain.py",
+      "mode": "100755",
+      "blob_sha": "fd2b1aa21a4b44af6d542ffb37d7b3e05adde84c"
+    },
+    {
+      "path": "scripts/demo/generate_reviewer_failure_reason_catalog.py",
+      "mode": "100755",
+      "blob_sha": "6e682dd3cb8ced9f5982f6245ba3be7a45bc8f5c"
+    },
+    {
+      "path": "scripts/demo/generate_trajectory_admissibility_monitor.py",
+      "mode": "100755",
+      "blob_sha": "87edc6c83657284c3c9bec55ec5b75edfa7fafe8"
+    },
+    {
+      "path": "scripts/demo/one_day_poc_benchmark.py",
+      "mode": "100644",
+      "blob_sha": "ff47dd787e28acbf6de8a318de4c6142545904d8"
+    },
+    {
+      "path": "scripts/demo/one_day_poc_shared.py",
+      "mode": "100644",
+      "blob_sha": "48c5084963523e2d5a264d0cfa7ae9faeb20f317"
+    },
+    {
+      "path": "scripts/demo/one_day_poc_smoke.py",
+      "mode": "100644",
+      "blob_sha": "fee00a090c8a2f340f4304a744b280a1fb573307"
+    },
+    {
+      "path": "scripts/demo/reviewer_failure_reasons.py",
+      "mode": "100644",
+      "blob_sha": "e09e0f5a02632e182251a7d739c2fa4e03c8813b"
+    },
+    {
+      "path": "scripts/demo/reviewer_key_provenance_metadata.py",
+      "mode": "100644",
+      "blob_sha": "3d5555bf3d55807d9a169e0f7deb68cc8c8dbeb2"
+    },
+    {
+      "path": "scripts/demo/run_evaluation_governance_offline_chain.py",
+      "mode": "100755",
+      "blob_sha": "422870f43052d39853847b6814a999d43316b593"
+    },
+    {
+      "path": "scripts/demo/run_evaluation_governance_reviewer_demo.py",
+      "mode": "100755",
+      "blob_sha": "fe08cbe048ab37384369434772e6fd568f68205d"
+    },
+    {
+      "path": "scripts/demo/run_evaluation_governance_reviewer_demo_suite.py",
+      "mode": "100755",
+      "blob_sha": "d71cece444f2ba87d3e95f7df504fc2ff862ab9f"
+    },
+    {
+      "path": "scripts/demo/run_external_bind_poc.py",
+      "mode": "100644",
+      "blob_sha": "547577309cafff78197b03136597181c41bc5015"
+    },
+    {
+      "path": "scripts/demo/saas_permission_change_governed_demo.py",
+      "mode": "100644",
+      "blob_sha": "36b110ae7ce4893a71cc605c6f3d6605246aeed9"
+    },
+    {
+      "path": "scripts/demo/validate_evaluation_governance_reviewer_demo.py",
+      "mode": "100755",
+      "blob_sha": "db9f2991499502a9fe6fde35faa75c1b1cec4d33"
+    },
+    {
+      "path": "scripts/demo/validate_evaluation_governance_sample_bundle.py",
+      "mode": "100755",
+      "blob_sha": "10da63195e4bfce2530cac34984559703e61a223"
+    },
+    {
+      "path": "scripts/demo/validate_reviewer_evidence_packet.py",
+      "mode": "100755",
+      "blob_sha": "d7e0e56e17792601fa4d638ddd221f4f0654ac87"
+    },
+    {
+      "path": "scripts/demo/validate_reviewer_failure_reason_catalog.py",
+      "mode": "100755",
+      "blob_sha": "60ba78b6d271114e5d1d8c3b8f25ae71defb4f77"
+    },
+    {
+      "path": "scripts/demo/verifier_lifecycle.py",
+      "mode": "100644",
+      "blob_sha": "ea5a074add60ad7110b18692ae3d9c43efefdd11"
+    },
+    {
+      "path": "scripts/demo/verify_reviewer_evidence_artifact_manifest.py",
+      "mode": "100755",
+      "blob_sha": "146b37beef6bb6e67b4191c9787cff89328f7d9d"
+    },
+    {
+      "path": "scripts/demo/verify_runtime_proof_evidence.py",
+      "mode": "100644",
+      "blob_sha": "2ad580286ba8a4c96bc334ff551c9014a78e7133"
+    },
+    {
+      "path": "scripts/demo/verify_runtime_proof_evidence_manifest.py",
+      "mode": "100644",
+      "blob_sha": "5140ff1993a3daa1ddf7164d31ea4b9d9ddc982d"
+    },
+    {
+      "path": "scripts/demo_mission_audit_workflow.sh",
+      "mode": "100755",
+      "blob_sha": "f0d6c116bb451f04eff1c87d7704d4bdcda92bc9"
+    },
+    {
+      "path": "scripts/drill_postgres_recovery.sh",
+      "mode": "100755",
+      "blob_sha": "a014531f87c957b51aebb0b837685b7c2a695a72"
+    },
+    {
+      "path": "scripts/enterprise_iam_lab/durable_challenge_registry.py",
+      "mode": "100644",
+      "blob_sha": "eb558d42b6cdb052e80e4dae808b3a6c3f28dd25"
+    },
+    {
+      "path": "scripts/enterprise_iam_lab/external_rcc_source_import.py",
+      "mode": "100644",
+      "blob_sha": "3e10d075d9a330a53b80638ed7518a3199fb2442"
+    },
+    {
+      "path": "scripts/enterprise_iam_lab/native_docker_issuer.py",
+      "mode": "100644",
+      "blob_sha": "281ace20ac3d053e112d55d04c5eeaeae50b8892"
+    },
+    {
+      "path": "scripts/enterprise_iam_lab/native_permit_bridge.py",
+      "mode": "100644",
+      "blob_sha": "a8ebc70ec6bd77a4777e07e57674177d6c4b40c1"
+    },
+    {
+      "path": "scripts/enterprise_iam_lab/native_process_restart_probe.py",
+      "mode": "100644",
+      "blob_sha": "bf52764da18adb84778ce6f5de46050f30bedfee"
+    },
+    {
+      "path": "scripts/enterprise_iam_lab/probe.py",
+      "mode": "100644",
+      "blob_sha": "e2aa0652ad0e513e9e10b22130b81a5eea40d68d"
+    },
+    {
+      "path": "scripts/enterprise_iam_lab/readonly_ack_probe.py",
+      "mode": "100644",
+      "blob_sha": "5e1b3bddb242cb28d4817f5d1b29a74f18d9c4e5"
+    },
+    {
+      "path": "scripts/enterprise_iam_lab/reconcile_native_lost_ack.py",
+      "mode": "100644",
+      "blob_sha": "2f7e30c7eb58c52431e99a31350d3f1da61fe676"
+    },
+    {
+      "path": "scripts/enterprise_iam_lab/reconcile_signed_target_ack.py",
+      "mode": "100644",
+      "blob_sha": "d40fcc4d00885b39fd2009738ace8aef8ed7ec84"
+    },
+    {
+      "path": "scripts/enterprise_iam_lab/run_infra.sh",
+      "mode": "100644",
+      "blob_sha": "a7cadb2cc2e3e2cfdd0c9b4fcadb4b207aab6143"
+    },
+    {
+      "path": "scripts/enterprise_iam_lab/run_native_docker.sh",
+      "mode": "100644",
+      "blob_sha": "efa78ae0c1d929e6f6447dfcb9fbadcc492b4ccd"
+    },
+    {
+      "path": "scripts/enterprise_iam_lab/run_permit_transport.sh",
+      "mode": "100644",
+      "blob_sha": "e55c92dcbdbb9b091acfe819917c163744d32887"
+    },
+    {
+      "path": "scripts/enterprise_iam_lab/signed_permit.py",
+      "mode": "100644",
+      "blob_sha": "db3ef05dda145a4f5c12b0671bb3d4f3a603f5a6"
+    },
+    {
+      "path": "scripts/enterprise_iam_lab/source_bound_iam_origin.py",
+      "mode": "100644",
+      "blob_sha": "690996ac886a40eabeacb6b7df14f4d9de5b5898"
+    },
+    {
+      "path": "scripts/enterprise_iam_lab/source_bound_target_policy.py",
+      "mode": "100644",
+      "blob_sha": "60bccc0afb282c3dddc8ba544176735e9895284f"
+    },
+    {
+      "path": "scripts/enterprise_iam_lab/target_readonly_receipt.py",
+      "mode": "100644",
+      "blob_sha": "91dcd8abb393f3e3136b81d39fb62b749cde80b6"
+    },
+    {
+      "path": "scripts/enterprise_iam_lab/target_service.py",
+      "mode": "100644",
+      "blob_sha": "de45073d3be989c6bb11010e1dcde43446ee5e89"
+    },
+    {
+      "path": "scripts/enterprise_iam_lab/transport_fixture.py",
+      "mode": "100644",
+      "blob_sha": "198dae33dae22f8c924850372884421bb022024a"
+    },
+    {
+      "path": "scripts/enterprise_iam_lab/transport_probe.py",
+      "mode": "100644",
+      "blob_sha": "aeab029cd427fea95c02a6f0b7d683968c25cf85"
+    },
+    {
+      "path": "scripts/enterprise_iam_lab/verify_infra.py",
+      "mode": "100644",
+      "blob_sha": "ba31961525a068b510174f199f7b3bf723b0fdc2"
+    },
+    {
+      "path": "scripts/enterprise_iam_lab/verify_native_docker.py",
+      "mode": "100644",
+      "blob_sha": "8e906201f8e6da431b7510e644131cdc332700e0"
+    },
+    {
+      "path": "scripts/enterprise_iam_lab/verify_readonly_ack.py",
+      "mode": "100644",
+      "blob_sha": "603d1b09e952e83c6321bbf80760aeb3f916d352"
+    },
+    {
+      "path": "scripts/enterprise_iam_lab/verify_transport.py",
+      "mode": "100644",
+      "blob_sha": "760f7ecdc14808e9dc31b746843a131f065fa448"
+    },
+    {
+      "path": "scripts/generate_observe_mode_demo_snapshot.py",
+      "mode": "100644",
+      "blob_sha": "41cef4a65b986eb963095292226459faf72e87b5"
+    },
+    {
+      "path": "scripts/generate_release_readiness_report.py",
+      "mode": "100644",
+      "blob_sha": "501119423ce17d06232fb84a8f6f18a04aa6a48c"
+    },
+    {
+      "path": "scripts/generate_staged_readiness_report.py",
+      "mode": "100644",
+      "blob_sha": "323706aa00db15eec567e8e57e1b9b8fc415a407"
+    },
+    {
+      "path": "scripts/governance/check_bind_coverage_evidence_freshness.py",
+      "mode": "100644",
+      "blob_sha": "91dbf2c16b2c0762b8bd69a989bba06fb27866e7"
+    },
+    {
+      "path": "scripts/governance/export_bind_coverage_evidence.py",
+      "mode": "100644",
+      "blob_sha": "b397d71736bca816383c3ff7c3bfd684a2df9b24"
+    },
+    {
+      "path": "scripts/governance/export_sandbox_pre_dispatch_arbitration_evidence.py",
+      "mode": "100644",
+      "blob_sha": "afbda1b39f986d18639a4055fa98de5937475c9c"
+    },
+    {
+      "path": "scripts/governance/observe_cage_phase5_live_availability.py",
+      "mode": "100644",
+      "blob_sha": "ba05b93575b8d5a12b4a57ddbe3f6645326d64b7"
+    },
+    {
+      "path": "scripts/governance/reconcile_sandbox_restore.py",
+      "mode": "100644",
+      "blob_sha": "e85826e7840a69b610886aaf08ff815e6b21872f"
+    },
+    {
+      "path": "scripts/governance/route_cage_historical_review.py",
+      "mode": "100644",
+      "blob_sha": "2c66d85608fbf9c87906a988db6fa90fbb437843"
+    },
+    {
+      "path": "scripts/governance/verify_cage_baseline_transition.py",
+      "mode": "100644",
+      "blob_sha": "ec7a2ad4713f2f3b556d36f34ed4166cc0ad2912"
+    },
+    {
+      "path": "scripts/governance/verify_cage_phase5_custody_audit.py",
+      "mode": "100644",
+      "blob_sha": "43352d5ed7a2deaf94485a49393cbae20d341535"
+    },
+    {
+      "path": "scripts/governance/verify_cage_phase5_original_custody.py",
+      "mode": "100644",
+      "blob_sha": "11141bd45a170531985585f237eee0439149e3f9"
+    },
+    {
+      "path": "scripts/governance/verify_cage_phase5_rebaseline.py",
+      "mode": "100644",
+      "blob_sha": "a42f017143c85cd3cdcb299aa2c32b5f8977d4a2"
+    },
+    {
+      "path": "scripts/live_provider_validation.sh",
+      "mode": "100755",
+      "blob_sha": "daaeb69381b4f8cb7d49bd87f6aab531c5fba2e6"
+    },
+    {
+      "path": "scripts/performance/__init__.py",
+      "mode": "100644",
+      "blob_sha": "aa2104bbb64b3c08792b2b11dcaef8207e1adb6c"
+    },
+    {
+      "path": "scripts/performance/check_performance_evidence_freshness.py",
+      "mode": "100644",
+      "blob_sha": "958e5d7284c85a4a3c60dac5b8ef7c835301444a"
+    },
+    {
+      "path": "scripts/performance/export_performance_evidence.py",
+      "mode": "100644",
+      "blob_sha": "38194bb564e2c944bc3b6aa12274f54df35c89a8"
+    },
+    {
+      "path": "scripts/production_validation.sh",
+      "mode": "100755",
+      "blob_sha": "d902ec48efd3f913ae6a9c3cd353b78deb3ae4c5"
+    },
+    {
+      "path": "scripts/quality/check_bilingual_docs.py",
+      "mode": "100644",
+      "blob_sha": "ed0af48f00192dfb08ebd57a7fd40915dc3d16ef"
+    },
+    {
+      "path": "scripts/quality/check_bind_coverage_bypass_resistance_v1.py",
+      "mode": "100644",
+      "blob_sha": "3fef593111ee7cef7a2e6555dd589539c11c22e1"
+    },
+    {
+      "path": "scripts/quality/check_capability_profile_doc.py",
+      "mode": "100644",
+      "blob_sha": "aa114795d07d0a680906df1268e1f38e631a5285"
+    },
+    {
+      "path": "scripts/quality/check_deployment_env_defaults.py",
+      "mode": "100644",
+      "blob_sha": "f489f48f007af652d4107d4a20900c47b9062270"
+    },
+    {
+      "path": "scripts/quality/check_evidence_bundle_reviewer_docs.py",
+      "mode": "100644",
+      "blob_sha": "325625d942068ab5238aec85722f310ecf48f82d"
+    },
+    {
+      "path": "scripts/quality/check_frontend_api_contract_consistency.py",
+      "mode": "100644",
+      "blob_sha": "dccf1b47819cbd89121a229f8a48e7375d3f138d"
+    },
+    {
+      "path": "scripts/quality/check_frontend_docs_consistency.py",
+      "mode": "100644",
+      "blob_sha": "621e11dfe28f23677068fc054662f5ed57ad1679"
+    },
+    {
+      "path": "scripts/quality/check_governance_policy_schema_sync.py",
+      "mode": "100644",
+      "blob_sha": "a0bfc25869f50fc6ca65e913f4d2ceef9ae813be"
+    },
+    {
+      "path": "scripts/quality/check_key_provenance_review_samples.py",
+      "mode": "100755",
+      "blob_sha": "7f498d29d5018f95c98179b6830de5217039440e"
+    },
+    {
+      "path": "scripts/quality/check_observable_digest_resolver_aer01_v1.py",
+      "mode": "100644",
+      "blob_sha": "b986e39313a0493b70fed74b1e8ac3256259509a"
+    },
+    {
+      "path": "scripts/quality/check_observable_digest_resolver_aer02_v1.py",
+      "mode": "100644",
+      "blob_sha": "d302752503793cf8e6183384625d528e4a7170c9"
+    },
+    {
+      "path": "scripts/quality/check_observable_digest_resolver_aer03_v1.py",
+      "mode": "100644",
+      "blob_sha": "9d436a15e3ca74746c8c30c0cb637bcdc2bbb068"
+    },
+    {
+      "path": "scripts/quality/check_operational_docs_consistency.py",
+      "mode": "100644",
+      "blob_sha": "132b4ac7bcd1f89a962ff0d77b3253b9def089aa"
+    },
+    {
+      "path": "scripts/quality/check_replay_pipeline_version_unknown_rate.py",
+      "mode": "100644",
+      "blob_sha": "2dbc2c3382995d0793349d6e9d1d89bde1f1e8a9"
+    },
+    {
+      "path": "scripts/quality/check_requirements_sync.py",
+      "mode": "100644",
+      "blob_sha": "d683ab2aa88f284bd902c17900c7445512a2a241"
+    },
+    {
+      "path": "scripts/quality/check_review_improvements_consistency.py",
+      "mode": "100644",
+      "blob_sha": "98ccd7a5531e0964b11d0084d1decc27b932a264"
+    },
+    {
+      "path": "scripts/quality/check_reviewer_handoff_quickstart_command.py",
+      "mode": "100755",
+      "blob_sha": "219670329971ffb4bff1ba015a409e6666077864"
+    },
+    {
+      "path": "scripts/quality/check_reviewer_handoff_sample_regeneration.py",
+      "mode": "100755",
+      "blob_sha": "a51bbde99ce08ef6605bcb413c8982f83fb9d2a3"
+    },
+    {
+      "path": "scripts/quality/check_type_baseline.py",
+      "mode": "100644",
+      "blob_sha": "2cfd6483d559fea2e1462657564d0e00f8a5ebfd"
+    },
+    {
+      "path": "scripts/quality/check_warning_allowlist.py",
+      "mode": "100644",
+      "blob_sha": "56b7b3608de8125f2fb6e05cac8c193ddf09edb2"
+    },
+    {
+      "path": "scripts/quality/generate_safety_calibration_report.py",
+      "mode": "100644",
+      "blob_sha": "e118d56751bfc86193ea163298cb4af747f7dd80"
+    },
+    {
+      "path": "scripts/release/write_release_evidence_checksums.py",
+      "mode": "100644",
+      "blob_sha": "c1f803f94182965187084e8e8c36e3ba5dcfe05c"
+    },
+    {
+      "path": "scripts/reset_repo_runtime.py",
+      "mode": "100644",
+      "blob_sha": "3c8f2018269869cdebcf639cb707c7b73a89998b"
+    },
+    {
+      "path": "scripts/restore_postgres.sh",
+      "mode": "100755",
+      "blob_sha": "6d23064cc2a8ec6570b78138a50dfc7fbf439c47"
+    },
+    {
+      "path": "scripts/run_aml_kyc_poc_fixture.py",
+      "mode": "100644",
+      "blob_sha": "2e8c621ad7f9262c87d2957a8e9177d943ff05ea"
+    },
+    {
+      "path": "scripts/run_aml_kyc_regulated_action_path.py",
+      "mode": "100644",
+      "blob_sha": "672e1a1f413f097158fc7e929c4ec08da0053878"
+    },
+    {
+      "path": "scripts/run_bind_authorization_consumption_poc.py",
+      "mode": "100644",
+      "blob_sha": "bfc37c018edfb9bdc95f9039da17ee3eaa5caa53"
+    },
+    {
+      "path": "scripts/run_decide_pipeline_poc.py",
+      "mode": "100644",
+      "blob_sha": "7ceef63911a0691dd7f0babbac1c73f65382b98c"
+    },
+    {
+      "path": "scripts/run_decision_to_external_bind_poc.py",
+      "mode": "100644",
+      "blob_sha": "8730fba41e227db4d3aeafc0bfb6469fcf823e49"
+    },
+    {
+      "path": "scripts/run_external_clock_fixture_proof.py",
+      "mode": "100644",
+      "blob_sha": "e6ff62e9553155fffa0dd322884fac63bcfb0de4"
+    },
+    {
+      "path": "scripts/run_financial_poc.py",
+      "mode": "100644",
+      "blob_sha": "dc4d02638a437f349ecfd26e4022821ac9a89397"
+    },
+    {
+      "path": "scripts/run_native_v2_sandbox_service.py",
+      "mode": "100644",
+      "blob_sha": "7eabd7ca781092dabb6e9cb9fecfb76bc7dbe4a1"
+    },
+    {
+      "path": "scripts/run_neomundi_real_observation_poc.py",
+      "mode": "100644",
+      "blob_sha": "2fb7d9c02c502bae1e9b50a4e7d8ec5a2290d6ac"
+    },
+    {
+      "path": "scripts/run_neomundi_rgc_v01_complete_intake.py",
+      "mode": "100644",
+      "blob_sha": "0b12563853e703684ffe3b6e03e24b95bd06c333"
+    },
+    {
+      "path": "scripts/run_secure_real_bind_runtime_poc.py",
+      "mode": "100644",
+      "blob_sha": "68f4a20b47e5cd94afbee3fff40e23be0f9b286b"
+    },
+    {
+      "path": "scripts/run_task031_trust_continuity_proof.py",
+      "mode": "100644",
+      "blob_sha": "81532a1b769313c6b8c437422310df49fed3a86c"
+    },
+    {
+      "path": "scripts/run_veritas_cage_phase3_fixture.py",
+      "mode": "100644",
+      "blob_sha": "9c3edd8ee5334e1a6f0528daa09b0a0e7c162813"
+    },
+    {
+      "path": "scripts/run_veritas_cage_phase5a_runtime.py",
+      "mode": "100644",
+      "blob_sha": "7f98f26ddc0affe27f0fe1273c0a0ed1e698a3c8"
+    },
+    {
+      "path": "scripts/run_veritas_cage_phase5b_runtime.py",
+      "mode": "100644",
+      "blob_sha": "418c0b6582272a754259301011d1759f17e1918c"
+    },
+    {
+      "path": "scripts/run_veritas_cage_phase5c_runtime.py",
+      "mode": "100644",
+      "blob_sha": "b47ce8a12506e28449638aa606e4d60a8223db19"
+    },
+    {
+      "path": "scripts/run_veritas_cage_phase5d_runtime.py",
+      "mode": "100644",
+      "blob_sha": "383f6acb14a877dab526bdabfef3e3c41a75536b"
+    },
+    {
+      "path": "scripts/secure_e2e_https_fixture.py",
+      "mode": "100644",
+      "blob_sha": "0e04dedd767942d33601467d62c43a801f4a0535"
+    },
+    {
+      "path": "scripts/security/check_bare_except_usage.py",
+      "mode": "100644",
+      "blob_sha": "986aa51b0cfd714c31aef6459aa2537adeb9950b"
+    },
+    {
+      "path": "scripts/security/check_danger_presets_production_flag.py",
+      "mode": "100644",
+      "blob_sha": "986ae2dd8bbf57a8d59ab95d3768b7c5ef9beefa"
+    },
+    {
+      "path": "scripts/security/check_httpx_raw_upload_usage.py",
+      "mode": "100644",
+      "blob_sha": "b2d940583ef1cb35b8369e30ae37d0183bae0002"
+    },
+    {
+      "path": "scripts/security/check_memory_dir_allowlist.py",
+      "mode": "100644",
+      "blob_sha": "7c811cad77680c8e865da61716d78d67d2153092"
+    },
+    {
+      "path": "scripts/security/check_next_public_key_exposure.py",
+      "mode": "100644",
+      "blob_sha": "18e6b0c34380fe71933cc9195b73b296097f0033"
+    },
+    {
+      "path": "scripts/security/check_query_api_key_compat_flags.py",
+      "mode": "100644",
+      "blob_sha": "4f7423d2b9b4a008c7e72d4541761f973f23a4aa"
+    },
+    {
+      "path": "scripts/security/check_runtime_pickle_artifacts.py",
+      "mode": "100644",
+      "blob_sha": "5c559b20ef887509642c4edad7b68b18413d74cd"
+    },
+    {
+      "path": "scripts/security/check_subprocess_shell_usage.py",
+      "mode": "100644",
+      "blob_sha": "df83b548a4aa53976da676d4e98677847e3ea37a"
+    },
+    {
+      "path": "scripts/security/check_trustlog_production_posture.py",
+      "mode": "100644",
+      "blob_sha": "7d12cf614f34542d6075d517ce4b6a2049726810"
+    },
+    {
+      "path": "scripts/security/check_unsafe_dynamic_execution_usage.py",
+      "mode": "100644",
+      "blob_sha": "8c9b993cf243fe865c8c9b9ff9a8b4eecd81bc35"
+    },
+    {
+      "path": "scripts/security/report_security_flag_posture.py",
+      "mode": "100644",
+      "blob_sha": "593d2ed966940305059fe2a2930d9cc34d1c1c8a"
+    },
+    {
+      "path": "scripts/security/run_integrated_security_closure.py",
+      "mode": "100644",
+      "blob_sha": "ca7bdf3d6bc47e3d5c0b6e55ae8f35f0181cf0cd"
+    },
+    {
+      "path": "scripts/take_frontend_snapshot.sh",
+      "mode": "100755",
+      "blob_sha": "3b6233e977441c2b400383dda0569b6f0db431e5"
+    },
+    {
+      "path": "scripts/validate_governance_observation_fixture.sh",
+      "mode": "100755",
+      "blob_sha": "a6a11bc45d259663361567c5f08e8925a270d81b"
+    },
+    {
+      "path": "scripts/validate_reviewer_entrypoint.sh",
+      "mode": "100755",
+      "blob_sha": "aa67ff4b032f1801dda7956a7a7ce6948d3931c5"
+    },
+    {
+      "path": "scripts/validation/audit_checkpoint_signed_custody_cli_v0_1.py",
+      "mode": "100644",
+      "blob_sha": "d471adf1d49da97cf9e146a672a213908703def9"
+    },
+    {
+      "path": "scripts/validation/audit_checkpoint_signed_custody_v0_1.py",
+      "mode": "100644",
+      "blob_sha": "c3b81a78368c6d2ff6ef4b5b8b00eadbb8405a56"
+    },
+    {
+      "path": "scripts/validation/audit_cross_host_rehearsal_v0_1.py",
+      "mode": "100644",
+      "blob_sha": "cdf3fce8bf4abb10a7c0a468caca53092f4eca35"
+    },
+    {
+      "path": "scripts/validation/audit_custody_head_store_cli_v0_1.py",
+      "mode": "100644",
+      "blob_sha": "abd3f1a6a52250ed3d10daabbca20035628c7c37"
+    },
+    {
+      "path": "scripts/validation/audit_custody_head_store_v0_1.py",
+      "mode": "100644",
+      "blob_sha": "ca39fe9e396ea10a9c02f008b9e2eb48df577e7c"
+    },
+    {
+      "path": "scripts/validation/audit_evidence_chain_bridge.py",
+      "mode": "100644",
+      "blob_sha": "85a0ef008de0a3a96c79175edf3a0362946bab35"
+    },
+    {
+      "path": "scripts/validation/audit_registry_checkpoint_cli_v0_1.py",
+      "mode": "100644",
+      "blob_sha": "9b0786d1f50eec0a0d6cd5a17fc9572a30b95136"
+    },
+    {
+      "path": "scripts/validation/audit_registry_checkpoint_v0_1.py",
+      "mode": "100644",
+      "blob_sha": "a0c212c68920f83c30d46d4009b8c33cfc659ac3"
+    },
+    {
+      "path": "scripts/validation/audit_remote_custody_https_cli_v0_1.py",
+      "mode": "100644",
+      "blob_sha": "7cd0d48351d60d765133fa59a5c3771c7d2a4600"
+    },
+    {
+      "path": "scripts/validation/audit_remote_custody_https_v0_1.py",
+      "mode": "100644",
+      "blob_sha": "0d1a435946b8f0f0cf28feb06ab989c11f5e95b9"
+    },
+    {
+      "path": "scripts/validation/audit_replay_registry_postgresql_v0_1.py",
+      "mode": "100644",
+      "blob_sha": "f9e91a11332f11b3042f9d0f4daab1da6d782e0c"
+    },
+    {
+      "path": "scripts/validation/cross_packet_replay_provenance.py",
+      "mode": "100644",
+      "blob_sha": "870b9956290d9a97b132ea5d73e79bdfe88b932d"
+    },
+    {
+      "path": "scripts/validation/export_keycloak_rehearsal_evidence.py",
+      "mode": "100644",
+      "blob_sha": "6009cbd1283739c46e8600e79c7a1015a61565e4"
+    },
+    {
+      "path": "scripts/validation/issuer_checkpoint_custody.py",
+      "mode": "100644",
+      "blob_sha": "1840bf6b6d6f68ed700c797173e53f9d56ff056c"
+    },
+    {
+      "path": "scripts/validation/issuer_checkpoint_head.py",
+      "mode": "100644",
+      "blob_sha": "69d88ce75ea5f25127c3009212256e72ff6652a0"
+    },
+    {
+      "path": "scripts/validation/keycloak_fixture_execution/FixtureExecutionFactory.java",
+      "mode": "100644",
+      "blob_sha": "8d7b210993a9e9cdade3c275ae6b8b9c9eebd064"
+    },
+    {
+      "path": "scripts/validation/keycloak_fixture_execution/build.sh",
+      "mode": "100644",
+      "blob_sha": "a6e658f6929bbf369f75cae476f12f8962b7598e"
+    },
+    {
+      "path": "scripts/validation/keycloak_provider_native_signature.py",
+      "mode": "100644",
+      "blob_sha": "dc7ce6a70408cadc9fc3e619245a2407fa9883b6"
+    },
+    {
+      "path": "scripts/validation/keycloak_rehearsal_native_grant.py",
+      "mode": "100644",
+      "blob_sha": "e88ecd337ab945e0ef7fa709be772d6486772f36"
+    },
+    {
+      "path": "scripts/validation/rehearse_crl_approval_authority.py",
+      "mode": "100644",
+      "blob_sha": "4230756a1e4dad7b91e403b0e16e55082ea52f89"
+    },
+    {
+      "path": "scripts/validation/rehearse_keycloak_crash_caller.py",
+      "mode": "100644",
+      "blob_sha": "c8c09f2cd49153b3832c698ed81da0d077114b77"
+    },
+    {
+      "path": "scripts/validation/rehearse_keycloak_provider_order.py",
+      "mode": "100644",
+      "blob_sha": "29a7953cbe73c9610d19a0d17b0ab47ce343d861"
+    },
+    {
+      "path": "scripts/validation/rehearse_keycloak_recovery_approver.py",
+      "mode": "100644",
+      "blob_sha": "7fc8bf890cab10d634698c94c7d416a2359fa344"
+    },
+    {
+      "path": "scripts/validation/rehearse_keycloak_reservation_recovery.py",
+      "mode": "100644",
+      "blob_sha": "1da4d7ee71923070251f10a87902ed38f57891fd"
+    },
+    {
+      "path": "scripts/validation/reviewer_proof_runner_v1.py",
+      "mode": "100644",
+      "blob_sha": "786ae4a633ac655e4151dde23c14ce57a700627f"
+    },
+    {
+      "path": "scripts/validation/reviewer_reproduction_manifest_v1.py",
+      "mode": "100644",
+      "blob_sha": "e34951514a6601ac0b21ffbbc5bc783ed47d123d"
+    },
+    {
+      "path": "scripts/validation/run_keycloak_staging_rehearsal.py",
+      "mode": "100644",
+      "blob_sha": "abe751bf59f72b1b2f3c59798407cc82d307b55c"
+    },
+    {
+      "path": "scripts/validation/run_reviewer_reproduction_v1.sh",
+      "mode": "100644",
+      "blob_sha": "83c05d03f9fbb8df6e0cd246e5247039eeccf395"
+    },
+    {
+      "path": "scripts/validation/trustlog_cross_host_local_measurement_v1.py",
+      "mode": "100644",
+      "blob_sha": "566a07fb7c1fb21935fd417ee301801552837707"
+    },
+    {
+      "path": "scripts/validation/trustlog_cross_host_preflight_v1.py",
+      "mode": "100644",
+      "blob_sha": "a2829a9578bb1460f1160e562a16a05489f7ad3c"
+    },
+    {
+      "path": "scripts/validation/trustlog_measured_public_config_v1.py",
+      "mode": "100644",
+      "blob_sha": "b9af309e825f38f599ebd371458e31024ab75b2c"
+    },
+    {
+      "path": "scripts/validation/trustlog_measured_role_inputs_v1.py",
+      "mode": "100644",
+      "blob_sha": "15bf89913d60f21608516655f5dce8dd34776c07"
+    },
+    {
+      "path": "scripts/validation/trustlog_measured_tls_identity_v1.py",
+      "mode": "100644",
+      "blob_sha": "3f63f2a0372c39968c7fe11cb4a5a750651c66c9"
+    },
+    {
+      "path": "scripts/validation/trustlog_provider_identity_separation_v1.py",
+      "mode": "100644",
+      "blob_sha": "78a4fb2b9c453c830da49a458605a56ad0e06066"
+    },
+    {
+      "path": "scripts/validation/trustlog_rehearsal_provider_service_v1.py",
+      "mode": "100644",
+      "blob_sha": "93518507d89b32615869e7055416a30db8d214a8"
+    },
+    {
+      "path": "scripts/validation/trustlog_rehearsal_provider_transport_v1.py",
+      "mode": "100644",
+      "blob_sha": "f7ec6613b5e09007394a2f90f0626e663caa8485"
+    },
+    {
+      "path": "scripts/validation/validate_audit_evidence_profile.py",
+      "mode": "100644",
+      "blob_sha": "0717aab6bc4a36528ee348f751f7f80ac09e63b4"
+    },
+    {
+      "path": "scripts/validation/validate_audit_replay_observation_v0_1.py",
+      "mode": "100644",
+      "blob_sha": "76e06dd68a87294739431643fa336355473541ce"
+    },
+    {
+      "path": "scripts/validation/verify_compose_loopback_network.py",
+      "mode": "100644",
+      "blob_sha": "945eb15e917a8250167a6c505870a6adf3f0cf69"
+    },
+    {
+      "path": "scripts/validation/verify_keycloak_fixture_receipt.py",
+      "mode": "100644",
+      "blob_sha": "3fdb6eece290c30547c9156a73b867fad9cdb236"
+    },
+    {
+      "path": "scripts/validation/verify_reviewer_proof_contract_v1.py",
+      "mode": "100644",
+      "blob_sha": "de059658d4eec9e3c8b1d71d7f8033dcab4a9768"
+    },
+    {
+      "path": "veritas_os/api/__init__.py",
+      "mode": "100644",
+      "blob_sha": "8b137891791fe96927ad78e64b0aad7bded08bdc"
+    },
+    {
+      "path": "veritas_os/api/auth.py",
+      "mode": "100644",
+      "blob_sha": "ee2dd026db9df5f3d70b917e098ecca013eb7c2a"
+    },
+    {
+      "path": "veritas_os/api/bind_summary.py",
+      "mode": "100644",
+      "blob_sha": "b43a53df27abe394e49502be538f438ed8adf7d7"
+    },
+    {
+      "path": "veritas_os/api/bind_target_catalog.py",
+      "mode": "100644",
+      "blob_sha": "23a406a4fbd522b342ddbf204d7299b764c78828"
+    },
+    {
+      "path": "veritas_os/api/constants.py",
+      "mode": "100644",
+      "blob_sha": "db6484ec7be27fe183603262429cbc3e252b1a99"
+    },
+    {
+      "path": "veritas_os/api/cors_settings.py",
+      "mode": "100644",
+      "blob_sha": "325e8b519432b8f54b7a5c653f7fae351e024f9a"
+    },
+    {
+      "path": "veritas_os/api/cpu_image_entrypoint.py",
+      "mode": "100644",
+      "blob_sha": "6170b2d39fe924a59fcfd18213078ea289dd9725"
+    },
+    {
+      "path": "veritas_os/api/dashboard_server.py",
+      "mode": "100644",
+      "blob_sha": "23b4122a7f623cfa6c29811551b3a3d3d068a739"
+    },
+    {
+      "path": "veritas_os/api/decide_operator_assembly.py",
+      "mode": "100644",
+      "blob_sha": "48f978b6450c0f04f7b65e406738d9eb3ea55b9b"
+    },
+    {
+      "path": "veritas_os/api/decide_response_profile.py",
+      "mode": "100644",
+      "blob_sha": "7b5c9b17583688cdb7a54b9e02885c2a1a23292a"
+    },
+    {
+      "path": "veritas_os/api/decide_service.py",
+      "mode": "100644",
+      "blob_sha": "877d8735a6173d1396b2ccb2676524773faa0333"
+    },
+    {
+      "path": "veritas_os/api/dependency_resolver.py",
+      "mode": "100644",
+      "blob_sha": "c6c76cd107316f1c70a8c689669b2534948c176c"
+    },
+    {
+      "path": "veritas_os/api/evolver.py",
+      "mode": "100644",
+      "blob_sha": "6e68e759ff9081b8017d206988d54d495db26111"
+    },
+    {
+      "path": "veritas_os/api/governance.py",
+      "mode": "100644",
+      "blob_sha": "375438aa6b7b0398cffb80fef958933c48fefa93"
+    },
+    {
+      "path": "veritas_os/api/governance_live_snapshot.py",
+      "mode": "100644",
+      "blob_sha": "7cf3f3fc9a4604765d524b541626f9f898a6959d"
+    },
+    {
+      "path": "veritas_os/api/keycloak_staging_rehearsal.py",
+      "mode": "100644",
+      "blob_sha": "b1b7a7138cf4a451e821cb9e19da4f4fd080db5e"
+    },
+    {
+      "path": "veritas_os/api/lifespan.py",
+      "mode": "100644",
+      "blob_sha": "f36328fd96fb6fddcb8480fc8cf49b36a2df3d7e"
+    },
+    {
+      "path": "veritas_os/api/log_path_resolver.py",
+      "mode": "100644",
+      "blob_sha": "7c788a5ff50415049156b9b07304e19411bbf85c"
+    },
+    {
+      "path": "veritas_os/api/middleware.py",
+      "mode": "100644",
+      "blob_sha": "8605c3508ac0d85f96717596fbb73b617d9a971a"
+    },
+    {
+      "path": "veritas_os/api/pipeline_orchestrator.py",
+      "mode": "100644",
+      "blob_sha": "1384fe84c9aedf233741b50543e894b73507e952"
+    },
+    {
+      "path": "veritas_os/api/rate_limiting.py",
+      "mode": "100644",
+      "blob_sha": "265cdb665dc00921bacdc91f462531cc694f1b68"
+    },
+    {
+      "path": "veritas_os/api/rbac.py",
+      "mode": "100644",
+      "blob_sha": "3c15747fdc1c367959920dbbd05ee6ba3b3191a6"
+    },
+    {
+      "path": "veritas_os/api/routes_decide.py",
+      "mode": "100644",
+      "blob_sha": "1db2ec285d2e0ac9fe54b3013595c03c57f3d4d3"
+    },
+    {
+      "path": "veritas_os/api/routes_governance.py",
+      "mode": "100644",
+      "blob_sha": "0564ec33911fc4f6c843d4a26f675fedc904e629"
+    },
+    {
+      "path": "veritas_os/api/routes_memory.py",
+      "mode": "100644",
+      "blob_sha": "1861bfa48b510a6365c6d07bc138c84c6f6fe88b"
+    },
+    {
+      "path": "veritas_os/api/routes_observability.py",
+      "mode": "100644",
+      "blob_sha": "fb4bda04ded62bca22274c7d7ef3810d64d63e21"
+    },
+    {
+      "path": "veritas_os/api/routes_system.py",
+      "mode": "100644",
+      "blob_sha": "5ebbc6f5cbfc8acdaf9a2ebda1c33e19b8346e7a"
+    },
+    {
+      "path": "veritas_os/api/routes_trust.py",
+      "mode": "100644",
+      "blob_sha": "5a3ec2517491b410e505073b54ff91470144f8ec"
+    },
+    {
+      "path": "veritas_os/api/routes_wat.py",
+      "mode": "100644",
+      "blob_sha": "64ca77e13d4392a71d6031ed986f27eea6518a2e"
+    },
+    {
+      "path": "veritas_os/api/schemas.py",
+      "mode": "100644",
+      "blob_sha": "e28aaf8fd798e27a11a8709825f434dd9a3aabf9"
+    },
+    {
+      "path": "veritas_os/api/server.py",
+      "mode": "100644",
+      "blob_sha": "3c19f4b20bab771f40b80a27b0aebc425622c49f"
+    },
+    {
+      "path": "veritas_os/api/sse_hub.py",
+      "mode": "100644",
+      "blob_sha": "f2e3ecdfdae3d78637b47ced22cb0396009ab678"
+    },
+    {
+      "path": "veritas_os/api/startup_health.py",
+      "mode": "100644",
+      "blob_sha": "b9208d2c604a46ad382de8175f5aa923feb4610d"
+    },
+    {
+      "path": "veritas_os/api/system_resume_approval.py",
+      "mode": "100644",
+      "blob_sha": "56feac7d81f5ee91a43746d20e4c652286211e2e"
+    },
+    {
+      "path": "veritas_os/api/telos.py",
+      "mode": "100644",
+      "blob_sha": "85ebc277a13f1a408399af49659ca97d95b995a7"
+    },
+    {
+      "path": "veritas_os/api/trust_log_io.py",
+      "mode": "100644",
+      "blob_sha": "b25ce82478c3fb5d1b5aedb466ccfea3760a4d91"
+    },
+    {
+      "path": "veritas_os/api/trust_log_runtime.py",
+      "mode": "100644",
+      "blob_sha": "e890747c18c3a8c11e8f418b0183e9e53b4b1411"
+    },
+    {
+      "path": "veritas_os/api/utils.py",
+      "mode": "100644",
+      "blob_sha": "e6474ba6d3349e6a6a0f7180e61d76321eee38b3"
+    },
+    {
+      "path": "veritas_os/core/__init__.py",
+      "mode": "100644",
+      "blob_sha": "d598b70661b1a3bc45f128f6f1a24e4a488f602c"
+    },
+    {
+      "path": "veritas_os/core/_shim_deprecation.py",
+      "mode": "100644",
+      "blob_sha": "4c922bef205d079b0bba3e7bd44911dfc2b461bd"
+    },
+    {
+      "path": "veritas_os/core/adapt.py",
+      "mode": "100644",
+      "blob_sha": "fc91004a1ffefc94db3266ab80dfcf0add44dfae"
+    },
+    {
+      "path": "veritas_os/core/affect.py",
+      "mode": "100644",
+      "blob_sha": "d80240533b3aa640b91656570f84f4022f6bd389"
+    },
+    {
+      "path": "veritas_os/core/agi_goals.py",
+      "mode": "100644",
+      "blob_sha": "7bede45b1ea49df4a03745a01c3e1bedadbf74a0"
+    },
+    {
+      "path": "veritas_os/core/atomic_io.py",
+      "mode": "100644",
+      "blob_sha": "534eb8a4e2f19ceea0ff516c8db3af989d5d5bd4"
+    },
+    {
+      "path": "veritas_os/core/code_planner.py",
+      "mode": "100644",
+      "blob_sha": "b7036570807a5184e57ab3c8c6daadcfde573928"
+    },
+    {
+      "path": "veritas_os/core/config.py",
+      "mode": "100644",
+      "blob_sha": "f3f9cc7aef6495f69e2bf490860818a4a8f85d5a"
+    },
+    {
+      "path": "veritas_os/core/continuation_runtime/__init__.py",
+      "mode": "100644",
+      "blob_sha": "eab9bdc3f8bfaa7ad1108f7a477fd651be94085a"
+    },
+    {
+      "path": "veritas_os/core/continuation_runtime/bind_admissibility.py",
+      "mode": "100644",
+      "blob_sha": "74deef26d3c51e9ddb97f0b23ed6d2d4d0bcaf4e"
+    },
+    {
+      "path": "veritas_os/core/continuation_runtime/enforcement.py",
+      "mode": "100644",
+      "blob_sha": "fcc2d519ee2274ff1274edbea0340d68995d4e7f"
+    },
+    {
+      "path": "veritas_os/core/continuation_runtime/lawpack.py",
+      "mode": "100644",
+      "blob_sha": "081f4e8c41f6cea8cdf4e0494f8075d8313056b2"
+    },
+    {
+      "path": "veritas_os/core/continuation_runtime/lineage.py",
+      "mode": "100644",
+      "blob_sha": "2f0d488e5ca5ad07e92ff2180e3c3d5ef0e0b80b"
+    },
+    {
+      "path": "veritas_os/core/continuation_runtime/reason_codes.py",
+      "mode": "100644",
+      "blob_sha": "e7d4996eccad39bc751252a084afd3dfdba1d2c9"
+    },
+    {
+      "path": "veritas_os/core/continuation_runtime/receipt.py",
+      "mode": "100644",
+      "blob_sha": "c463b7d4b9d95ee0f38165d4662d9e183587a451"
+    },
+    {
+      "path": "veritas_os/core/continuation_runtime/revalidator.py",
+      "mode": "100644",
+      "blob_sha": "ce3a7aab69bf9ccde55cb911680f5ce75049f999"
+    },
+    {
+      "path": "veritas_os/core/continuation_runtime/snapshot.py",
+      "mode": "100644",
+      "blob_sha": "768648bf7d07f625cdb861836129409e143c6a3b"
+    },
+    {
+      "path": "veritas_os/core/critique.py",
+      "mode": "100644",
+      "blob_sha": "7c9ea6b3c6f4a9114f609306aee9eb88b2d84c92"
+    },
+    {
+      "path": "veritas_os/core/curriculum.py",
+      "mode": "100644",
+      "blob_sha": "0822e972a7ad02707b28350a74b6629d519d55e6"
+    },
+    {
+      "path": "veritas_os/core/debate.py",
+      "mode": "100644",
+      "blob_sha": "da47d11ff7d568a63bdb7f4d40652553b10ee6c7"
+    },
+    {
+      "path": "veritas_os/core/decision_semantics.py",
+      "mode": "100644",
+      "blob_sha": "010cf848254e824b08fdc36f09bbd4882295c044"
+    },
+    {
+      "path": "veritas_os/core/decision_status.py",
+      "mode": "100644",
+      "blob_sha": "51d2a481b8bdc397c17f068101f0ab599af075d2"
+    },
+    {
+      "path": "veritas_os/core/eu_ai_act_compliance_module.py",
+      "mode": "100644",
+      "blob_sha": "e3cfcc0cae8e2cd7c79464256d2f3e5eeae013dd"
+    },
+    {
+      "path": "veritas_os/core/eu_ai_act_config.py",
+      "mode": "100644",
+      "blob_sha": "c9c6e822579f6c8f0865e74b182ae5e96605a132"
+    },
+    {
+      "path": "veritas_os/core/eu_ai_act_oversight.py",
+      "mode": "100644",
+      "blob_sha": "a97ae4047ef1aae4ec05680f19d8ce4767ce259e"
+    },
+    {
+      "path": "veritas_os/core/eu_ai_act_prohibited.py",
+      "mode": "100644",
+      "blob_sha": "11f73de07a7c327f534645fd69052a2ccfb186c0"
+    },
+    {
+      "path": "veritas_os/core/evidence.py",
+      "mode": "100644",
+      "blob_sha": "33f705e37630c9f2b07a50c97531fcd22b8e1ca6"
+    },
+    {
+      "path": "veritas_os/core/experiments.py",
+      "mode": "100644",
+      "blob_sha": "9ca775eab13d4ea5d038946c90d895d35a179f99"
+    },
+    {
+      "path": "veritas_os/core/fuji/__init__.py",
+      "mode": "100644",
+      "blob_sha": "740ead17f26337c45615c24553440ebbaa021686"
+    },
+    {
+      "path": "veritas_os/core/fuji/fuji_codes.py",
+      "mode": "100644",
+      "blob_sha": "ddd63eac788e254d1b747f78ab1738222a1770fe"
+    },
+    {
+      "path": "veritas_os/core/fuji/fuji_helpers.py",
+      "mode": "100644",
+      "blob_sha": "44d4a1c2b47a46bf88e7030e1a8e9288dcf3ab0e"
+    },
+    {
+      "path": "veritas_os/core/fuji/fuji_injection.py",
+      "mode": "100644",
+      "blob_sha": "4161f36f7e738c06723b9056f6c2c75771eb3a8a"
+    },
+    {
+      "path": "veritas_os/core/fuji/fuji_policy.py",
+      "mode": "100644",
+      "blob_sha": "4572032f60d280eb8958cfd0cddf8c96728ea933"
+    },
+    {
+      "path": "veritas_os/core/fuji/fuji_policy_rollout.py",
+      "mode": "100644",
+      "blob_sha": "55b01ffb378d28067a1160d2c383c2833d4deb47"
+    },
+    {
+      "path": "veritas_os/core/fuji/fuji_safety_head.py",
+      "mode": "100644",
+      "blob_sha": "bf20c7da03511b87d1526f60be9077dd7f1477ad"
+    },
+    {
+      "path": "veritas_os/core/fuji_codes.py",
+      "mode": "100644",
+      "blob_sha": "3b671a68af743aabf25bbd7c91a660993c742fed"
+    },
+    {
+      "path": "veritas_os/core/fuji_helpers.py",
+      "mode": "100644",
+      "blob_sha": "1625dac20c7fa6a75842a77de7b72c938e949849"
+    },
+    {
+      "path": "veritas_os/core/fuji_injection.py",
+      "mode": "100644",
+      "blob_sha": "fed3bb3bfa896205402dfdb2bdbc51c850f3eb93"
+    },
+    {
+      "path": "veritas_os/core/fuji_policy.py",
+      "mode": "100644",
+      "blob_sha": "976e66fbadd3f915230b0151092ab95011fc8768"
+    },
+    {
+      "path": "veritas_os/core/fuji_policy_rollout.py",
+      "mode": "100644",
+      "blob_sha": "3a7de182d4abc4fc67157dead6bd07f68eeb056d"
+    },
+    {
+      "path": "veritas_os/core/fuji_safety_head.py",
+      "mode": "100644",
+      "blob_sha": "0187065a3cdf0b492af83a5bd79ddc7085bdaf85"
+    },
+    {
+      "path": "veritas_os/core/identity.py",
+      "mode": "100644",
+      "blob_sha": "5be2ca264ee4294372207cc56fbe308129894f64"
+    },
+    {
+      "path": "veritas_os/core/kernel.py",
+      "mode": "100644",
+      "blob_sha": "96e26971267598961e2211718cb0ec5762aa84c4"
+    },
+    {
+      "path": "veritas_os/core/kernel_doctor.py",
+      "mode": "100644",
+      "blob_sha": "2ddf00b4f64484c1de5d8b545ccd5c19a3c7ec93"
+    },
+    {
+      "path": "veritas_os/core/kernel_episode.py",
+      "mode": "100644",
+      "blob_sha": "725738dde15c38fa7a4ca330eba95d5a074a3d12"
+    },
+    {
+      "path": "veritas_os/core/kernel_intent.py",
+      "mode": "100644",
+      "blob_sha": "8951670a2a55129f70a1aabe85b2bceb4e3df47b"
+    },
+    {
+      "path": "veritas_os/core/kernel_post_choice.py",
+      "mode": "100644",
+      "blob_sha": "0fd4f017a8d4b7740556a8717c6e29d17615e7c6"
+    },
+    {
+      "path": "veritas_os/core/kernel_qa.py",
+      "mode": "100644",
+      "blob_sha": "cfdbbf9a59a0135318e80a7337df3e685f706d7e"
+    },
+    {
+      "path": "veritas_os/core/kernel_stages.py",
+      "mode": "100644",
+      "blob_sha": "ea38c34fb488857e64bce0d0fff82755cceee2a6"
+    },
+    {
+      "path": "veritas_os/core/lineage_promotability.py",
+      "mode": "100644",
+      "blob_sha": "b1db82edc9421b335f16dc1c03c70567060ac794"
+    },
+    {
+      "path": "veritas_os/core/lineage_transition_refusal.py",
+      "mode": "100644",
+      "blob_sha": "eb44f456c48e56b629da6de1e5d43da698311a97"
+    },
+    {
+      "path": "veritas_os/core/llm_client.py",
+      "mode": "100644",
+      "blob_sha": "57093c1317433918615634ac0986096ff80e5266"
+    },
+    {
+      "path": "veritas_os/core/logging.py",
+      "mode": "100644",
+      "blob_sha": "61b9d69d5d12373171ab5eafd853f4743bff43b7"
+    },
+    {
+      "path": "veritas_os/core/memory/__init__.py",
+      "mode": "100644",
+      "blob_sha": "b1a47f41c4d14e51c3840212ea815df268e2a018"
+    },
+    {
+      "path": "veritas_os/core/memory/memory_compliance.py",
+      "mode": "100644",
+      "blob_sha": "023d42f53ac184f6f94db03e097a6cf473d1773d"
+    },
+    {
+      "path": "veritas_os/core/memory/memory_distillation.py",
+      "mode": "100644",
+      "blob_sha": "bf8a7384295a56dd672c3ae7ce83d2b988fbee05"
+    },
+    {
+      "path": "veritas_os/core/memory/memory_evidence.py",
+      "mode": "100644",
+      "blob_sha": "b852ea141e716bdd66be152b3f8afb07128acd90"
+    },
+    {
+      "path": "veritas_os/core/memory/memory_helpers.py",
+      "mode": "100644",
+      "blob_sha": "998d6e71d6556f3689735f24ce1e2dd730990a0d"
+    },
+    {
+      "path": "veritas_os/core/memory/memory_lifecycle.py",
+      "mode": "100644",
+      "blob_sha": "570a0e7e6c6306b4a4ed93edb0da8fef76066378"
+    },
+    {
+      "path": "veritas_os/core/memory/memory_search_helpers.py",
+      "mode": "100644",
+      "blob_sha": "5c7e7c70f9077eb5e32a814897c93fb468a996f4"
+    },
+    {
+      "path": "veritas_os/core/memory/memory_security.py",
+      "mode": "100644",
+      "blob_sha": "8f537b6fe37db23364bf60fed4618e5aaa02fb13"
+    },
+    {
+      "path": "veritas_os/core/memory/memory_storage.py",
+      "mode": "100644",
+      "blob_sha": "d62d79ff21f0e81f7af8fe7da1565a1a2ad058da"
+    },
+    {
+      "path": "veritas_os/core/memory/memory_store.py",
+      "mode": "100644",
+      "blob_sha": "67a44d63314e7c9efb9e4996acf5c4b976762c80"
+    },
+    {
+      "path": "veritas_os/core/memory/memory_store_compat.py",
+      "mode": "100644",
+      "blob_sha": "7992ebe6ce622c38028e12dfc085c53cb15cd44e"
+    },
+    {
+      "path": "veritas_os/core/memory/memory_store_helpers.py",
+      "mode": "100644",
+      "blob_sha": "799c94c959dbdae8d6dc48b089f5105160e73698"
+    },
+    {
+      "path": "veritas_os/core/memory/memory_summary_helpers.py",
+      "mode": "100644",
+      "blob_sha": "34d08b9aaebc2127df9bb574f05c20bb3320ecf2"
+    },
+    {
+      "path": "veritas_os/core/memory/memory_vector.py",
+      "mode": "100644",
+      "blob_sha": "00dfbfb478fd6452094d3fb82ff58250d5f69715"
+    },
+    {
+      "path": "veritas_os/core/memory/models.py",
+      "mode": "100644",
+      "blob_sha": "6fddbae8edeba31eaa7ba99390c32d93858ae9f1"
+    },
+    {
+      "path": "veritas_os/core/memory_compliance.py",
+      "mode": "100644",
+      "blob_sha": "be045358f99ba57337b693d06fbd4ad9843b6348"
+    },
+    {
+      "path": "veritas_os/core/memory_distillation.py",
+      "mode": "100644",
+      "blob_sha": "61ea6754aeea0df8700a19f255d5a166cc3e7f28"
+    },
+    {
+      "path": "veritas_os/core/memory_evidence.py",
+      "mode": "100644",
+      "blob_sha": "0ff9a113ef6ee4bf74a1f5fb1d1d893ea8832ce6"
+    },
+    {
+      "path": "veritas_os/core/memory_helpers.py",
+      "mode": "100644",
+      "blob_sha": "bebf339bd97ec37ce3b20a48b5f0edbfdaba65a0"
+    },
+    {
+      "path": "veritas_os/core/memory_lifecycle.py",
+      "mode": "100644",
+      "blob_sha": "271c1e098463179a52aed35543758d2704184a89"
+    },
+    {
+      "path": "veritas_os/core/memory_search_helpers.py",
+      "mode": "100644",
+      "blob_sha": "d90193032c16c2d0514cbfc534b753702b25009c"
+    },
+    {
+      "path": "veritas_os/core/memory_security.py",
+      "mode": "100644",
+      "blob_sha": "ce168f24802b45c24ccf1fff82e5d308f7c999da"
+    },
+    {
+      "path": "veritas_os/core/memory_storage.py",
+      "mode": "100644",
+      "blob_sha": "ae5b08fde23af0cca1d074c511aa0767ef5ac91d"
+    },
+    {
+      "path": "veritas_os/core/memory_store.py",
+      "mode": "100644",
+      "blob_sha": "dd3e555efb2ad33679908d32fb4c4ff60a9c9eac"
+    },
+    {
+      "path": "veritas_os/core/memory_store_compat.py",
+      "mode": "100644",
+      "blob_sha": "5c0bd4aa8254639e08e233f2e86853b82477e890"
+    },
+    {
+      "path": "veritas_os/core/memory_store_helpers.py",
+      "mode": "100644",
+      "blob_sha": "978d095b00b3202bb4ef1cd4f0841d38de0745b3"
+    },
+    {
+      "path": "veritas_os/core/memory_summary_helpers.py",
+      "mode": "100644",
+      "blob_sha": "4073722125e4faacd57a2733b0dfb1f7630bac2a"
+    },
+    {
+      "path": "veritas_os/core/memory_vector.py",
+      "mode": "100644",
+      "blob_sha": "c1700afffd6c7e9bd5e838fd051f0041dcbb66ef"
+    },
+    {
+      "path": "veritas_os/core/models/memory_model.py",
+      "mode": "100644",
+      "blob_sha": "598894f29677d378faa8aa48ebd881a8e9acbfd2"
+    },
+    {
+      "path": "veritas_os/core/participation_detection.py",
+      "mode": "100644",
+      "blob_sha": "20061f3d68afe6a9a763904a0062bacd308565ce"
+    },
+    {
+      "path": "veritas_os/core/participation_semantics.py",
+      "mode": "100644",
+      "blob_sha": "69c986026b5c040ceac9d1957b2579e041ca76b3"
+    },
+    {
+      "path": "veritas_os/core/pipeline/__init__.py",
+      "mode": "100644",
+      "blob_sha": "63692f2fa42a9f514c8cbd22fde7192c3da91cdf"
+    },
+    {
+      "path": "veritas_os/core/pipeline/canonical_decision_finalization.py",
+      "mode": "100644",
+      "blob_sha": "fc258955fd58dbc1ee2eb84bd4b203a08224f682"
+    },
+    {
+      "path": "veritas_os/core/pipeline/governance_layers.py",
+      "mode": "100644",
+      "blob_sha": "62b880ee51e55f877d368a41bc3bf360018f0e08"
+    },
+    {
+      "path": "veritas_os/core/pipeline/pipeline_compat.py",
+      "mode": "100644",
+      "blob_sha": "187bb00142b0c38d38f503cb7c1c51da0f4616da"
+    },
+    {
+      "path": "veritas_os/core/pipeline/pipeline_contracts.py",
+      "mode": "100644",
+      "blob_sha": "8ed74ce2b9631d13675c5eb23e2cec06b80d61bf"
+    },
+    {
+      "path": "veritas_os/core/pipeline/pipeline_critique.py",
+      "mode": "100644",
+      "blob_sha": "37f22f08837bc5618a0aad66b2415a0db5e890b0"
+    },
+    {
+      "path": "veritas_os/core/pipeline/pipeline_decide_stages.py",
+      "mode": "100644",
+      "blob_sha": "7f365002d886cf80cd1db5bea4c62308544bc79a"
+    },
+    {
+      "path": "veritas_os/core/pipeline/pipeline_evidence.py",
+      "mode": "100644",
+      "blob_sha": "b5469ef2eff907e638c13d065fc70e0a282d24ec"
+    },
+    {
+      "path": "veritas_os/core/pipeline/pipeline_execute.py",
+      "mode": "100644",
+      "blob_sha": "aabcb55cd062f22e710c37acca47b8ae31ebc301"
+    },
+    {
+      "path": "veritas_os/core/pipeline/pipeline_gate.py",
+      "mode": "100644",
+      "blob_sha": "d59a0dcac68e317cb22bf9b8a5c8104bf347b13e"
+    },
+    {
+      "path": "veritas_os/core/pipeline/pipeline_helpers.py",
+      "mode": "100644",
+      "blob_sha": "c1230bebe00aee0e0e95386125674541dbc923fd"
+    },
+    {
+      "path": "veritas_os/core/pipeline/pipeline_inputs.py",
+      "mode": "100644",
+      "blob_sha": "e0ef12e81e2643200ed44db5986719f7a514faae"
+    },
+    {
+      "path": "veritas_os/core/pipeline/pipeline_memory_adapter.py",
+      "mode": "100644",
+      "blob_sha": "9c76942941fedfa3cb233c6026f513edbdd747c8"
+    },
+    {
+      "path": "veritas_os/core/pipeline/pipeline_persist.py",
+      "mode": "100644",
+      "blob_sha": "56774cf35e0504902e915aefb24661a360131e8d"
+    },
+    {
+      "path": "veritas_os/core/pipeline/pipeline_persistence.py",
+      "mode": "100644",
+      "blob_sha": "55045c11f3b2e2c88c4f7dd3e7271db585e9082e"
+    },
+    {
+      "path": "veritas_os/core/pipeline/pipeline_policy.py",
+      "mode": "100644",
+      "blob_sha": "204f129bd49af1cc0fc9217f950d9ff1d39dec99"
+    },
+    {
+      "path": "veritas_os/core/pipeline/pipeline_replay.py",
+      "mode": "100644",
+      "blob_sha": "72491adadfebb326fe9e8b639ab51b17d04986d9"
+    },
+    {
+      "path": "veritas_os/core/pipeline/pipeline_response.py",
+      "mode": "100644",
+      "blob_sha": "b8909ac2ee144233bdcd7a49752ce8e2b7b660a7"
+    },
+    {
+      "path": "veritas_os/core/pipeline/pipeline_retrieval.py",
+      "mode": "100644",
+      "blob_sha": "a984912e95d4d544ab56c10848d7827fa4319ebe"
+    },
+    {
+      "path": "veritas_os/core/pipeline/pipeline_signature_adapter.py",
+      "mode": "100644",
+      "blob_sha": "28ce14c8063e5259d2510457eb9fe8a64c3e45d9"
+    },
+    {
+      "path": "veritas_os/core/pipeline/pipeline_types.py",
+      "mode": "100644",
+      "blob_sha": "80c737972894879ad25c01c1e25033fd9fd8650b"
+    },
+    {
+      "path": "veritas_os/core/pipeline/pipeline_web_adapter.py",
+      "mode": "100644",
+      "blob_sha": "9e29d3f2feeebbb99fc9fa7e9d048d983d2f919d"
+    },
+    {
+      "path": "veritas_os/core/pipeline_compat.py",
+      "mode": "100644",
+      "blob_sha": "49a7b6b43d638d689f93ddac3891c5f55ca64cd0"
+    },
+    {
+      "path": "veritas_os/core/pipeline_contracts.py",
+      "mode": "100644",
+      "blob_sha": "34493e0bcbb22df79d3d3a23c3a2b072d2434bbd"
+    },
+    {
+      "path": "veritas_os/core/pipeline_critique.py",
+      "mode": "100644",
+      "blob_sha": "6dd7d83c914f750c140557fbb51dc67ae1adfc85"
+    },
+    {
+      "path": "veritas_os/core/pipeline_decide_stages.py",
+      "mode": "100644",
+      "blob_sha": "6a764c0a6c1f68738d2df8f62cf0f69ad8804ec5"
+    },
+    {
+      "path": "veritas_os/core/pipeline_evidence.py",
+      "mode": "100644",
+      "blob_sha": "bbf433018a737f4ef0bd1d3e80ebdbf3fb4e96a1"
+    },
+    {
+      "path": "veritas_os/core/pipeline_execute.py",
+      "mode": "100644",
+      "blob_sha": "5850f7e12a2c635ca34cf917476fb59ea4c2e32f"
+    },
+    {
+      "path": "veritas_os/core/pipeline_gate.py",
+      "mode": "100644",
+      "blob_sha": "e5124f4f1c4f5f5d8078c85a25bb51886f625fc4"
+    },
+    {
+      "path": "veritas_os/core/pipeline_helpers.py",
+      "mode": "100644",
+      "blob_sha": "71c506d38d1866e0d6b1c459a691974b0808c81a"
+    },
+    {
+      "path": "veritas_os/core/pipeline_inputs.py",
+      "mode": "100644",
+      "blob_sha": "7041611ea768db41558cd990ef91dc1d3ae23c46"
+    },
+    {
+      "path": "veritas_os/core/pipeline_memory_adapter.py",
+      "mode": "100644",
+      "blob_sha": "20f99b6ab2d8a0e922d8daa5f04c0134d1b870c6"
+    },
+    {
+      "path": "veritas_os/core/pipeline_persist.py",
+      "mode": "100644",
+      "blob_sha": "5eaa8f0af2301c9c4539edc83db7c46ce3fe7373"
+    },
+    {
+      "path": "veritas_os/core/pipeline_persistence.py",
+      "mode": "100644",
+      "blob_sha": "11b09711acb7cc786ba6b00f611a2d30be990473"
+    },
+    {
+      "path": "veritas_os/core/pipeline_policy.py",
+      "mode": "100644",
+      "blob_sha": "8e3ece0f9137ca08dff532c3e48c4e935bab5209"
+    },
+    {
+      "path": "veritas_os/core/pipeline_replay.py",
+      "mode": "100644",
+      "blob_sha": "83a214a0770c6fbd48476c8e369a4bbd83a88525"
+    },
+    {
+      "path": "veritas_os/core/pipeline_response.py",
+      "mode": "100644",
+      "blob_sha": "3e75de3f92f4f440ced74cb504125bcea8f0668c"
+    },
+    {
+      "path": "veritas_os/core/pipeline_retrieval.py",
+      "mode": "100644",
+      "blob_sha": "a4f022785419350ba0c722a227b1afee8a9467a9"
+    },
+    {
+      "path": "veritas_os/core/pipeline_signature_adapter.py",
+      "mode": "100644",
+      "blob_sha": "714fd213a72b79892db205d6b586c5be6b22f783"
+    },
+    {
+      "path": "veritas_os/core/pipeline_types.py",
+      "mode": "100644",
+      "blob_sha": "2c27493e2770ad2bf0d644ee88cab13d22590297"
+    },
+    {
+      "path": "veritas_os/core/pipeline_web_adapter.py",
+      "mode": "100644",
+      "blob_sha": "c6979ea784bbbd17ce918c639004702dc447ef16"
+    },
+    {
+      "path": "veritas_os/core/planner.py",
+      "mode": "100644",
+      "blob_sha": "08a46363972cc56adb0d43eeb7f6a30e9438d82b"
+    },
+    {
+      "path": "veritas_os/core/planner_helpers.py",
+      "mode": "100644",
+      "blob_sha": "0c04c14d703ff9674ebd84aeb525e18d088b7018"
+    },
+    {
+      "path": "veritas_os/core/planner_json.py",
+      "mode": "100644",
+      "blob_sha": "d2aa2a19d5555ff984635686bd22a055571772be"
+    },
+    {
+      "path": "veritas_os/core/planner_normalization.py",
+      "mode": "100644",
+      "blob_sha": "f69435cdf73acc9aa7a94fe091ab2824bc96e5cc"
+    },
+    {
+      "path": "veritas_os/core/posture.py",
+      "mode": "100644",
+      "blob_sha": "5844f1325013ecb3b9de305f04b25b0a123ba4e4"
+    },
+    {
+      "path": "veritas_os/core/preservation_evaluator.py",
+      "mode": "100644",
+      "blob_sha": "35eb145c669232d6de529ce2fe2dab3c67ecbcae"
+    },
+    {
+      "path": "veritas_os/core/preservation_semantics.py",
+      "mode": "100644",
+      "blob_sha": "bb03efbbbe4b6e92671bd34a8e87e50ee4a1b0ce"
+    },
+    {
+      "path": "veritas_os/core/reason.py",
+      "mode": "100644",
+      "blob_sha": "a1dd9bf13fa2eb28e4bd21eaf0521efd662d6306"
+    },
+    {
+      "path": "veritas_os/core/reflection.py",
+      "mode": "100644",
+      "blob_sha": "5e737ac353e887d592db86dcbfe8d77bf4e48b50"
+    },
+    {
+      "path": "veritas_os/core/rsi.py",
+      "mode": "100644",
+      "blob_sha": "3b928d9448cc041460c196ab88d35650543a6605"
+    },
+    {
+      "path": "veritas_os/core/sanitize.py",
+      "mode": "100644",
+      "blob_sha": "99dcf1d3f3df14200d1c7dc283e263c134a96b1b"
+    },
+    {
+      "path": "veritas_os/core/self_healing.py",
+      "mode": "100644",
+      "blob_sha": "eabee14c1985fbfaa4efc1b38b53f33aee3d043b"
+    },
+    {
+      "path": "veritas_os/core/shared_halt.py",
+      "mode": "100644",
+      "blob_sha": "4164203fc4c1c20943ed171d5bac4db16103b890"
+    },
+    {
+      "path": "veritas_os/core/shared_halt_audit.py",
+      "mode": "100644",
+      "blob_sha": "61d042280e72a414c91159062232bf3187d874b7"
+    },
+    {
+      "path": "veritas_os/core/strategy.py",
+      "mode": "100644",
+      "blob_sha": "76ec6d2fbb13fdd61ac77c513dcf63296c285b17"
+    },
+    {
+      "path": "veritas_os/core/time_utils.py",
+      "mode": "100644",
+      "blob_sha": "4526b46b4c1ab7e66c75a9bcb5cfa82db5b7dd4d"
+    },
+    {
+      "path": "veritas_os/core/tools.py",
+      "mode": "100644",
+      "blob_sha": "7320af47022fd601c741f026af3575691bc32c4d"
+    },
+    {
+      "path": "veritas_os/core/types.py",
+      "mode": "100644",
+      "blob_sha": "41e5ff7b0f0309fa58d7e8a5d396f54fd6486627"
+    },
+    {
+      "path": "veritas_os/core/utils.py",
+      "mode": "100644",
+      "blob_sha": "4da3807875edbc73d92cb23154936b5b9679680e"
+    },
+    {
+      "path": "veritas_os/core/value_core.py",
+      "mode": "100644",
+      "blob_sha": "e47457020f9b8dca1c47a7c2c32b6ae93eec7be3"
+    },
+    {
+      "path": "veritas_os/core/world.py",
+      "mode": "100644",
+      "blob_sha": "aa98c3b831c257eba26e603e37a6d80a4e7ff757"
+    },
+    {
+      "path": "veritas_os/policy/__init__.py",
+      "mode": "100644",
+      "blob_sha": "b882c92e697d1b95a9f1f7ff12ce1ac8df608b06"
+    },
+    {
+      "path": "veritas_os/policy/adapter_dry_run_plan.py",
+      "mode": "100644",
+      "blob_sha": "5908eb44ef0a241163fac2c04da347948b542e09"
+    },
+    {
+      "path": "veritas_os/policy/adapter_dry_run_result.py",
+      "mode": "100644",
+      "blob_sha": "261cd95b5116b098b67acc761e4c2d5f6d5e58d2"
+    },
+    {
+      "path": "veritas_os/policy/bind_adapter_contract_selection.py",
+      "mode": "100644",
+      "blob_sha": "042e9a71f14f67740eb271794ec3c3e4ad64105d"
+    },
+    {
+      "path": "veritas_os/policy/bind_artifacts.py",
+      "mode": "100644",
+      "blob_sha": "c778caec20d5805583daf69224f058265874ac2a"
+    },
+    {
+      "path": "veritas_os/policy/bind_boundary_adapters.py",
+      "mode": "100644",
+      "blob_sha": "5529200db7d04c133066655224d8410314230e1a"
+    },
+    {
+      "path": "veritas_os/policy/bind_core/__init__.py",
+      "mode": "100644",
+      "blob_sha": "eaf32b9c23f4fc63d8d9d9d250aba9ca5a6da096"
+    },
+    {
+      "path": "veritas_os/policy/bind_core/constants.py",
+      "mode": "100644",
+      "blob_sha": "4120f2c1450a70f5a8f99d7d3619d4f2dace5bab"
+    },
+    {
+      "path": "veritas_os/policy/bind_core/contracts.py",
+      "mode": "100644",
+      "blob_sha": "4f675968dcfff8248531a5e0a32d752df19bfa08"
+    },
+    {
+      "path": "veritas_os/policy/bind_core/core.py",
+      "mode": "100644",
+      "blob_sha": "36edcb13ab3094d3026d7f6a84a521fa0b56da75"
+    },
+    {
+      "path": "veritas_os/policy/bind_core/normalizers.py",
+      "mode": "100644",
+      "blob_sha": "cee53ffc783a21d056967b48bb13519069b51a2e"
+    },
+    {
+      "path": "veritas_os/policy/bind_coverage.py",
+      "mode": "100644",
+      "blob_sha": "8f8830e238b4c8c5b8e57f6061438abd1e84f799"
+    },
+    {
+      "path": "veritas_os/policy/bind_coverage_registry.py",
+      "mode": "100644",
+      "blob_sha": "803dea0dd0f74f247df03503df7142b6556cadf0"
+    },
+    {
+      "path": "veritas_os/policy/bind_effect_reconciliation.py",
+      "mode": "100644",
+      "blob_sha": "9a5bc26938796d1b76bee8504d920f933412352b"
+    },
+    {
+      "path": "veritas_os/policy/bind_effect_runtime.py",
+      "mode": "100644",
+      "blob_sha": "878934c812d9ca0888b1c746eba36fe0a76b4b82"
+    },
+    {
+      "path": "veritas_os/policy/bind_execution.py",
+      "mode": "100644",
+      "blob_sha": "26fc6bd819517e6caaddea771bac9dfcdbfce4fa"
+    },
+    {
+      "path": "veritas_os/policy/bind_execution_capability.py",
+      "mode": "100644",
+      "blob_sha": "bb7ee56a33af5778e3279484427ead6d88d20c98"
+    },
+    {
+      "path": "veritas_os/policy/bind_outcome_lineage.py",
+      "mode": "100644",
+      "blob_sha": "0d054ae26c40246dba2ea7b587d2bc5dbbf43fc4"
+    },
+    {
+      "path": "veritas_os/policy/bind_revalidation.py",
+      "mode": "100644",
+      "blob_sha": "a531cd02a4ba1283a19fba4af6c506ac1f849204"
+    },
+    {
+      "path": "veritas_os/policy/bind_route_markers.py",
+      "mode": "100644",
+      "blob_sha": "0a61982b3a4ffadf97887b50603d68fb4a491720"
+    },
+    {
+      "path": "veritas_os/policy/bundle.py",
+      "mode": "100644",
+      "blob_sha": "7a2134625331a82d3ab02ed206a65fe85ec1672d"
+    },
+    {
+      "path": "veritas_os/policy/canonical_bind_preflight_adjudication.py",
+      "mode": "100644",
+      "blob_sha": "43344f4b53dec4152777b8a1e37cb75560ee5495"
+    },
+    {
+      "path": "veritas_os/policy/canonical_decision_handoff.py",
+      "mode": "100644",
+      "blob_sha": "75fc1a2aa8078eaac027110290ba4f7f34983caf"
+    },
+    {
+      "path": "veritas_os/policy/canonical_execution_intent_formation.py",
+      "mode": "100644",
+      "blob_sha": "1f6267e9394247875960520d7335a81e0395c878"
+    },
+    {
+      "path": "veritas_os/policy/canonical_promotion_adapter_dry_run_fixture_result.py",
+      "mode": "100644",
+      "blob_sha": "08f5cd892a207223135adc4296ee1c40c2909728"
+    },
+    {
+      "path": "veritas_os/policy/canonical_promotion_adapter_dry_run_plan.py",
+      "mode": "100644",
+      "blob_sha": "2312234dc0df482f425c80748f4444f58ec5b6d8"
+    },
+    {
+      "path": "veritas_os/policy/canonical_promotion_bind_adapter_contract_selection.py",
+      "mode": "100644",
+      "blob_sha": "c5b75834284f3ba8bcadaa69af76940e6eaf0936"
+    },
+    {
+      "path": "veritas_os/policy/canonical_promotion_bind_preflight_adjudication.py",
+      "mode": "100644",
+      "blob_sha": "1c6e551954b5fa369f9d536d96210d92a626743f"
+    },
+    {
+      "path": "veritas_os/policy/canonical_promotion_execution_intent_readiness.py",
+      "mode": "100644",
+      "blob_sha": "cfb74a68a6608113a659b51b967f5e825c2fc2d4"
+    },
+    {
+      "path": "veritas_os/policy/canonical_promotion_live_adapter_dry_run_authority_evidence_linkage.py",
+      "mode": "100644",
+      "blob_sha": "4af0faad65138fbf3d4a8db95680a8724804764c"
+    },
+    {
+      "path": "veritas_os/policy/canonical_promotion_live_adapter_dry_run_bind_authorization_gate_review.py",
+      "mode": "100644",
+      "blob_sha": "85c4b2c0a8df54f353427399e9e314a9d4e3f3ad"
+    },
+    {
+      "path": "veritas_os/policy/canonical_promotion_live_adapter_dry_run_bind_context_hash_derivation.py",
+      "mode": "100644",
+      "blob_sha": "467ff87dd11f04f54e645cab61c89cb26c91291f"
+    },
+    {
+      "path": "veritas_os/policy/canonical_promotion_live_adapter_dry_run_bind_pre_dispatch_review.py",
+      "mode": "100644",
+      "blob_sha": "3fac2a6bc8ddba13253fad2540d8f055bf19857c"
+    },
+    {
+      "path": "veritas_os/policy/canonical_promotion_live_adapter_dry_run_credential_authorization.py",
+      "mode": "100644",
+      "blob_sha": "e0483a7e096859df91b5922965b679c553b2784c"
+    },
+    {
+      "path": "veritas_os/policy/canonical_promotion_live_adapter_dry_run_dispatch_readiness.py",
+      "mode": "100644",
+      "blob_sha": "9a96cd5ad69a90a0b061cb3f39ab481d137b6f88"
+    },
+    {
+      "path": "veritas_os/policy/canonical_promotion_live_adapter_dry_run_endpoint_allowlist.py",
+      "mode": "100644",
+      "blob_sha": "9090be98e30a989c6edebee5b156e2803aaf5f6a"
+    },
+    {
+      "path": "veritas_os/policy/canonical_promotion_live_adapter_dry_run_final_bind_authorization_readiness.py",
+      "mode": "100644",
+      "blob_sha": "6c4c4a55ba2825437f7c5bc768a5233ec3b52949"
+    },
+    {
+      "path": "veritas_os/policy/canonical_promotion_live_adapter_dry_run_final_credential_scope_recheck.py",
+      "mode": "100644",
+      "blob_sha": "085eaf21f7b3d049f61f0e2d4d6249c14621bc42"
+    },
+    {
+      "path": "veritas_os/policy/canonical_promotion_live_adapter_dry_run_final_endpoint_identity_recheck.py",
+      "mode": "100644",
+      "blob_sha": "f007093b85702d8fb4bd8b3500c13524d1a680af"
+    },
+    {
+      "path": "veritas_os/policy/canonical_promotion_live_adapter_dry_run_fresh_verified_source_gate.py",
+      "mode": "100644",
+      "blob_sha": "9b5155c4cd3474abd828d59f3a712e229d8b8b4f"
+    },
+    {
+      "path": "veritas_os/policy/canonical_promotion_live_adapter_dry_run_human_approval_linkage.py",
+      "mode": "100644",
+      "blob_sha": "2232cda321192e3e7a77576b09f16847fd9d2abb"
+    },
+    {
+      "path": "veritas_os/policy/canonical_promotion_live_adapter_dry_run_operator_dispatch_review.py",
+      "mode": "100644",
+      "blob_sha": "cefd16e17523047b1f4726e516684785b12c5c36"
+    },
+    {
+      "path": "veritas_os/policy/canonical_promotion_live_adapter_dry_run_readiness.py",
+      "mode": "100644",
+      "blob_sha": "f8764f18bc208ce142823da57fcc6a9e4dc447cd"
+    },
+    {
+      "path": "veritas_os/policy/canonical_promotion_live_adapter_dry_run_request.py",
+      "mode": "100644",
+      "blob_sha": "cb8f750e213e79622d1477d2262b0b1150e7fc2b"
+    },
+    {
+      "path": "veritas_os/policy/canonical_promotion_live_adapter_dry_run_runtime_risk_review.py",
+      "mode": "100644",
+      "blob_sha": "b8a4fc32b070c84ed284ed4f5f29f21b4d1935d7"
+    },
+    {
+      "path": "veritas_os/policy/canonical_promotion_pre_bind_validation.py",
+      "mode": "100644",
+      "blob_sha": "cd61d48132548a253be3f7a018e5a82692f1c754"
+    },
+    {
+      "path": "veritas_os/policy/canonical_promotion_real_bind_authorization_contract.py",
+      "mode": "100644",
+      "blob_sha": "f50dd337a8fe3f17a1684e351dcd9217bb474999"
+    },
+    {
+      "path": "veritas_os/policy/canonical_promotion_reference_adapter_rehearsal.py",
+      "mode": "100644",
+      "blob_sha": "bbb83c546fd7c0ce692827064baf377358d81c58"
+    },
+    {
+      "path": "veritas_os/policy/canonical_replay_handoff_binding.py",
+      "mode": "100644",
+      "blob_sha": "8953280f7b103cbae8e451bb2186cd7d46b8b297"
+    },
+    {
+      "path": "veritas_os/policy/canonical_verified_decision_promotion.py",
+      "mode": "100644",
+      "blob_sha": "1ebc52f3c85b635f29f0b5c869890af794e93d20"
+    },
+    {
+      "path": "veritas_os/policy/compiler.py",
+      "mode": "100644",
+      "blob_sha": "9104070444f9c161f49efcb9845f467c2a377eed"
+    },
+    {
+      "path": "veritas_os/policy/compliance_config_update.py",
+      "mode": "100644",
+      "blob_sha": "b53134710dcea8edc21f0c8aa37774fea79bf693"
+    },
+    {
+      "path": "veritas_os/policy/debate_safety_policy_loader.py",
+      "mode": "100644",
+      "blob_sha": "28ffb6302247c1eec2efaaa335e36edf490dffe4"
+    },
+    {
+      "path": "veritas_os/policy/debate_safety_policy_runtime_shadow.py",
+      "mode": "100644",
+      "blob_sha": "ada4eea3afea2db9d59ad13c51b2863d3ee52037"
+    },
+    {
+      "path": "veritas_os/policy/debate_safety_policy_schema.py",
+      "mode": "100644",
+      "blob_sha": "e4d9d7199e507ff9736a355f70d4ea06137c3226"
+    },
+    {
+      "path": "veritas_os/policy/decision_candidate.py",
+      "mode": "100644",
+      "blob_sha": "c9f59bbcae8ab6e007bc07f694b14b4a86699742"
+    },
+    {
+      "path": "veritas_os/policy/emit.py",
+      "mode": "100644",
+      "blob_sha": "c775d364a59923ede7f7fb003dbfc32ef692bdd0"
+    },
+    {
+      "path": "veritas_os/policy/evaluator.py",
+      "mode": "100644",
+      "blob_sha": "600eb768617f31c3a361894a902736bbab82ba7a"
+    },
+    {
+      "path": "veritas_os/policy/execution_intent_formation_readiness.py",
+      "mode": "100644",
+      "blob_sha": "8b949aa571065e07b0f2a12079bdd6890390bf0b"
+    },
+    {
+      "path": "veritas_os/policy/execution_intent_pre_bind_validation.py",
+      "mode": "100644",
+      "blob_sha": "67d45f165409a3e7f50d76f42d01fcfafb322445"
+    },
+    {
+      "path": "veritas_os/policy/explain.py",
+      "mode": "100644",
+      "blob_sha": "043a0b3829c1c05d632d9c5ccfdb36d7ce6a1fb4"
+    },
+    {
+      "path": "veritas_os/policy/fresh_bind_source_chain.py",
+      "mode": "100644",
+      "blob_sha": "2783d2a75997556512be2d4bdce3964c5be5b254"
+    },
+    {
+      "path": "veritas_os/policy/gate_bound_human_approval_issuance.py",
+      "mode": "100644",
+      "blob_sha": "208980c3782bd35b3888695b1c62fed82679b32d"
+    },
+    {
+      "path": "veritas_os/policy/generated_tests.py",
+      "mode": "100644",
+      "blob_sha": "652abfa2f5d9ce1744735cb918f2f3b78e7f0fd2"
+    },
+    {
+      "path": "veritas_os/policy/governance_identity.py",
+      "mode": "100644",
+      "blob_sha": "eeccbc80476cc25502f9d4968aa781b350619d83"
+    },
+    {
+      "path": "veritas_os/policy/governance_policy_update.py",
+      "mode": "100644",
+      "blob_sha": "6dd8241cc1dacc42c28705200b78bbd2266cae7b"
+    },
+    {
+      "path": "veritas_os/policy/guarded_promotion_eligibility.py",
+      "mode": "100644",
+      "blob_sha": "0d2b7d244194eda2649127c0c8f2231acb9b16fa"
+    },
+    {
+      "path": "veritas_os/policy/hash.py",
+      "mode": "100644",
+      "blob_sha": "83d101aa7fe1d06566c40198af0a296448b56f2c"
+    },
+    {
+      "path": "veritas_os/policy/human_approval_requirement_resolution.py",
+      "mode": "100644",
+      "blob_sha": "6f19feec9eda40e22c8acf30196f9dab6ecae283"
+    },
+    {
+      "path": "veritas_os/policy/ir.py",
+      "mode": "100644",
+      "blob_sha": "3769d844b65014a7fb80b8bb3c4fb7708be47443"
+    },
+    {
+      "path": "veritas_os/policy/keycloak_current_issuer_epoch.py",
+      "mode": "100644",
+      "blob_sha": "8036c648bd3800f1f85fee55c4552f0d27b22259"
+    },
+    {
+      "path": "veritas_os/policy/keycloak_dispatch_reservation.py",
+      "mode": "100644",
+      "blob_sha": "5cb6226199210c94ac2c31c924de8eb82cc02cc6"
+    },
+    {
+      "path": "veritas_os/policy/keycloak_grant_proposal.py",
+      "mode": "100644",
+      "blob_sha": "6eb7702c07cc7abd495dd5027884564d8de0beb3"
+    },
+    {
+      "path": "veritas_os/policy/keycloak_issuance_claim.py",
+      "mode": "100644",
+      "blob_sha": "e3bcad4ab90cd5c701f4f610f79fd226281eb60f"
+    },
+    {
+      "path": "veritas_os/policy/keycloak_lab_executor.py",
+      "mode": "100644",
+      "blob_sha": "4f2da89edc23c1a8bbdf57fe4c503638e955217e"
+    },
+    {
+      "path": "veritas_os/policy/keycloak_proposal_association.py",
+      "mode": "100644",
+      "blob_sha": "d33235503f9295e67613ec47eb0002b1e7a730bc"
+    },
+    {
+      "path": "veritas_os/policy/keycloak_proposal_ipc.py",
+      "mode": "100644",
+      "blob_sha": "55a7b6c2f64cb05d3d5d387a0fbe9d1f74fd3402"
+    },
+    {
+      "path": "veritas_os/policy/keycloak_receipt_outcome.py",
+      "mode": "100644",
+      "blob_sha": "ad1a050d8ff7a2b2802da0c06d0122170e97ce1d"
+    },
+    {
+      "path": "veritas_os/policy/keycloak_reconciliation.py",
+      "mode": "100644",
+      "blob_sha": "66647cf6dd8dd1e33f4c7df197144dd4482d6fc8"
+    },
+    {
+      "path": "veritas_os/policy/keycloak_reconciliation_observation.py",
+      "mode": "100644",
+      "blob_sha": "dbd1e58c4f1f46fa49a197085735328fee12de05"
+    },
+    {
+      "path": "veritas_os/policy/keycloak_role_grant_binding.py",
+      "mode": "100644",
+      "blob_sha": "3596510ce50b5eb70c7951d3a32e2e24dac01b40"
+    },
+    {
+      "path": "veritas_os/policy/live_adapter_bind_authorization.py",
+      "mode": "100644",
+      "blob_sha": "58464a25c4ee29682d03c931168f5f832e63db91"
+    },
+    {
+      "path": "veritas_os/policy/live_adapter_bind_authorization_checks.py",
+      "mode": "100644",
+      "blob_sha": "a5e2558e20d1b94a9c87f277ae22ef650cfc8875"
+    },
+    {
+      "path": "veritas_os/policy/live_adapter_bind_authorization_codec.py",
+      "mode": "100644",
+      "blob_sha": "6773a506b066e5c54d00c87ed35067311022a7f3"
+    },
+    {
+      "path": "veritas_os/policy/live_adapter_bind_authorization_consumption.py",
+      "mode": "100644",
+      "blob_sha": "48fab08789436c33ab4f81b2b1787bb6d299adf5"
+    },
+    {
+      "path": "veritas_os/policy/live_adapter_bind_authorization_consumption_store.py",
+      "mode": "100644",
+      "blob_sha": "bbbbe78ade47bdb04ecb8a8157d141e6ee5dd743"
+    },
+    {
+      "path": "veritas_os/policy/live_adapter_bind_authorization_contracts.py",
+      "mode": "100644",
+      "blob_sha": "9f3684056ab37192a26de1235b2750211e50e79f"
+    },
+    {
+      "path": "veritas_os/policy/live_adapter_bind_authorization_governance.py",
+      "mode": "100644",
+      "blob_sha": "0a7ebdafb67a515871b82ef03136e2268a929113"
+    },
+    {
+      "path": "veritas_os/policy/live_adapter_bind_authorization_issuance.py",
+      "mode": "100644",
+      "blob_sha": "93ac375f08d5647dcd05acf9d5f51fecf0ee852f"
+    },
+    {
+      "path": "veritas_os/policy/live_adapter_bind_authorization_models.py",
+      "mode": "100644",
+      "blob_sha": "18935a9fabc3e97b3e59b699fa12390d61ca5453"
+    },
+    {
+      "path": "veritas_os/policy/live_adapter_bind_authorization_requirements.py",
+      "mode": "100644",
+      "blob_sha": "361e35bc4fdfb78117ea4115ae09054d5bc914c7"
+    },
+    {
+      "path": "veritas_os/policy/live_adapter_bind_authorization_signing.py",
+      "mode": "100644",
+      "blob_sha": "41f1593f7e54975b4e024066657710070f2e9166"
+    },
+    {
+      "path": "veritas_os/policy/live_adapter_bind_authorization_verification.py",
+      "mode": "100644",
+      "blob_sha": "905fc501dc52c96e9ef8954af46de5dc96950f44"
+    },
+    {
+      "path": "veritas_os/policy/live_adapter_dry_run_authority_evidence_linkage.py",
+      "mode": "100644",
+      "blob_sha": "137c39888b65f9dea7183371d051c3a6aeeb2229"
+    },
+    {
+      "path": "veritas_os/policy/live_adapter_dry_run_bind_authorization_gate_review.py",
+      "mode": "100644",
+      "blob_sha": "84a077e6c40fa21491d8635e66211749a1bd78b7"
+    },
+    {
+      "path": "veritas_os/policy/live_adapter_dry_run_bind_pre_dispatch_review.py",
+      "mode": "100644",
+      "blob_sha": "2493191d07f404e98274c6a60d7bbed63f8515c4"
+    },
+    {
+      "path": "veritas_os/policy/live_adapter_dry_run_credential_authorization.py",
+      "mode": "100644",
+      "blob_sha": "f4f696fcbafa6f99b285fab2fb8f03e6b3a6bcd5"
+    },
+    {
+      "path": "veritas_os/policy/live_adapter_dry_run_dispatch_readiness.py",
+      "mode": "100644",
+      "blob_sha": "37d5261bf8ce315dd1df886a345c817340c47e74"
+    },
+    {
+      "path": "veritas_os/policy/live_adapter_dry_run_endpoint_allowlist.py",
+      "mode": "100644",
+      "blob_sha": "3d46d2ff39d48863f55272905cad5e541f1c439f"
+    },
+    {
+      "path": "veritas_os/policy/live_adapter_dry_run_final_bind_authorization_readiness.py",
+      "mode": "100644",
+      "blob_sha": "bd365329c240d1b3f4270889caed1985a8ae71b0"
+    },
+    {
+      "path": "veritas_os/policy/live_adapter_dry_run_human_approval_linkage.py",
+      "mode": "100644",
+      "blob_sha": "817d82f05b712f2132f8fc88b05edc9e81a813fd"
+    },
+    {
+      "path": "veritas_os/policy/live_adapter_dry_run_human_approval_requirement_satisfaction.py",
+      "mode": "100644",
+      "blob_sha": "eede578adfc937ff9d3f1fc2d5a105db7cef8345"
+    },
+    {
+      "path": "veritas_os/policy/live_adapter_dry_run_operator_dispatch_review.py",
+      "mode": "100644",
+      "blob_sha": "2da4db148c5684fd152dff280aad322d58e85345"
+    },
+    {
+      "path": "veritas_os/policy/live_adapter_dry_run_readiness.py",
+      "mode": "100644",
+      "blob_sha": "790b8839bc64b2185d7cbf427b78674705d0734b"
+    },
+    {
+      "path": "veritas_os/policy/live_adapter_dry_run_request.py",
+      "mode": "100644",
+      "blob_sha": "a0e4bd86ae994438cd71482f7f17fc9fe4c961f3"
+    },
+    {
+      "path": "veritas_os/policy/manifest.py",
+      "mode": "100644",
+      "blob_sha": "e0b9882149493f7d6a6679975153a50a7b733794"
+    },
+    {
+      "path": "veritas_os/policy/models.py",
+      "mode": "100644",
+      "blob_sha": "7769fdc8194de1ead8d6da6dc6b2f8167b3bff16"
+    },
+    {
+      "path": "veritas_os/policy/native_bind_authorization.py",
+      "mode": "100644",
+      "blob_sha": "5bd53f16e6a9bbf54685481fb586f133382ee7a6"
+    },
+    {
+      "path": "veritas_os/policy/native_bind_authorization_consumption.py",
+      "mode": "100644",
+      "blob_sha": "6c594125092daef536f6b121c3253144520ead8d"
+    },
+    {
+      "path": "veritas_os/policy/native_issuer_trust_anchor.py",
+      "mode": "100644",
+      "blob_sha": "a8463927de68811e94916b031c925f33c6799b61"
+    },
+    {
+      "path": "veritas_os/policy/native_issuer_trust_epoch.py",
+      "mode": "100644",
+      "blob_sha": "c593e0456a1f556a846438d4e8db63194ca49d03"
+    },
+    {
+      "path": "veritas_os/policy/native_issuer_trust_epoch_store.py",
+      "mode": "100644",
+      "blob_sha": "40ce6c651ae1cd9b1dc549f6400e3e5ccd42c8fb"
+    },
+    {
+      "path": "veritas_os/policy/native_remote_issuer_signing.py",
+      "mode": "100644",
+      "blob_sha": "0ec4de072dbdbef85c7a64907109bcacca659a2a"
+    },
+    {
+      "path": "veritas_os/policy/normalize.py",
+      "mode": "100644",
+      "blob_sha": "eafed68651f3ab0c3284d987ce5a312b6dca09a9"
+    },
+    {
+      "path": "veritas_os/policy/policy_bundle_promotion.py",
+      "mode": "100644",
+      "blob_sha": "1a2b16011f90e763ce28476fc71054f8d45b3229"
+    },
+    {
+      "path": "veritas_os/policy/post_compromise_trust_continuity.py",
+      "mode": "100644",
+      "blob_sha": "f2c621cf127fbe68768f27d7b8407ab3dd068178"
+    },
+    {
+      "path": "veritas_os/policy/promotion_human_approval_requirement_satisfaction.py",
+      "mode": "100644",
+      "blob_sha": "23ba5e8011796ee7d47b48f0d5e7c380b565c667"
+    },
+    {
+      "path": "veritas_os/policy/promotion_requirement_bind_readiness.py",
+      "mode": "100644",
+      "blob_sha": "85d20712c0e78d9b000af9d2547e62401f032b71"
+    },
+    {
+      "path": "veritas_os/policy/promotion_requirement_final_rechecks.py",
+      "mode": "100644",
+      "blob_sha": "ceea0aac0b167f22d16dcd2f54df887388f024dc"
+    },
+    {
+      "path": "veritas_os/policy/promotion_requirement_runtime_risk.py",
+      "mode": "100644",
+      "blob_sha": "fba38884ae29449c521cece4c42848ae9aea68ee"
+    },
+    {
+      "path": "veritas_os/policy/provider_fence_reference.py",
+      "mode": "100644",
+      "blob_sha": "295da6a4d58251e0819ce34952227494955af39e"
+    },
+    {
+      "path": "veritas_os/policy/real_bind_context.py",
+      "mode": "100644",
+      "blob_sha": "5e44d48f880c0ff2bc307934dfc7a3e0e309de54"
+    },
+    {
+      "path": "veritas_os/policy/real_decision_bind_authorization.py",
+      "mode": "100644",
+      "blob_sha": "ad095ab8125db848ff8100ca662a0b2de0f71b7e"
+    },
+    {
+      "path": "veritas_os/policy/recovery_release_approval.py",
+      "mode": "100644",
+      "blob_sha": "80674abcb63aa85d180d30838b6e8f5062f1a5a7"
+    },
+    {
+      "path": "veritas_os/policy/recovery_trust_evidence.py",
+      "mode": "100644",
+      "blob_sha": "cf95bbe89530d845b1371e1e17345e9181c81e1d"
+    },
+    {
+      "path": "veritas_os/policy/reference_adapter_rehearsal.py",
+      "mode": "100644",
+      "blob_sha": "d6a0d90d87353b8b2aacccc2d8471be131362db6"
+    },
+    {
+      "path": "veritas_os/policy/reference_effect_ledger_recovery.py",
+      "mode": "100644",
+      "blob_sha": "75af7b03b4820bceb61cdce81a8f8d71eb67a4b8"
+    },
+    {
+      "path": "veritas_os/policy/reference_recovery_release.py",
+      "mode": "100644",
+      "blob_sha": "89e8bf38a592fd59d44278e9e3d206467e818f6d"
+    },
+    {
+      "path": "veritas_os/policy/required_control_deployment_profile.py",
+      "mode": "100644",
+      "blob_sha": "cc8a303f9e00101d8e1810c90632254f1be13f1c"
+    },
+    {
+      "path": "veritas_os/policy/required_control_evidence_commitment.py",
+      "mode": "100644",
+      "blob_sha": "1def835cdb52704ceb8440dfb4f4c2754e565d0c"
+    },
+    {
+      "path": "veritas_os/policy/required_control_policy_selection.py",
+      "mode": "100644",
+      "blob_sha": "b382c0bbf7b5fd94c4aa5ddabbcb39587d379f8c"
+    },
+    {
+      "path": "veritas_os/policy/required_control_preconsumption.py",
+      "mode": "100644",
+      "blob_sha": "016cdae1d1c47890b27e7c5579289d745776ae5b"
+    },
+    {
+      "path": "veritas_os/policy/runtime_adapter.py",
+      "mode": "100644",
+      "blob_sha": "23afcfffd9953f7aa14923af00530cc6a34748d6"
+    },
+    {
+      "path": "veritas_os/policy/sandbox_action_binding.py",
+      "mode": "100644",
+      "blob_sha": "474fee740323f0a0265bb9eccfd8ca57078d33be"
+    },
+    {
+      "path": "veritas_os/policy/sandbox_bind_execution.py",
+      "mode": "100644",
+      "blob_sha": "67250a6fabd39355ed3effe11ff490aebe55888d"
+    },
+    {
+      "path": "veritas_os/policy/sandbox_credential_resolution.py",
+      "mode": "100644",
+      "blob_sha": "daf89504233a74e43181a67201afcb8c64c54d63"
+    },
+    {
+      "path": "veritas_os/policy/sandbox_event_service.py",
+      "mode": "100644",
+      "blob_sha": "dc5b350497af75b9cfd6b7d80130144bff68ae29"
+    },
+    {
+      "path": "veritas_os/policy/sandbox_event_store.py",
+      "mode": "100644",
+      "blob_sha": "48b32ca6defe3634a97011693cdccd168ddd5704"
+    },
+    {
+      "path": "veritas_os/policy/sandbox_events.sql",
+      "mode": "100644",
+      "blob_sha": "1bc65299859d30a33631b1cf4ed201675f705bd0"
+    },
+    {
+      "path": "veritas_os/policy/sandbox_https_transport.py",
+      "mode": "100644",
+      "blob_sha": "b37122658d053631dd6a4690d3e35cbd1017c9a6"
+    },
+    {
+      "path": "veritas_os/policy/sandbox_pre_effect.py",
+      "mode": "100644",
+      "blob_sha": "e9394afdd77e61161a47ab69f3754b20be919d30"
+    },
+    {
+      "path": "veritas_os/policy/sandbox_receipt_outcome.py",
+      "mode": "100644",
+      "blob_sha": "57dc81a63eabe4eb8cc8bf3da9cb65f77233bbc0"
+    },
+    {
+      "path": "veritas_os/policy/sandbox_receipt_store.py",
+      "mode": "100644",
+      "blob_sha": "06628ccd0068fc0f1dc6150e4808d5500b56d76f"
+    },
+    {
+      "path": "veritas_os/policy/sandbox_reconciliation.py",
+      "mode": "100644",
+      "blob_sha": "c8fb855a7b24cb1a4011f6d561e6c0147564c32c"
+    },
+    {
+      "path": "veritas_os/policy/sandbox_reconciliation_archive.py",
+      "mode": "100644",
+      "blob_sha": "3d64d684deec83cbff1a6278a1a4745f105d3ef8"
+    },
+    {
+      "path": "veritas_os/policy/sandbox_recovery.py",
+      "mode": "100644",
+      "blob_sha": "c98bdbdd731a52744dd46fa6ccb2779e91120bd7"
+    },
+    {
+      "path": "veritas_os/policy/sandbox_reentry.py",
+      "mode": "100644",
+      "blob_sha": "41f821c1486e9e06ecc28c28ed5bc550e103dcd4"
+    },
+    {
+      "path": "veritas_os/policy/schema.py",
+      "mode": "100644",
+      "blob_sha": "43e5005c4eeb97ba078ebe1f16380e5abf6fe4e8"
+    },
+    {
+      "path": "veritas_os/policy/signing.py",
+      "mode": "100644",
+      "blob_sha": "d9a8fcc008e5bf88aefb34d0b39b3606259a7f1d"
+    },
+    {
+      "path": "veritas_os/policy/system_halt_update.py",
+      "mode": "100644",
+      "blob_sha": "2b632d2c622ceaedb2d5db3ce69a52f364623f98"
+    },
+    {
+      "path": "veritas_os/policy/trusted_https_reconciliation.py",
+      "mode": "100644",
+      "blob_sha": "810c201c3ca2903ef6a47c57ca55790475f75723"
+    },
+    {
+      "path": "veritas_os/policy/webhook_bind_adapter.py",
+      "mode": "100644",
+      "blob_sha": "351843f3a987ee4e84ea50e46f075fe8e92fb69c"
+    },
+    {
+      "path": "veritas_os/storage/__init__.py",
+      "mode": "100644",
+      "blob_sha": "13115cc1f03fd2616d4938bb8890c268210eb5ed"
+    },
+    {
+      "path": "veritas_os/storage/base.py",
+      "mode": "100644",
+      "blob_sha": "8064aff20ab34074bd06bc69c15a1b0bb370bd99"
+    },
+    {
+      "path": "veritas_os/storage/db.py",
+      "mode": "100644",
+      "blob_sha": "daa1b69bd56eadacf451808ac1e863f97df9abbd"
+    },
+    {
+      "path": "veritas_os/storage/factory.py",
+      "mode": "100644",
+      "blob_sha": "5ed95524fa15518e68075a09e7e0fd7c4d776282"
+    },
+    {
+      "path": "veritas_os/storage/json_kv.py",
+      "mode": "100644",
+      "blob_sha": "06ad366bd7f17f7233057c4ad817b50a12a72a6c"
+    },
+    {
+      "path": "veritas_os/storage/jsonl.py",
+      "mode": "100644",
+      "blob_sha": "f148cc7dc08f9711299505b9a13feb401d98fd4b"
+    },
+    {
+      "path": "veritas_os/storage/migrations/__init__.py",
+      "mode": "100644",
+      "blob_sha": "b6b5a15b2c76a805462257510574719f60f38452"
+    },
+    {
+      "path": "veritas_os/storage/migrations/__main__.py",
+      "mode": "100644",
+      "blob_sha": "de201622afbbabddfc2b4c0fbb630bd1a22abe51"
+    },
+    {
+      "path": "veritas_os/storage/migrations/sql/0001_create_memory_records.sql",
+      "mode": "100644",
+      "blob_sha": "79bbaf2588cb3543e883669023ab0f3701f77885"
+    },
+    {
+      "path": "veritas_os/storage/migrations/sql/0002_create_trustlog_entries.sql",
+      "mode": "100644",
+      "blob_sha": "a8ad52a9709c34f1e07d545369655791d8780c50"
+    },
+    {
+      "path": "veritas_os/storage/migrations/sql/__init__.py",
+      "mode": "100644",
+      "blob_sha": "9ea5241731de20eb9e051803fcb0409c7306ea32"
+    },
+    {
+      "path": "veritas_os/storage/postgresql.py",
+      "mode": "100644",
+      "blob_sha": "b7d4fdcc21664f56ea0c0dcb7c43431a7b687660"
+    },
+    {
+      "path": "veritas_os/storage/sandbox_restore.py",
+      "mode": "100644",
+      "blob_sha": "1a51b5854cfe15fb0ed242945e25e8a94cd92d26"
+    },
+    {
+      "path": "veritas_os/storage/trustlog_primary_publication.py",
+      "mode": "100644",
+      "blob_sha": "9c916488fbb14f71725c9c9699e22407ac20af2d"
+    }
+  ],
+  "review_status": "BASELINE_ONLY_NOT_ENROLLMENT",
+  "execution_authority": false
+}
