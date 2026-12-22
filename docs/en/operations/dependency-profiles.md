@@ -45,7 +45,7 @@ keeping full backward compatibility via the `[full]` extra.
 |---|---|---|---|
 | scikit-learn | 1.5.2 | Memory model training (scripts) | Lazy import in `memory_train.py` |
 | sentence-transformers | 5.6.0 | Sentence embeddings (memory vector) | Lazy import with env-var guard in `memory_vector.py`; GHSA-jhr6-gm9c-rqjv audit-reported fixed pin |
-| transformers | 5.10.0 | ML runtime used by sentence-transformers | Optional ML profile; direct `save_pretrained()` use is absent from VERITAS runtime |
+| transformers | 5.25.0 | ML runtime used by sentence-transformers | Optional ML profile; direct `save_pretrained()` use is absent from VERITAS runtime |
 
 ### Optional `[reports]`
 
@@ -90,3 +90,6 @@ default production blockers.
 | jinja2 | core | FastAPI transitive; could be optional if template features are confirmed unused |
 | numpy | core | Used in memory subsystem; could move to `[ml]` if memory modules add lazy imports |
 | openai | core | Could move to `[llm]` extra if a provider-agnostic fallback is added |
+
+
+2026-12-22 SEC-01: Transformers 5.25.0 is the proposed minimum fixed pin for GHSA-p9cj-vqc4-6qf6. This is a remediation candidate, not an audited closure. TASK-017F historical observations remain unchanged. Full-profile resolver and blocking dependency audit must pass before claiming closure. Pillow remains separately unresolved.

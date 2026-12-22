@@ -34,7 +34,10 @@ def test_dependency_closure_manifest_and_pins_are_aligned() -> None:
 
     for source in (pyproject, requirements):
         assert "fastapi==0.137.2" in source
-        assert "transformers==5.10.0" in source
+        # Historical manifest retains its observed 5.10.0 environment.
+        # Current pin is a separate remediation candidate for GHSA-p9cj-vqc4-6qf6.
+        assert "transformers==5.25.0" in source
+        assert "transformers==5.10.0" not in source
         assert "starlette==1.3.1" in source
         assert "sentence-transformers==5.6.0" in source
         assert "sentence-transformers==5.3.0" not in source
