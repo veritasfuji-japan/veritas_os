@@ -546,3 +546,77 @@ def test_impact_hints_do_not_change_reviewed_rcec_transition():
     assert hints["shared_control_path_hints"] == [route.RCEC_WORKFLOW]
     assert "CAGE_HISTORICAL" in hints["unverified_domain_impact"]
     assert hints["semantic_independence_verified"] is False
+
+
+def _scope_workflow_text():
+    return (route.ROOT / ".github/workflows/veritas-cage-historical-scope.yml").read_text()
+
+
+def test_scope_workflow_requires_prior_and_candidate_agreement():
+    workflow = _scope_workflow_text()
+    assert workflow.index("id: base-route") < workflow.index("Exercise scope counterexamples")
+    assert workflow.index("id: base-route") < workflow.index("id: route")
+    assert "base_historical_review_required: ${{ steps.base-route.outputs.historical_review_required }}" in workflow
+    assert "historical_review_required: ${{ steps.route.outputs.historical_review_required }}" in workflow
+    assert "always() && (needs.scope-policy.result != 'success' || needs.scope-policy.outputs.base_historical_review_required != 'false' || needs.scope-policy.outputs.historical_review_required != 'false')" in workflow
+    assert "uses: ./.github/workflows/veritas-cage-phase5e.yml" in workflow
+    assert "continue-on-error:" not in workflow
+
+
+@pytest.mark.parametrize("kind", ["pull_request", "push", "invalid_base", "missing_blob"])
+def test_prior_policy_loader_uses_git_blob_not_candidate_checkout(tmp_path, kind):
+    """Exercise the workflow's actual inline loader with synthetic Git inputs."""
+    import json
+    import os
+    import sys
+    import textwrap
+    from pathlib import Path
+
+    workflow = _scope_workflow_text()
+    script = workflow.split("python -I -S - <<'PY'\n", 1)[1].split("\n          PY\n", 1)[0]
+    script = textwrap.dedent(script)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(repo), *args]).decode().strip()
+
+    git("init", "-q")
+    git("config", "user.email", "scope-fixture@example.invalid")
+    git("config", "user.name", "scope-fixture")
+    policy = repo / "scripts/governance/route_cage_historical_review.py"
+    policy.parent.mkdir(parents=True)
+    (repo / "README").write_text("base fixture")
+    if kind != "missing_blob":
+        policy.write_text(
+            "import sys\nfrom pathlib import Path\n"
+            "assert sys.flags.isolated and sys.flags.no_site\n"
+            "assert Path(__file__).resolve().parents[2] == Path.cwd()\n"
+            "Path(sys.argv[sys.argv.index('--github-output') + 1]).write_text("
+            "'historical_review_required=true\\n')\n"
+        )
+    git("add", ".")
+    git("commit", "-qm", "prior policy fixture")
+    base = git("rev-parse", "HEAD")
+    policy.write_text("raise RuntimeError('candidate policy must not execute')\n")
+    git("add", ".")
+    git("commit", "-qm", "candidate policy fixture")
+    source = git("rev-parse", "HEAD")
+    if kind == "pull_request":
+        event = {"pull_request": {"base": {"sha": base}}}
+    else:
+        event = {"before": "0" * 40 if kind == "invalid_base" else base}
+    event_path = tmp_path / "event.json"
+    event_path.write_text(json.dumps(event))
+    output = tmp_path / "output"
+    env = dict(os.environ, GITHUB_WORKSPACE=str(repo),
+               GITHUB_EVENT_PATH=str(event_path), GITHUB_SHA=source,
+               GITHUB_OUTPUT=str(output))
+    result = subprocess.run([sys.executable, "-I", "-S", "-"], input=script,
+                            text=True, capture_output=True, env=env, timeout=15)
+    if kind in ("invalid_base", "missing_blob"):
+        assert result.returncode != 0
+        assert not output.exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        assert output.read_text() == "historical_review_required=true\n"
