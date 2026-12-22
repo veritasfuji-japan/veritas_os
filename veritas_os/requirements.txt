@@ -43,6 +43,9 @@ scikit-learn==1.5.2
 # GHSA-jhr6-gm9c-rqjv: pip-audit reported fixed version.
 sentence-transformers==5.6.0
 transformers==5.25.0
+# SEC-03/04: optional ML transport pair, pending resolver and audit.
+httpx2==2.18.1
+httpcore2==2.18.1
 
 # --- Optional [reports]: CLI / Dashboard / PDF Tools ---
 matplotlib==3.9.2

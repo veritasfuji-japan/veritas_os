@@ -12,6 +12,8 @@ EXPECTED_CI_OMISSIONS = {
     "scikit-learn==1.5.2",
     "sentence-transformers==5.6.0",
     "transformers==5.25.0",
+    "httpx2==2.18.1",
+    "httpcore2==2.18.1",
 }
 
 

@@ -37,6 +37,8 @@ def test_dependency_closure_manifest_and_pins_are_aligned() -> None:
         # Historical manifest retains its observed 5.10.0 environment.
         # Current pin is a separate remediation candidate for GHSA-p9cj-vqc4-6qf6.
         assert "transformers==5.25.0" in source
+        assert "httpx2==2.18.1" in source
+        assert "httpcore2==2.18.1" in source
         assert "transformers==5.10.0" not in source
         assert "starlette==1.3.1" in source
         assert "sentence-transformers==5.6.0" in source

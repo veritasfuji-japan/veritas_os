@@ -93,3 +93,5 @@ default production blockers.
 
 
 2026-12-22 SEC-01: Transformers 5.25.0 is the proposed minimum fixed pin for GHSA-p9cj-vqc4-6qf6. This is a remediation candidate, not an audited closure. TASK-017F historical observations remain unchanged. Full-profile resolver and blocking dependency audit must pass before claiming closure. Pillow remains separately unresolved.
+
+2026-12-22 SEC-03/04: The SEC-01 candidate audit (run 50953021740, job 157296801827) no longer reported GHSA-p9cj-vqc4-6qf6, but reported httpx2 2.3.0 (PYSEC-2026-3849, -3848, -3846) and httpcore2 2.3.0 (PYSEC-2026-3844), plus unresolved Pillow. Propose paired httpx2/httpcore2 2.18.1 in the ML/full profiles only. Both PyPI wheel listings show publishing provenance; cryptographic attestation and downloaded wheel verification have not been performed. Version compatibility, resolved dependency tree, TLS behavior and audit closure remain unverified. Existing httpx pin and CPU/lightweight profiles unchanged; no audit waiver.
