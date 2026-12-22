@@ -36,7 +36,7 @@ dependencies = [
   # Fixed GHSA-6q48-6c7w-9gw2 in the TLS trust bundle.
   "certifi==2026.10.19",
   # Fixed CVE-2026-45409 in IDNA URL handling.
-  "idna==3.15",
+  "idna==3.22",
   # --- Numerical core (required by memory subsystem) ---
   "numpy==1.26.4",
 ]
