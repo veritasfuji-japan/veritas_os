@@ -102,6 +102,56 @@ def is_product_path(path):
     return path in PRODUCT_EXACT or any(path.startswith(prefix) for prefix in PRODUCT_PREFIXES)
 
 
+def observe_impact_hints(paths):
+    """Separate lexical relevance from unverified cross-domain impact.
+
+    These are advisory hints, not semantic independence findings. Preserve
+    the existing conservative routing decision and its validation domains.
+    """
+    direct = {"PRODUCT_CI"}
+    unknown = []
+    shared = []
+    for path in sorted(set(paths)):
+        p = PurePosixPath(path)
+        if (not path or p.is_absolute() or str(p) != path
+                or ".." in p.parts or "." in p.parts
+                or "\\" in path or "\x00" in path):
+            unknown.append(path)
+            continue
+        lower = path.casefold()
+        recognized = False
+        if "cage" in lower:
+            direct.add("CAGE_HISTORICAL")
+            recognized = True
+        if lower.startswith(("veritas_os/audit/", "veritas_os/logging/",
+                             "veritas_os/security/", "veritas_os/policy/",
+                             "veritas_os/core/", "veritas_os/governance/",
+                             "artifacts/")):
+            direct.add("EVIDENCE_INTEGRITY")
+            recognized = True
+        if lower.startswith((".github/", "scripts/ci/", "scripts/governance/",
+                             "tests/governance/")):
+            direct.add("ROUTING_REVIEW")
+            shared.append(path)
+            recognized = True
+        if is_product_path(path):
+            recognized = True
+        if not recognized:
+            unknown.append(path)
+    # No lexical classification can establish non-impact. Every domain
+    # without a direct hint remains unverified, never implicitly excluded.
+    universe = {"PRODUCT_CI", "EVIDENCE_INTEGRITY", "CAGE_HISTORICAL",
+                "ROUTING_REVIEW"}
+    return {
+        "direct_domain_hints": sorted(direct),
+        "unverified_domain_impact": sorted(universe - direct),
+        "shared_control_path_hints": shared,
+        "unclassified_path_hints": unknown,
+        "semantic_independence_verified": False,
+        "authorizes_merge": False,
+    }
+
+
 def observe_validation_domains(paths):
     """Conservative path hints only; never grant an exemption or a PASS."""
     domains = {"PRODUCT_CI"}
@@ -128,6 +178,7 @@ def observe_validation_domains(paths):
         domains.update(("EVIDENCE_INTEGRITY", "CAGE_HISTORICAL", "ROUTING_REVIEW"))
     return {
         "mode": "OBSERVATION_ONLY",
+        "impact_hints": observe_impact_hints(paths),
         "validation_domains": sorted(domains),
         "unresolved_paths": unresolved,
         "semantic_independence_verified": False,

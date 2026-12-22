@@ -481,3 +481,68 @@ def test_observation_does_not_override_exact_reviewed_addition():
     assert result["validation_observation"]["unresolved_paths"] == [route.RCEC_WORKFLOW]
     assert result["validation_observation"]["authorizes_merge"] is False
     assert result["legacy_live_gate_satisfied"] is None
+
+@pytest.mark.parametrize("paths,direct,unverified", [
+    (["frontend/app/page.tsx"], {"PRODUCT_CI"},
+     {"EVIDENCE_INTEGRITY", "CAGE_HISTORICAL", "ROUTING_REVIEW"}),
+    (["veritas_os/audit/trustlog_verify.py"], {"PRODUCT_CI", "EVIDENCE_INTEGRITY"},
+     {"CAGE_HISTORICAL", "ROUTING_REVIEW"}),
+    (["veritas_os/logging/redact.py"], {"PRODUCT_CI", "EVIDENCE_INTEGRITY"},
+     {"CAGE_HISTORICAL", "ROUTING_REVIEW"}),
+    (["artifacts/cage/phase5e-review-manifest.json"],
+     {"PRODUCT_CI", "EVIDENCE_INTEGRITY", "CAGE_HISTORICAL"}, {"ROUTING_REVIEW"}),
+    ([".github/workflows/trustlog-cross-host-preflight.yml"],
+     {"PRODUCT_CI", "ROUTING_REVIEW"}, {"EVIDENCE_INTEGRITY", "CAGE_HISTORICAL"}),
+    (["veritas_os/audit/trustlog_verify.py", "artifacts/cage/extra.json"],
+     {"PRODUCT_CI", "EVIDENCE_INTEGRITY", "CAGE_HISTORICAL"}, {"ROUTING_REVIEW"}),
+    (["scripts/governance/route_cage_historical_review.py"],
+     {"PRODUCT_CI", "CAGE_HISTORICAL", "ROUTING_REVIEW"}, {"EVIDENCE_INTEGRITY"}),
+    (["unknown.txt"], {"PRODUCT_CI"},
+     {"EVIDENCE_INTEGRITY", "CAGE_HISTORICAL", "ROUTING_REVIEW"}),
+    ([], {"PRODUCT_CI"}, {"EVIDENCE_INTEGRITY", "CAGE_HISTORICAL", "ROUTING_REVIEW"}),
+    (["veritas_os/api/../cage/file.py"], {"PRODUCT_CI"},
+     {"EVIDENCE_INTEGRITY", "CAGE_HISTORICAL", "ROUTING_REVIEW"}),
+])
+def test_impact_hints_distinguish_direct_from_unverified(paths, direct, unverified):
+    result = route.classify(paths)
+    hints = result["validation_observation"]["impact_hints"]
+    assert set(hints["direct_domain_hints"]) == direct
+    assert set(hints["unverified_domain_impact"]) == unverified
+    assert hints["semantic_independence_verified"] is False
+    assert hints["authorizes_merge"] is False
+    # Advisory distinctions never weaken the existing conservative gate.
+    assert result["historical_review_required"] is (not paths or any(
+        not route.is_product_path(path) for path in paths
+    ))
+    assert result["legacy_live_gate_satisfied"] is None
+    assert result["phase5e_review_ready"] is False
+    assert result["execution_authority"] is False
+
+
+def test_impact_hints_keep_shared_and_unknown_paths_visible():
+    paths = [
+        ".github/workflows/trustlog-cross-host-preflight.yml",
+        "veritas_os/audit/trustlog_verify.py",
+        "unknown.txt",
+    ]
+    result = route.classify(paths)
+    hints = result["validation_observation"]["impact_hints"]
+    assert hints["shared_control_path_hints"] == [paths[0]]
+    assert hints["unclassified_path_hints"] == [paths[2]]
+    assert set(hints["direct_domain_hints"]) == {
+        "PRODUCT_CI", "EVIDENCE_INTEGRITY", "ROUTING_REVIEW",
+    }
+    assert hints["unverified_domain_impact"] == ["CAGE_HISTORICAL"]
+    assert result["historical_review_required"] is True
+    assert set(result["validation_observation"]["validation_domains"]) == {
+        "PRODUCT_CI", "EVIDENCE_INTEGRITY", "ROUTING_REVIEW", "CAGE_HISTORICAL",
+    }
+
+
+def test_impact_hints_do_not_change_reviewed_rcec_transition():
+    result = route._classify([route.RCEC_WORKFLOW], reviewed_workflow_addition=True)
+    hints = result["validation_observation"]["impact_hints"]
+    assert result["historical_review_required"] is False
+    assert hints["shared_control_path_hints"] == [route.RCEC_WORKFLOW]
+    assert "CAGE_HISTORICAL" in hints["unverified_domain_impact"]
+    assert hints["semantic_independence_verified"] is False
