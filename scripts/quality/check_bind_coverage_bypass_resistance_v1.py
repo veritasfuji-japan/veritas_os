@@ -724,6 +724,7 @@ DECLARED_REVIEWED_DEPENDENCIES = {
     "os": "process_launch_capable",
     "pathlib": "local_io_capable",
     "psycopg.errors": "non_effect_support",  # PostgreSQL exception classes
+    "psycopg.pq": "source_pinned_transaction_status_only",
     "psycopg.types.json": "non_effect_support",
     "pydantic": "non_effect_support",
     "re": "stdlib_non_effect",
@@ -743,6 +744,24 @@ DECLARED_REVIEWED_DEPENDENCIES = {
     "weakref": "stdlib_non_effect",
     "yaml": "non_effect_support",
 }
+
+# psycopg.pq exposes low-level I/O, not just TransactionStatus. Review only the
+# exact RCEC-04B writer bytes and its single discovered import occurrence.
+# A modified writer or another policy import must fail the proof again.
+_RCEC_PQ_WRITER_PATH = "veritas_os/policy/rcec_postgres_writer.py"
+_RCEC_PQ_WRITER_SHA256 = "2daf7bfa8d451f8241554608805f4ec53d1e47483545183e7d3fedf8bb75984b"
+
+
+def _rcec_pq_scope_matches(dependencies: list[dict[str, object]], source: bytes | None) -> bool:
+    occurrences = [
+        row["path"] for row in dependencies if row["dependency"] == "psycopg.pq"
+    ]
+    return (
+        occurrences == [_RCEC_PQ_WRITER_PATH]
+        and source is not None
+        and hashlib.sha256(source).hexdigest() == _RCEC_PQ_WRITER_SHA256
+    )
+
 
 # Compatibility name for callers of the historical one-inventory interface.
 DECLARED_EFFECT_CANDIDATES = DECLARED_EFFECT_SINKS
@@ -4232,6 +4251,7 @@ def run_mandatory_matrix() -> int:
         )
         inventory_checks = (
             "dependency_set_equality",
+            "rcec_pq_scope_matches",
             "effect_capability_set_equality",
             "effect_usage_set_equality",
             "effect_usage_occurrence_equality",
@@ -4329,6 +4349,12 @@ def main() -> int:
     declared_capability_set = set(DECLARED_EFFECT_CAPABILITIES)
     declared_sink_set = set(DECLARED_EFFECT_SINKS)
     declared_dependency_set = set(DECLARED_REVIEWED_DEPENDENCIES)
+    rcec_writer_path = ROOT / _RCEC_PQ_WRITER_PATH
+    rcec_writer_source = rcec_writer_path.read_bytes() if rcec_writer_path.is_file() else None
+    rcec_pq_scope_matches = _rcec_pq_scope_matches(discovered_dependencies, rcec_writer_source)
+    rcec_writer_sha256 = (
+        hashlib.sha256(rcec_writer_source).hexdigest() if rcec_writer_source is not None else None
+    )
     # The bounded scanner does not propagate self._listener between methods.
     # Keep the local IPC receiver subject to explicit source review, including
     # accept/recv/peer credentials and cleanup that are outside that analysis.
@@ -4467,6 +4493,7 @@ def main() -> int:
         and unsupported_regressions_passed
         and signature_regressions_passed
         and discovered_dependency_set == declared_dependency_set
+        and rcec_pq_scope_matches
         and discovered_capability_set == declared_capability_set
         and discovered_usage_counter == declared_usage_counter
         and discovered_usage_context_counter == declared_usage_context_counter
@@ -4554,8 +4581,10 @@ def main() -> int:
     reviewed_dependency_inventory = [
         {
             **row,
-            "classification": DECLARED_REVIEWED_DEPENDENCIES.get(
-                str(row["dependency"]), "UNDECLARED"
+            "classification": (
+                "UNDECLARED"
+                if row["dependency"] == "psycopg.pq" and not rcec_pq_scope_matches
+                else DECLARED_REVIEWED_DEPENDENCIES.get(str(row["dependency"]), "UNDECLARED")
             ),
         }
         for row in discovered_dependencies
@@ -4682,6 +4711,8 @@ def main() -> int:
             "missing_declared_dependencies": sorted(
                 declared_dependency_set - discovered_dependency_set
             ),
+            "rcec_pq_scope_matches": rcec_pq_scope_matches,
+            "rcec_pq_writer_sha256": rcec_writer_sha256,
         },
     )
     _write(
@@ -4702,6 +4733,8 @@ def main() -> int:
             "dependency_set_equality": (
                 discovered_dependency_set == declared_dependency_set
             ),
+            "rcec_pq_scope_matches": rcec_pq_scope_matches,
+            "rcec_pq_writer_sha256": rcec_writer_sha256,
             "inventory_set_equality": discovered_sink_set == declared_sink_set,
             "effect_capability_set_equality": (
                 discovered_capability_set == declared_capability_set

@@ -43,6 +43,15 @@ class AuthorizationConsumptionRecord(BaseModel):
     single_use_enforced: bool = True
 
 
+def _require_v1_record(record: AuthorizationConsumptionRecord) -> None:
+    """Do not accept a duck-typed v2 record through a legacy writer."""
+    if (
+        type(record) is not AuthorizationConsumptionRecord
+        or record.format_version != "live-adapter-bind-authorization-consumption/v1"
+    ):
+        raise AuthorizationConsumptionStoreError("LABAC_V1_RECORD_REQUIRED")
+
+
 class AtomicAuthorizationConsumptionStore(Protocol):
     """Atomic compare-and-set store used before any credential access or Bind."""
 
@@ -98,6 +107,7 @@ class InMemoryAtomicAuthorizationConsumptionStore:
         self._idempotency_keys: set[str] = set()
 
     async def consume_once(self, record: AuthorizationConsumptionRecord) -> bool:
+        _require_v1_record(record)
         async with self._lock:
             if (
                 record.live_adapter_bind_authorization_id in self._by_authorization_id
@@ -145,6 +155,7 @@ class PostgresAtomicAuthorizationConsumptionStore:
             ) from None
 
     async def consume_once(self, record: AuthorizationConsumptionRecord) -> bool:
+        _require_v1_record(record)
         try:
             from psycopg.types.json import Jsonb
             from veritas_os.storage.db import get_pool
