@@ -9,6 +9,8 @@ from uuid import uuid4
 
 import pytest
 
+from veritas_os.tests.test_rcec_consumption_record_v2 import fields as readback_fields
+
 from veritas_os.policy.live_adapter_bind_authorization_consumption_store import (
     PostgresAtomicAuthorizationConsumptionStore,
     build_authorization_consumption_record,
@@ -99,6 +101,74 @@ async def _count_rows(
             raise AssertionError("one lookup key is required")
         row = await cur.fetchone()
     return int(row[0]) if row else 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", [
+    "query", "evidence", "legacy", "duplicate_outer", "duplicate_nested",
+    "column_mismatch", "rehashed_history", "missing",
+])
+async def test_real_postgres_rcec_readback_fixture(readback_fields, case):
+    """Synthetic rows only; this does not exercise the unmerged 04B writer."""
+    from datetime import datetime
+
+    from veritas_os.policy.live_adapter_bind_authorization_consumption_store import (
+        AuthorizationConsumptionStoreError,
+    )
+    from veritas_os.policy.rcec_consumption_record_v2 import build_rcec_consumption_record_v2
+    from veritas_os.policy.rcec_postgres_reader import _read_rcec_consumption_record
+    from veritas_os.policy.required_control_evidence_commitment import RequiredControlCommitmentBody
+
+    _require_real_postgresql()
+    token = uuid4().hex
+    body = RequiredControlCommitmentBody.model_validate({
+        **readback_fields,
+        "authorization_id": "rcec-readback-auth:" + token,
+        "idempotency_key": "rcec-readback-idem:" + token,
+        "capability_class": "AUTHORITATIVE_EVIDENCE" if case == "evidence" else "AUTHORITATIVE_QUERY",
+    })
+    record = build_rcec_consumption_record_v2(body)
+    try:
+        pool = await get_pool()
+        if case == "legacy":
+            record = _record(token, authorization_id=body.authorization_id, idempotency_key=body.idempotency_key)
+        elif case == "rehashed_history":
+            record = build_rcec_consumption_record_v2(RequiredControlCommitmentBody.model_validate({
+                **body.model_dump(), "route_id": "changed-route",
+            }))
+        raw = record.model_dump_json()
+        if case == "duplicate_outer":
+            raw = '{"format_version":"v1",' + raw[1:]
+        if case == "duplicate_nested":
+            modified = raw.replace('"required_control_commitment":{', '"required_control_commitment":{"required":false,', 1)
+            assert modified != raw
+            raw = modified
+        if case != "missing":
+            async with pool.connection() as conn:
+                await conn.execute(
+                    "INSERT INTO bind_authorization_consumptions "
+                    "(consumption_id, consumption_hash, authorization_id, authorization_hash, "
+                    "idempotency_key, bind_context_hash, execution_intent_id, execution_intent_hash, "
+                    "consumed_at, record) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,CAST(%s AS json))",
+                    (
+                        record.consumption_id, record.consumption_hash,
+                        record.live_adapter_bind_authorization_id, record.live_adapter_bind_authorization_hash,
+                        record.idempotency_key, "0" * 64 if case == "column_mismatch" else record.bind_context_hash,
+                        record.execution_intent_id, record.execution_intent_hash,
+                        datetime.fromisoformat(record.consumed_at), raw,
+                    ),
+                )
+        if case in {"query", "evidence"}:
+            assert await _read_rcec_consumption_record(expected_historical_body=body) == record
+            assert await _read_rcec_consumption_record(expected_historical_body=body) == record
+        else:
+            with pytest.raises(AuthorizationConsumptionStoreError, match="RCEC_V2_READ_FAILED_OR_INVALID"):
+                await _read_rcec_consumption_record(expected_historical_body=body)
+        assert await _count_rows(authorization_id=body.authorization_id) == (0 if case == "missing" else 1)
+        if case == "legacy":
+            assert await PostgresAtomicAuthorizationConsumptionStore().get(body.authorization_id) == record
+    finally:
+        await close_pool()
 
 
 @pytest.mark.asyncio
