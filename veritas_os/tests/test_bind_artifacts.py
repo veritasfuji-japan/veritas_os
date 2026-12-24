@@ -409,3 +409,135 @@ def test_native_bind_uuid_preservation_rejects_non_uuid_sensitive_values(
     assert len(entries) == 1
     assert sensitive_id not in json.dumps(entries[0], ensure_ascii=False)
     assert find_bind_receipts(bind_receipt_id=sensitive_id) == []
+
+
+@pytest.fixture()
+def bind_signed_local_env(trustlog_env, monkeypatch):
+    """Use actual file signing and an isolated local mirror, never a remote sink."""
+    from veritas_os.audit import trustlog_signed
+
+    signed_path = trustlog_env / "signed-bind.jsonl"
+    mirror_path = trustlog_env / "mirror-bind.jsonl"
+    monkeypatch.setattr(trustlog_signed, "SIGNED_TRUSTLOG_JSONL", signed_path)
+    monkeypatch.setattr(trustlog_signed, "PRIVATE_KEY_PATH", trustlog_env / "keys" / "priv.key")
+    monkeypatch.setattr(trustlog_signed, "PUBLIC_KEY_PATH", trustlog_env / "keys" / "pub.key")
+    monkeypatch.setenv("VERITAS_TRUSTLOG_SIGNER_BACKEND", "file")
+    monkeypatch.setenv("VERITAS_TRUSTLOG_MIRROR_BACKEND", "local")
+    monkeypatch.setenv("VERITAS_TRUSTLOG_WORM_MIRROR_PATH", str(mirror_path))
+    monkeypatch.setenv("VERITAS_TRUSTLOG_WORM_HARD_FAIL", "1")
+    monkeypatch.setenv("VERITAS_TRUSTLOG_ANCHOR_BACKEND", "noop")
+    monkeypatch.setenv("VERITAS_TRUSTLOG_TRANSPARENCY_REQUIRED", "0")
+    monkeypatch.setenv("VERITAS_TRUSTLOG_VERIFY_MIRROR_REMOTE", "0")
+    return signed_path, mirror_path
+
+
+def test_generated_bind_lineage_survives_real_local_signed_mirror(
+    bind_signed_local_env, monkeypatch,
+) -> None:
+    """Generated IDs survive full-ledger readback and real local witness signing."""
+    import json
+    from uuid import UUID
+
+    from veritas_os.audit import trustlog_signed
+    from veritas_os.audit.trustlog_verify import verify_full_ledger
+    from veritas_os.logging import trust_log
+    from veritas_os.policy import bind_artifacts
+    from veritas_os.security.hash import sha256_of_canonical_json
+
+    native_intent = UUID(hex="b1b2c3d4e5f64abc8defa08012345678")
+    native_receipt = UUID(hex="a1b2c3d4e5f64abc8defa09012345678")
+    generated = iter((native_intent, native_receipt))
+    monkeypatch.setattr(bind_artifacts, "uuid4", lambda: next(generated))
+    intent = ExecutionIntent(
+        decision_id="dec-generated-signed",
+        approval_context={"note": "test@example.invalid"},
+    )
+    assert intent.execution_intent_id == native_intent.hex
+    append_execution_intent_trustlog(intent)
+    receipt = BindReceipt(
+        execution_intent_id=intent.execution_intent_id,
+        decision_id=intent.decision_id,
+        final_outcome=FinalOutcome.COMMITTED,
+        revalidation_context={"note": "test@example.invalid"},
+    )
+    assert receipt.bind_receipt_id == native_receipt.hex
+    stored = append_bind_receipt_trustlog(receipt)
+    rows = list(trust_log.iter_trust_log())
+    assert len(rows) == 2
+    assert rows[0]["execution_intent_id"] == native_intent.hex
+    assert rows[1]["execution_intent_id"] == native_intent.hex
+    assert rows[1]["bind_receipt_id"] == native_receipt.hex
+    assert rows[1]["sha256"] == stored.trustlog_hash
+    assert "test@example.invalid" not in json.dumps(rows, ensure_ascii=False)
+    encrypted_lines = trust_log.LOG_JSONL.read_text(encoding="utf-8").splitlines()
+    assert len(encrypted_lines) == 2
+    assert all(line.startswith("ENC:") for line in encrypted_lines)
+    full = verify_full_ledger(trust_log.LOG_JSONL)
+    assert full["ok"] and full["chain_ok"] and full["valid_entries"] == 2
+    signed_path, mirror_path = bind_signed_local_env
+    assert signed_path.read_bytes() == mirror_path.read_bytes()
+    witness = [
+        json.loads(line) for line in signed_path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(witness) == 2
+    assert all(trustlog_signed.verify_signature(row) for row in witness)
+    for row, signed in zip(rows, witness):
+        assert signed["full_payload_hash"] == sha256_of_canonical_json(row)
+        assert signed["artifact_ref"]["artifact_locator"] == "sha256:" + row["sha256"]
+        assert signed["payload_hash"] == sha256_of_canonical_json(signed["decision_payload"])
+    assert witness[0]["previous_hash"] is None
+    assert witness[1]["previous_hash"] == sha256_of_canonical_json(witness[0])
+
+
+def test_caller_supplied_bind_uuid_does_not_acquire_native_privilege(
+    trustlog_env, monkeypatch,
+) -> None:
+    """RED candidate: caller-supplied UUIDs must not bypass ordinary redaction."""
+    from veritas_os.logging import trust_log
+    from veritas_os.logging.redact import redact_entry
+    from veritas_os.policy import (
+        append_bind_receipt_trustlog as public_append_receipt,
+        append_execution_intent_trustlog as public_append_intent,
+    )
+    from veritas_os.policy.bind_artifacts import (
+        build_bind_receipt_trustlog_entry,
+        build_execution_intent_trustlog_entry,
+    )
+
+    # Synthetic UUID fixtures from the existing regression; no real PII.
+    supplied_intent = "b1b2c3d4e5f64abc8defa08012345678"
+    supplied_receipt = "a1b2c3d4e5f64abc8defa09012345678"
+    monkeypatch.setattr(trust_log, "append_signed_decision", lambda *a, **k: None)
+    intent = ExecutionIntent(
+        execution_intent_id=supplied_intent,
+        decision_id="dec-caller-supplied",
+    )
+    receipt = BindReceipt(
+        bind_receipt_id=supplied_receipt,
+        execution_intent_id=supplied_intent,
+        decision_id=intent.decision_id,
+    )
+    generic_intent = redact_entry(build_execution_intent_trustlog_entry(intent))
+    generic_receipt = redact_entry(build_bind_receipt_trustlog_entry(receipt.to_dict()))
+    # The fixture must actually exercise an existing redaction rule.
+    assert generic_intent["execution_intent_id"] != supplied_intent
+    assert generic_receipt["bind_receipt_id"] != supplied_receipt
+    public_append_intent(intent)
+    public_append_receipt(receipt)
+    rows = list(trust_log.iter_trust_log())
+    assert len(rows) == 2
+    assert (
+        rows[0]["execution_intent_id"],
+        rows[0]["execution_intent"]["execution_intent_id"],
+        rows[1]["execution_intent_id"],
+        rows[1]["bind_receipt_id"],
+        rows[1]["bind_receipt"]["execution_intent_id"],
+        rows[1]["bind_receipt"]["bind_receipt_id"],
+    ) == (
+        generic_intent["execution_intent_id"],
+        generic_intent["execution_intent"]["execution_intent_id"],
+        generic_receipt["execution_intent_id"],
+        generic_receipt["bind_receipt_id"],
+        generic_receipt["bind_receipt"]["execution_intent_id"],
+        generic_receipt["bind_receipt"]["bind_receipt_id"],
+    )
