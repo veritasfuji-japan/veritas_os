@@ -358,3 +358,77 @@ def test_bind_route_markers_align_with_catalog_metadata() -> None:
         assert catalog_entry is not None
         assert catalog_entry.target_type == metadata.target_type
         assert catalog_entry.target_path_type == metadata.target_path_type
+
+def test_management_compliance_commit_reloads_phone_shaped_native_receipt_uuid(
+    monkeypatch, tmp_path,
+) -> None:
+    """Replay the original HTTP failure boundary with a deterministic native UUID."""
+    from uuid import UUID
+
+    from veritas_os.policy import bind_artifacts
+
+    monkeypatch.setattr(
+        bind_artifacts, "uuid4",
+        lambda: UUID(hex="a1b2c3d4e5f64abc8defa09012345678"),
+    )
+    test_management_http_reaches_expected_bind_and_preserves_state_on_refusal(
+        monkeypatch, tmp_path, ("PUT", "/v1/compliance/config"), "commit",
+    )
+
+
+def test_management_compliance_ignores_supplied_lineage_ids(
+    monkeypatch, tmp_path,
+) -> None:
+    """Public JSON cannot select the native lineage IDs used by compliance."""
+    from uuid import UUID
+
+    from veritas_os.policy import bind_artifacts
+
+    native_intent = UUID(hex="b1b2c3d4e5f64abc8defa08012345678")
+    native_receipt = UUID(hex="a1b2c3d4e5f64abc8defa09012345678")
+    supplied_intent = "c1b2c3d4e5f64abc8defa07012345678"
+    supplied_receipt = "d1b2c3d4e5f64abc8defa09087654321"
+    monkeypatch.setattr(compliance_config_update, "uuid4", lambda: native_intent)
+    monkeypatch.setattr(bind_artifacts, "uuid4", lambda: native_receipt)
+
+    real_request = TestClient.request
+    observations = []
+
+    def request_with_supplied_ids(self, method, url, **kwargs):
+        if method == "PUT" and url == "/v1/compliance/config":
+            kwargs["json"] = {
+                **kwargs["json"],
+                "execution_intent_id": supplied_intent,
+                "bind_receipt_id": supplied_receipt,
+            }
+            response = real_request(self, method, url, **kwargs)
+            observations.append(response.status_code)
+            assert response.status_code == 200
+            payload = response.json()
+            assert payload["execution_intent_id"] == native_intent.hex
+            assert payload["bind_receipt_id"] == native_receipt.hex
+            assert payload["bind_receipt"]["execution_intent_id"] == native_intent.hex
+            assert payload["bind_receipt"]["bind_receipt_id"] == native_receipt.hex
+            return response
+        return real_request(self, method, url, **kwargs)
+
+    monkeypatch.setattr(TestClient, "request", request_with_supplied_ids)
+    test_management_http_reaches_expected_bind_and_preserves_state_on_refusal(
+        monkeypatch, tmp_path, ("PUT", "/v1/compliance/config"), "commit",
+    )
+    assert observations == [200]
+    matches = find_bind_receipts(bind_receipt_id=native_receipt.hex)
+    assert len(matches) == 1
+    assert matches[0].execution_intent_id == native_intent.hex
+    assert find_bind_receipts(bind_receipt_id=supplied_receipt) == []
+    assert find_bind_receipts(execution_intent_id=supplied_intent) == []
+    entries = list(trust_log.iter_trust_log())
+    assert any(
+        entry.get("kind") == "governance.execution_intent"
+        and entry.get("execution_intent_id") == native_intent.hex
+        and entry.get("execution_intent", {}).get("execution_intent_id") == native_intent.hex
+        for entry in entries
+    )
+    serialized = json.dumps(entries, ensure_ascii=False)
+    assert supplied_intent not in serialized
+    assert supplied_receipt not in serialized

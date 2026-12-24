@@ -6,7 +6,11 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Literal
 from uuid import uuid4
 
-from veritas_os.policy.bind_artifacts import BindReceipt, ExecutionIntent
+from veritas_os.policy.bind_artifacts import (
+    BindReceipt,
+    ExecutionIntent,
+    _new_native_bind_uuid,
+)
 from veritas_os.policy.bind_boundary_adapters import SystemHaltAdapter, SystemResumeAdapter
 from veritas_os.policy.bind_core import execute_bind_adjudication
 from veritas_os.policy.bind_core.core import BindAuditSink
@@ -59,7 +63,7 @@ def halt_system_with_bind_boundary(
         merged_approval_context["approval_freshness_basis"] = "authenticated_emergency_halt"
 
     intent = ExecutionIntent(
-        execution_intent_id=execution_intent_id or uuid4().hex,
+        execution_intent_id=execution_intent_id or _new_native_bind_uuid(uuid4),
         decision_id=decision_id,
         request_id=request_id,
         policy_snapshot_id=policy_snapshot_id,
@@ -125,7 +129,7 @@ def resume_system_with_bind_boundary(
     merged_approval_context.setdefault("system_resume_approved", True)
 
     intent = ExecutionIntent(
-        execution_intent_id=execution_intent_id or uuid4().hex,
+        execution_intent_id=execution_intent_id or _new_native_bind_uuid(uuid4),
         decision_id=decision_id,
         request_id=request_id,
         policy_snapshot_id=policy_snapshot_id,
