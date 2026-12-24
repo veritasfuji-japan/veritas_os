@@ -118,3 +118,33 @@ async def test_write_boundary_context_exits_and_no_retry(fields, monkeypatch, mo
         assert events.count("insert") == (0 if mode == "non_idle" else 1)
         if mode in {"execute_failure", "wrong_return_id"}:
             assert "rollback" in events and "commit" not in events
+
+
+@pytest.mark.parametrize("change", [
+    "none", "missing_import", "duplicate_import", "other_path",
+    "extra_path", "changed_source", "missing_source",
+])
+def test_bcb_rcec_pq_exact_review_scope(change):
+    """An import approval cannot silently authorize another use or writer."""
+    from scripts.quality.check_bind_coverage_bypass_resistance_v1 import (
+        ROOT,
+        _RCEC_PQ_WRITER_PATH,
+        _rcec_pq_scope_matches,
+    )
+
+    original = {"dependency": "psycopg.pq", "path": _RCEC_PQ_WRITER_PATH}
+    rows = [original]
+    source = (ROOT / _RCEC_PQ_WRITER_PATH).read_bytes()
+    if change == "missing_import":
+        rows = []
+    elif change == "duplicate_import":
+        rows.append(dict(original))
+    elif change == "other_path":
+        rows = [{**original, "path": "veritas_os/policy/other.py"}]
+    elif change == "extra_path":
+        rows.append({**original, "path": "veritas_os/policy/other.py"})
+    elif change == "changed_source":
+        source += b"\n# unreviewed change\n"
+    elif change == "missing_source":
+        source = None
+    assert _rcec_pq_scope_matches(rows, source) is (change == "none")
