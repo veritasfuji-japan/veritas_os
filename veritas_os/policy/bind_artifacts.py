@@ -22,8 +22,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any
-from uuid import uuid4
+from typing import Any, Callable
+from uuid import UUID, uuid4
 
 from veritas_os.security.hash import canonical_json_dumps, sha256_of_canonical_json
 
@@ -46,6 +46,13 @@ def _utc_now_iso8601() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
+def _new_native_bind_uuid(generator: Callable[[], UUID]) -> str:
+    """Generate an ID with process-local origin; never promote supplied strings."""
+    from veritas_os.logging.redact import _GeneratedBindUUID
+
+    return _GeneratedBindUUID(generator().hex)
+
+
 @dataclass(frozen=True)
 class ExecutionIntent:
     """Decision-linked execution attempt descriptor.
@@ -54,7 +61,7 @@ class ExecutionIntent:
     deferred to later PRs.
     """
 
-    execution_intent_id: str = field(default_factory=lambda: uuid4().hex)
+    execution_intent_id: str = field(default_factory=lambda: _new_native_bind_uuid(uuid4))
     decision_id: str = ""
     request_id: str = ""
     policy_snapshot_id: str = ""
@@ -95,7 +102,7 @@ class ExecutionIntent:
 class BindReceipt:
     """Bind-time governance artifact linked to decision and execution intent."""
 
-    bind_receipt_id: str = field(default_factory=lambda: uuid4().hex)
+    bind_receipt_id: str = field(default_factory=lambda: _new_native_bind_uuid(uuid4))
     execution_intent_id: str = ""
     decision_id: str = ""
     bind_ts: str = field(default_factory=_utc_now_iso8601)
@@ -435,8 +442,8 @@ def append_execution_intent_trustlog(intent: ExecutionIntent) -> dict[str, Any]:
     from veritas_os.logging.redact import _mark_native_bind_uuid_pair
 
     entry = build_execution_intent_trustlog_entry(intent)
-    # This typed writer is an internal trust boundary; callers must supply
-    # native lineage identifiers, never arbitrary user-controlled payloads.
+    # Only promote origin attached at generation; caller-supplied and
+    # JSON-reconstructed strings remain subject to ordinary redaction.
     _mark_native_bind_uuid_pair(entry, "execution_intent", "execution_intent_id")
     return append_trust_log(entry)
 

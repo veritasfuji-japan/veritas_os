@@ -294,6 +294,7 @@ def test_bind_receipt_uuid_survives_native_trustlog_roundtrip(
 
     from veritas_os.logging import trust_log
     from veritas_os.logging.encryption import decrypt
+    from veritas_os.policy import bind_artifacts
     import json
 
     assert UUID(hex=receipt_id).version == 4
@@ -301,8 +302,8 @@ def test_bind_receipt_uuid_survives_native_trustlog_roundtrip(
     # Isolate the optional signed mirror only. Use the real native prepare,
     # redact, encrypt, append, fsync, decrypt, and receipt lookup functions.
     monkeypatch.setattr(trust_log, "append_signed_decision", lambda *a, **k: None)
+    monkeypatch.setattr(bind_artifacts, "uuid4", lambda: UUID(hex=receipt_id))
     receipt = BindReceipt(
-        bind_receipt_id=receipt_id,
         execution_intent_id="ei-roundtrip",
         decision_id="dec-roundtrip",
         final_outcome=FinalOutcome.COMMITTED,
@@ -333,13 +334,17 @@ def test_native_bind_uuid_pair_preserves_lineage_without_exempting_free_text(
     trustlog_env, monkeypatch,
 ) -> None:
     """Both native lineage IDs survive, but identical untyped text is masked."""
+    from uuid import UUID
+
     from veritas_os.logging import trust_log
+    from veritas_os.policy import bind_artifacts
 
     monkeypatch.setattr(trust_log, "append_signed_decision", lambda *a, **k: None)
     intent_id = "b1b2c3d4e5f64abc8defa08012345678"
     receipt_id = "a1b2c3d4e5f64abc8defa09012345678"
+    generated = iter((UUID(hex=intent_id), UUID(hex=receipt_id)))
+    monkeypatch.setattr(bind_artifacts, "uuid4", lambda: next(generated))
     intent = ExecutionIntent(
-        execution_intent_id=intent_id,
         decision_id="dec-native-lineage",
         approval_context={"note": intent_id},
     )
@@ -348,8 +353,7 @@ def test_native_bind_uuid_pair_preserves_lineage_without_exempting_free_text(
     assert intent_entry["execution_intent"]["execution_intent_id"] == intent_id
     assert intent_id not in intent_entry["execution_intent"]["approval_context"]["note"]
     receipt = BindReceipt(
-        bind_receipt_id=receipt_id,
-        execution_intent_id=intent_id,
+        execution_intent_id=intent.execution_intent_id,
         decision_id=intent.decision_id,
         revalidation_context={"bind_receipt_id": receipt_id, "note": "test@example.invalid"},
     )
@@ -541,3 +545,29 @@ def test_caller_supplied_bind_uuid_does_not_acquire_native_privilege(
         generic_receipt["bind_receipt"]["execution_intent_id"],
         generic_receipt["bind_receipt"]["bind_receipt_id"],
     )
+
+
+def test_generated_bind_origin_is_not_recreated_by_json_roundtrip(
+    trustlog_env, monkeypatch,
+) -> None:
+    """An identical JSON value does not carry generation privilege."""
+    import json
+    from uuid import UUID
+
+    from veritas_os.logging import trust_log
+    from veritas_os.policy import bind_artifacts
+    from veritas_os.policy.bind_core.normalizers import normalize_execution_intent
+
+    generated_id = "b1b2c3d4e5f64abc8defa08012345678"
+    monkeypatch.setattr(bind_artifacts, "uuid4", lambda: UUID(hex=generated_id))
+    monkeypatch.setattr(trust_log, "append_signed_decision", lambda *a, **k: None)
+    generated = ExecutionIntent(decision_id="dec-json-origin")
+    decoded = json.loads(json.dumps(generated.to_dict()))
+    reconstructed = normalize_execution_intent(decoded)
+    assert decoded["execution_intent_id"] == generated_id
+    assert hash_execution_intent(generated) == hash_execution_intent(reconstructed)
+    first = append_execution_intent_trustlog(generated)
+    second = append_execution_intent_trustlog(reconstructed)
+    assert first["execution_intent_id"] == generated_id
+    assert second["execution_intent_id"] != generated_id
+    assert second["execution_intent"]["execution_intent_id"] != generated_id

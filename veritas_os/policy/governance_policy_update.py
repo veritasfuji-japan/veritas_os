@@ -10,7 +10,11 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 from uuid import uuid4
 
-from veritas_os.policy.bind_artifacts import BindReceipt, ExecutionIntent
+from veritas_os.policy.bind_artifacts import (
+    BindReceipt,
+    ExecutionIntent,
+    _new_native_bind_uuid,
+)
 from veritas_os.policy.bind_boundary_adapters import GovernancePolicyUpdateAdapter
 from veritas_os.policy.bind_core import execute_bind_adjudication
 from veritas_os.observability.tracing import add_span_event, set_span_attribute, trace_step
@@ -56,7 +60,7 @@ def update_governance_policy_with_bind_boundary(
     merged_approval_context.setdefault("governance_policy_update_approved", True)
 
     intent = ExecutionIntent(
-        execution_intent_id=execution_intent_id or uuid4().hex,
+        execution_intent_id=execution_intent_id or _new_native_bind_uuid(uuid4),
         decision_id=decision_id,
         request_id=request_id,
         policy_snapshot_id=policy_snapshot_id,
