@@ -27,6 +27,17 @@ from veritas_os.tests.test_native_bind_authorization_consumption import (
     api_risk_source as native_source_fixture,
 )
 
+from veritas_os.policy.rcec_consumption_record_v2 import (
+    RCECConsumptionRecordV2,
+    build_rcec_consumption_record_v2,
+)
+from veritas_os.policy.rcec_postgres_writer import _persist_rcec_consumption_record
+from veritas_os.policy.required_control_evidence_commitment import RequiredControlCommitmentBody
+from veritas_os.policy.live_adapter_bind_authorization_consumption_store import (
+    AuthorizationConsumptionStoreError,
+)
+from veritas_os.tests.test_rcec_consumption_record_v2 import fields as rcec_fields_fixture
+
 consumable = native_consumable_fixture
 issued = native_issued_fixture
 api_risk_source = native_source_fixture
@@ -254,5 +265,97 @@ async def test_native_v2_real_verification_and_postgres_race(consumable) -> None
         assert not winners[0].credential_material_accessed
         assert not winners[0].bind_invoked
         assert not winners[0].external_action_executed
+    finally:
+        await close_pool()
+
+
+rcec_fields = rcec_fields_fixture
+
+
+def _rcec_body(rcec_fields, token, **changes):
+    return RequiredControlCommitmentBody.model_validate({
+        **rcec_fields,
+        "authorization_id": "rcec-test-auth:" + token,
+        "idempotency_key": "rcec-test-idem:" + token,
+        **changes,
+    })
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("capability", ["AUTHORITATIVE_QUERY", "AUTHORITATIVE_EVIDENCE"])
+async def test_real_postgres_rcec_v2_atomic_row(rcec_fields, capability):
+    """One row contains both consumption lineage and the complete commitment."""
+    _require_real_postgresql()
+    body = _rcec_body(rcec_fields, uuid4().hex, capability_class=capability)
+    record = build_rcec_consumption_record_v2(body)
+    try:
+        pool = await get_pool()
+        assert await _persist_rcec_consumption_record(record, expected_historical_body=body) is True
+        assert await _persist_rcec_consumption_record(record, expected_historical_body=body) is False
+        async with pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT consumption_id, consumption_hash, authorization_id, authorization_hash, "
+                "idempotency_key, bind_context_hash, execution_intent_id, execution_intent_hash, "
+                "consumed_at, record FROM bind_authorization_consumptions WHERE authorization_id=%s",
+                (body.authorization_id,),
+            )
+            rows = await cur.fetchall()
+        assert len(rows) == 1
+        row = rows[0]
+        assert row[:8] == (
+            record.consumption_id, record.consumption_hash, body.authorization_id,
+            body.authorization_hash, body.idempotency_key, body.bind_context_hash,
+            body.execution_intent_id, body.execution_intent_hash,
+        )
+        from datetime import datetime
+
+        assert row[8] == datetime.fromisoformat(record.consumed_at)
+        assert RCECConsumptionRecordV2.model_validate(row[9]) == record
+        # An older v1 reader must fail closed, not reinterpret the v2 row.
+        with pytest.raises(AuthorizationConsumptionStoreError, match="LABAC_POSTGRES_CONSUMPTION_READ_FAILED"):
+            await PostgresAtomicAuthorizationConsumptionStore().get(body.authorization_id)
+    finally:
+        await close_pool()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared", ["authorization_id", "idempotency_key"])
+async def test_real_postgres_rcec_cross_version_uniqueness(rcec_fields, shared):
+    """The v1 and v2 namespaces still share BOTH existing uniqueness indexes."""
+    _require_real_postgresql()
+    token = uuid4().hex
+    body = _rcec_body(rcec_fields, token)
+    v2 = build_rcec_consumption_record_v2(body)
+    v1 = _record(
+        token + ":legacy",
+        authorization_id=body.authorization_id if shared == "authorization_id" else None,
+        idempotency_key=body.idempotency_key if shared == "idempotency_key" else None,
+    )
+    try:
+        await get_pool()
+        outcomes = await asyncio.gather(
+            PostgresAtomicAuthorizationConsumptionStore().consume_once(v1),
+            _persist_rcec_consumption_record(v2, expected_historical_body=body),
+        )
+        assert sorted(outcomes) == [False, True]
+        assert await _count_rows(**{shared: getattr(body, shared)}) == 1
+    finally:
+        await close_pool()
+
+
+@pytest.mark.asyncio
+async def test_real_postgres_rcec_invalid_history_writes_nothing(rcec_fields):
+    _require_real_postgresql()
+    body = _rcec_body(rcec_fields, uuid4().hex)
+    record = build_rcec_consumption_record_v2(body)
+    different = RequiredControlCommitmentBody.model_validate({
+        **body.model_dump(), "route_id": "different-route",
+    })
+    try:
+        await get_pool()
+        with pytest.raises(AuthorizationConsumptionStoreError, match="RCEC_V2_RECORD_INVALID"):
+            await _persist_rcec_consumption_record(record, expected_historical_body=different)
+        assert await _count_rows(authorization_id=body.authorization_id) == 0
+        assert await _count_rows(idempotency_key=body.idempotency_key) == 0
     finally:
         await close_pool()
