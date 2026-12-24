@@ -101,6 +101,13 @@ jobs:
       - name: Start independent sandbox HTTPS service
         run: |
           set -euo pipefail
+          # Keep the authorization-pinned HTTPS origin (implicit port 443).
+          # Never evict a process that already owns the port.
+          command sudo ss -ltnp 'sport = :443' > /tmp/veritas-reconciliation-profile/port-before.log
+          if ! sudo "$(which python)" -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 443)); s.close()'; then
+            echo "SANDBOX_LOOPBACK_PORT_UNAVAILABLE"
+            exit 1
+          fi
           # sudo implementations may ignore -E; pass only service inputs.
           sudo env \
             PYTHONPATH="$GITHUB_WORKSPACE" \
@@ -110,7 +117,8 @@ jobs:
             VERITAS_SANDBOX_LOOKUP_OUTAGE_FLAG="$VERITAS_SANDBOX_LOOKUP_OUTAGE_FLAG" \
             "$(which python)" \
             scripts/run_native_v2_sandbox_service.py \
-            --host 0.0.0.0 --port 443 \
+            --host 127.0.0.1 \
+            --port 443 \
             --cert /tmp/veritas-reconciliation-profile/server.crt \
             --key /tmp/veritas-reconciliation-profile/server.key \
             >/tmp/veritas-reconciliation-profile/service.log 2>&1 &
@@ -118,15 +126,27 @@ jobs:
 
           status=""
           for i in $(seq 1 30); do
-            status="$(curl --silent --show-error               --cacert "$VERITAS_SANDBOX_CA_FILE"               -H "Authorization: Bearer $VERITAS_SANDBOX_READER_TOKEN"               -o /tmp/veritas-reconciliation-profile/health.json               -w '%{http_code}'               'https://sandbox.example.invalid/v1/operations?idempotency_key=not-created'               || true)"
+            if ! kill -0 "$(cat /tmp/veritas-reconciliation-profile/service.pid)" 2>/dev/null; then
+              echo "SANDBOX_PROCESS_EXITED"
+              exit 1
+            fi
+            status="$(curl --silent --show-error --connect-timeout 1 --max-time 2 --noproxy '*' \
+              --cacert "$VERITAS_SANDBOX_CA_FILE" \
+              -H "Authorization: Bearer $VERITAS_SANDBOX_READER_TOKEN" \
+              -o /tmp/veritas-reconciliation-profile/health.json \
+              -w '%{http_code}' \
+              'https://sandbox.example.invalid/v1/operations?idempotency_key=not-created' \
+              || true)"
             if [ "$status" = "404" ]; then
               break
             fi
             sleep 0.5
           done
 
+          kill -0 "$(cat /tmp/veritas-reconciliation-profile/service.pid)"
           test "$status" = "404"
-          grep -q "SSE_NOT_FOUND_NOT_PROOF_OF_NO_EFFECT"             /tmp/veritas-reconciliation-profile/health.json
+          grep -q "SSE_NOT_FOUND_NOT_PROOF_OF_NO_EFFECT" \
+            /tmp/veritas-reconciliation-profile/health.json
 
       - name: Run verifier trust-boundary and focused gate matrix
         run: |
@@ -213,6 +233,7 @@ jobs:
             artifacts/reconciliation-capable-execution-profile/report.json
             artifacts/reconciliation-capable-execution-profile/evidence.json
             /tmp/veritas-reconciliation-profile/service.log
+            /tmp/veritas-reconciliation-profile/port-before.log
           if-no-files-found: warn
 
       - name: Stop controlled sandbox service
