@@ -677,6 +677,7 @@ async def test_real_postgres_rcec_server_restart(rcec_fields, monkeypatch, recor
         record_property("data_volume", volume)
         record_property("system_identifier", before[1])
         record_property("postmaster_started_before", before[0].isoformat())
+        record_property("loopback_port_before", str(port))
         record_property("fsync_full_page_writes", "on/on")
 
         # Only the disposable database receives migrations and synthetic writes.
@@ -740,13 +741,30 @@ async def test_real_postgres_rcec_server_restart(rcec_fields, monkeypatch, recor
 
                 docker("start", container_id)
                 assert docker("inspect", "--format", "{{.State.Running}}", container_id) == "true"
-                assert docker("port", container_id, "5432/tcp") == binding
+                # A dynamically published host port can change after stop/start.
+                # Re-discover only from this exact container, not an arbitrary DSN.
+                assert docker("inspect", "--format",
+                              '{{index .Config.Labels "io.veritas.rcec.restart"}}',
+                              container_id) == token
+                assert docker("inspect", "--format", "{{.Image}}", container_id) == image
                 assert json.loads(docker(
                     "inspect", "--format", "{{json .Mounts}}", container_id
                 )) == mounts
-                await ready(dsn)
-                after = await server_identity(dsn)
+                restarted_binding = docker("port", container_id, "5432/tcp")
+                assert re.fullmatch(r"127\.0\.0\.1:[0-9]{1,5}", restarted_binding)
+                restarted_port = int(restarted_binding.rsplit(":", 1)[1])
+                assert 1024 <= restarted_port <= 65535 and restarted_port != 5432
+                restarted_dsn = (
+                    f"postgresql://rcec_restart:rcec_test_only@127.0.0.1:"
+                    f"{restarted_port}/rcec_restart"
+                )
+                await ready(restarted_dsn)
+                after = await server_identity(restarted_dsn)
                 assert after[0] > before[0] and after[1:] == before[1:]
+                # Change the application's DSN only after the same cluster is proven.
+                # The outage pool has already been closed; the next read opens a new one.
+                patch.setenv("VERITAS_DATABASE_URL", restarted_dsn)
+                record_property("loopback_port_after", str(restarted_port))
                 record_property("postmaster_started_after", after[0].isoformat())
                 record_property("same_data_volume_and_system", "true")
 
