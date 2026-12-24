@@ -33,7 +33,7 @@ requests==2.34.2
 # Fixed GHSA-6q48-6c7w-9gw2 in the TLS trust bundle.
 certifi==2026.10.19
 # Fixed CVE-2026-45409 in IDNA URL handling.
-idna==3.15
+idna==3.22
 
 # --- Core: Numerical ---
 numpy==1.26.4
@@ -42,7 +42,10 @@ numpy==1.26.4
 scikit-learn==1.5.2
 # GHSA-jhr6-gm9c-rqjv: pip-audit reported fixed version.
 sentence-transformers==5.6.0
-transformers==5.10.0
+transformers==5.25.0
+# SEC-03/04: optional ML transport pair, pending resolver and audit.
+httpx2==2.18.1
+httpcore2==2.18.1
 
 # --- Optional [reports]: CLI / Dashboard / PDF Tools ---
 matplotlib==3.9.2

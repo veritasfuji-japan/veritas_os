@@ -34,7 +34,12 @@ def test_dependency_closure_manifest_and_pins_are_aligned() -> None:
 
     for source in (pyproject, requirements):
         assert "fastapi==0.137.2" in source
-        assert "transformers==5.10.0" in source
+        # Historical manifest retains its observed 5.10.0 environment.
+        # Current pin is a separate remediation candidate for GHSA-p9cj-vqc4-6qf6.
+        assert "transformers==5.25.0" in source
+        assert "httpx2==2.18.1" in source
+        assert "httpcore2==2.18.1" in source
+        assert "transformers==5.10.0" not in source
         assert "starlette==1.3.1" in source
         assert "sentence-transformers==5.6.0" in source
         assert "sentence-transformers==5.3.0" not in source
@@ -109,3 +114,17 @@ def test_bind_coverage_exporter_handles_fastapi_route_tree() -> None:
     assert "POST /v1/decide" in {
         f"{row['method']} {row['path']}" for row in evidence["routes"]
     }
+
+
+def test_idna_transport_candidate_pins_are_aligned() -> None:
+    """SEC-03/04: retain compatible explicit pins across dependency profiles."""
+    import tomllib
+
+    project = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["project"]
+    assert "idna==3.22" in project["dependencies"]
+    assert "httpx2==2.18.1" in project["optional-dependencies"]["ml"]
+    assert "httpcore2==2.18.1" in project["optional-dependencies"]["ml"]
+    for name in ("requirements.txt", "requirements-core.txt", "requirements-cpu.txt"):
+        pins = (ROOT / "veritas_os" / name).read_text(encoding="utf-8").splitlines()
+        assert [line for line in pins if line.startswith("idna==")] == ["idna==3.22"]
+    assert "idna==3.15" not in PYPROJECT.read_text(encoding="utf-8")
