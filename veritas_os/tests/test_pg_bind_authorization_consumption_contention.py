@@ -359,3 +359,203 @@ async def test_real_postgres_rcec_invalid_history_writes_nothing(rcec_fields):
         assert await _count_rows(idempotency_key=body.idempotency_key) == 0
     finally:
         await close_pool()
+
+
+# RCEC-05A: existing production storage primitives, synthetic historical
+# inputs, real PostgreSQL transactions. No authorization or dispatch is run.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("capability", ["AUTHORITATIVE_QUERY", "AUTHORITATIVE_EVIDENCE"])
+async def test_real_postgres_rcec_integrated_roundtrip(rcec_fields, capability):
+    """Read back the actual writer's committed row through a fresh pool."""
+    from veritas_os.policy.rcec_postgres_reader import _read_rcec_consumption_record
+
+    _require_real_postgresql()
+    body = _rcec_body(rcec_fields, uuid4().hex, capability_class=capability)
+    record = build_rcec_consumption_record_v2(body)
+    try:
+        assert await _persist_rcec_consumption_record(
+            record, expected_historical_body=body
+        ) is True
+        await close_pool()
+        # Pool replacement, not a PostgreSQL server restart or crash.
+        assert await _read_rcec_consumption_record(expected_historical_body=body) == record
+        assert await _persist_rcec_consumption_record(
+            record, expected_historical_body=body
+        ) is False
+        assert await _read_rcec_consumption_record(expected_historical_body=body) == record
+        assert await _count_rows(authorization_id=body.authorization_id) == 1
+        assert await _count_rows(idempotency_key=body.idempotency_key) == 1
+    finally:
+        await close_pool()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared", ["authorization_id", "idempotency_key"])
+async def test_real_postgres_rcec_integrated_v2_race(rcec_fields, shared):
+    """Two distinct v2 histories, sixteen attempts, one durable winner."""
+    from veritas_os.policy.rcec_postgres_reader import _read_rcec_consumption_record
+
+    _require_real_postgresql()
+    token = uuid4().hex
+    first = _rcec_body(rcec_fields, token + ":a")
+    second = _rcec_body(
+        rcec_fields, token + ":b", **{shared: getattr(first, shared)}
+    )
+    bodies = (first, second)
+    records = tuple(build_rcec_consumption_record_v2(body) for body in bodies)
+    assert records[0].consumption_id != records[1].consumption_id
+    gate = asyncio.Event()
+
+    async def attempt(index):
+        await gate.wait()
+        return await _persist_rcec_consumption_record(
+            records[index], expected_historical_body=bodies[index]
+        )
+
+    try:
+        await get_pool()
+        tasks = [asyncio.create_task(attempt(i % 2)) for i in range(16)]
+        gate.set()
+        outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+        assert all(type(value) is bool for value in outcomes), outcomes
+        assert outcomes.count(True) == 1 and outcomes.count(False) == 15
+        winner = outcomes.index(True) % 2
+        loser = 1 - winner
+        await close_pool()
+        assert await _read_rcec_consumption_record(
+            expected_historical_body=bodies[winner]
+        ) == records[winner]
+        with pytest.raises(AuthorizationConsumptionStoreError, match="RCEC_V2_READ_FAILED_OR_INVALID"):
+            await _read_rcec_consumption_record(expected_historical_body=bodies[loser])
+        assert await _count_rows(**{shared: getattr(first, shared)}) == 1
+        assert await _count_rows(authorization_id=bodies[winner].authorization_id) == 1
+        assert await _count_rows(idempotency_key=bodies[winner].idempotency_key) == 1
+    finally:
+        await close_pool()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["before_commit", "after_commit"])
+async def test_real_postgres_rcec_integrated_fault_boundary(rcec_fields, monkeypatch, phase):
+    """Actual DB rollback/commit; injected Python errors, not network ACK loss."""
+    from contextlib import asynccontextmanager
+
+    from veritas_os.policy.rcec_postgres_reader import _read_rcec_consumption_record
+    from veritas_os.storage import db
+
+    _require_real_postgresql()
+    body = _rcec_body(rcec_fields, uuid4().hex)
+    record = build_rcec_consumption_record_v2(body)
+    events = []
+    try:
+        real_pool = await get_pool()
+
+        class ObservedConnection:
+            def __init__(self, conn):
+                self.conn = conn
+
+            @property
+            def info(self):
+                return self.conn.info
+
+            async def execute(self, sql, params=None):
+                if sql.startswith("INSERT INTO bind_authorization_consumptions"):
+                    events.append("insert")
+                return await self.conn.execute(sql, params)
+
+            @asynccontextmanager
+            async def transaction(self):
+                async with self.conn.transaction():
+                    yield
+                    if phase == "before_commit":
+                        events.append("injected_before_commit")
+                        raise RuntimeError("synthetic failure inside real transaction")
+                events.append("real_transaction_exit")
+
+        class ObservedPool:
+            @asynccontextmanager
+            async def connection(self):
+                events.append("connection")
+                async with real_pool.connection() as conn:
+                    yield ObservedConnection(conn)
+                events.append("real_pool_exit")
+                if phase == "after_commit":
+                    events.append("injected_after_commit")
+                    raise RuntimeError("synthetic caller acknowledgement loss")
+
+        async def get_observed_pool():
+            return ObservedPool()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(db, "get_pool", get_observed_pool)
+            with pytest.raises(AuthorizationConsumptionStoreError) as caught:
+                await _persist_rcec_consumption_record(record, expected_historical_body=body)
+            assert str(caught.value) == "RCEC_V2_STORE_FAILED_OR_UNKNOWN"
+        assert events.count("insert") == 1 and events.count("connection") == 1
+        if phase == "before_commit":
+            assert events == ["connection", "insert", "injected_before_commit"]
+        else:
+            assert events == [
+                "connection", "insert", "real_transaction_exit",
+                "real_pool_exit", "injected_after_commit",
+            ]
+        # Read-only observation from a new pool. Never retry the unknown write.
+        await close_pool()
+        if phase == "before_commit":
+            assert await _count_rows(authorization_id=body.authorization_id) == 0
+            assert await _count_rows(idempotency_key=body.idempotency_key) == 0
+            with pytest.raises(AuthorizationConsumptionStoreError, match="RCEC_V2_READ_FAILED_OR_INVALID"):
+                await _read_rcec_consumption_record(expected_historical_body=body)
+        else:
+            assert await _count_rows(authorization_id=body.authorization_id) == 1
+            assert await _count_rows(idempotency_key=body.idempotency_key) == 1
+            assert await _read_rcec_consumption_record(expected_historical_body=body) == record
+    finally:
+        await close_pool()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mutation", ["column", "coordinated_rehash"])
+async def test_real_postgres_rcec_integrated_corruption_rejected(rcec_fields, mutation):
+    """Test-only mutation of our unique synthetic row; reader never repairs."""
+    from veritas_os.policy.rcec_postgres_reader import _read_rcec_consumption_record
+    from psycopg.types.json import Jsonb
+
+    _require_real_postgresql()
+    body = _rcec_body(rcec_fields, uuid4().hex)
+    record = build_rcec_consumption_record_v2(body)
+    try:
+        assert await _persist_rcec_consumption_record(
+            record, expected_historical_body=body
+        ) is True
+        assert await _read_rcec_consumption_record(expected_historical_body=body) == record
+        pool = await get_pool()
+        async with pool.connection() as conn:
+            if mutation == "column":
+                cur = await conn.execute(
+                    "UPDATE bind_authorization_consumptions SET bind_context_hash=%s "
+                    "WHERE consumption_id=%s AND authorization_id=%s RETURNING consumption_id",
+                    ("0" * 64, record.consumption_id, body.authorization_id),
+                )
+                assert await cur.fetchone() == (record.consumption_id,)
+            else:
+                altered_body = RequiredControlCommitmentBody.model_validate({
+                    **body.model_dump(), "route_id": "changed-route",
+                })
+                altered = build_rcec_consumption_record_v2(altered_body)
+                cur = await conn.execute(
+                    "UPDATE bind_authorization_consumptions SET consumption_id=%s, "
+                    "consumption_hash=%s, record=%s WHERE consumption_id=%s AND authorization_id=%s "
+                    "RETURNING consumption_id",
+                    (altered.consumption_id, altered.consumption_hash,
+                     Jsonb(altered.model_dump(mode="json")), record.consumption_id,
+                     body.authorization_id),
+                )
+                assert await cur.fetchone() == (altered.consumption_id,)
+        await close_pool()
+        with pytest.raises(AuthorizationConsumptionStoreError, match="RCEC_V2_READ_FAILED_OR_INVALID"):
+            await _read_rcec_consumption_record(expected_historical_body=body)
+        assert await _count_rows(authorization_id=body.authorization_id) == 1
+        assert await _count_rows(idempotency_key=body.idempotency_key) == 1
+    finally:
+        await close_pool()
