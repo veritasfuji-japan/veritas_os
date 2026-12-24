@@ -374,3 +374,76 @@ not sufficient to mark all 35 PRs fully semantically cleared. Retain those
 remaining qualification requirements and UNKNOWN exception status. BRI
 remains parked. GEAI-001 OPEN; CAGE baseline BLOCKED; no Measurement
 Admission, Joint Execution, production readiness or endorsement.
+
+## Prospective product-recovery status supplement — 2026-12-24 JST
+
+**Observational supplement / GEAI-001 OPEN / no retrospective approval.**
+Preserve the original 45-PR interval, tables, counts and December 22 observations
+above. The following later events update the product-recovery disposition only;
+they do not rewrite any historical check, exception status or evidence result.
+
+### Observed product integration
+
+Reference main: `7dbbecff7c137ef4c88636fc43def30d01f7d394`.
+Four subsequent product-repair PRs are recorded separately from the original
+45-PR interval. The table records returned GitHub merge objects and completed
+post-merge push workflow snapshots, not new attestations of archived bytes.
+
+| PR | Scope | Merge commit | Post-merge CI run | Push workflows (success/failure) |
+| --- | --- | --- | --- | --- |
+| [#2734](https://github.com/veritasfuji-japan/veritas_os/pull/2734) | Node dependencies and i18n | `2bb12bd9bb70c69b440a45b534d2ac0eb4a87837` | [51474661452](https://github.com/veritasfuji-japan/veritas_os/actions/runs/51474661452) | 34/4 |
+| [#2732](https://github.com/veritasfuji-japan/veritas_os/pull/2732) | RCEC listener/health preflight | `348cd1854ec4419bfab1559fd5ed0b03c8fe30b1` | [51482029372](https://github.com/veritasfuji-japan/veritas_os/actions/runs/51482029372) | 35/4 |
+| [#2731](https://github.com/veritasfuji-japan/veritas_os/pull/2731) | Python dependency security repair | `14a35e04608b1a0292937d775f9e9d4ad2e0e143` | [51492887713](https://github.com/veritasfuji-japan/veritas_os/actions/runs/51492887713) | 35/4 |
+| [#2729](https://github.com/veritasfuji-japan/veritas_os/pull/2729) | Local-generation Bind UUID redaction repair | `7dbbecff7c137ef4c88636fc43def30d01f7d394` | [51514528134](https://github.com/veritasfuji-japan/veritas_os/actions/runs/51514528134) | 35/4 |
+
+The maintainer's prospective Owner-Controlled Development Recovery v1.0
+decision permits bounded ordinary-product repairs under existing required
+checks and assurance boundaries; non-required failures require an individual
+risk disposition. This description records the operating decision, not an
+authenticated historical exception, signed admission policy, independent
+approval or new enforcement mechanism. It does not authorize retroactive
+approval, administrator bypass, broad CAGE exceptions or release publication.
+
+At the reference main, the returned branch summary still lists
+test (py3.11) and test (py3.12) as required checks (app ID 15368).
+Both succeeded in CI run 51514528134. Its dependency-audit failed on Pillow
+13.0.0 (GHSA-rr9w-vmjp-9cg9), as did the full/optional Python audit in
+Security Gates run 51514528132. CPU run 51514528165 completed 117 tests
+successfully before a dependency audit reported one vulnerability; the
+package was not identified in the inspected CPU log. Historical CAGE run
+51514528108 passed 12 tests and then failed artifact metadata lookup with
+HTTP 404. RCEC run 51514528064 succeeded (54 + 47 + 1 tests and the existing
+effect/reconciliation assertions). These are bounded observations, not proof
+of unrestricted product safety. The four failed workflow names remain
+visible. No historical failure is converted to PASS.
+
+The GHCR publication workflow was observed as disabled_manually. Keep the
+release decision separate; this document does not authorize re-enabling it.
+No new external publication, production readiness or complete dependency
+closure is established.
+
+### Updated disposition without closing the incident
+
+- #2729 is merged after a bounded RED/GREEN repair of locally generated Bind
+  identifiers; reconstructed and externally supplied identifier provenance
+  and physical WORM guarantees remain outside that repair. Do not treat the
+  entire earlier BRI investigation as closed.
+- #2727 was closed without merge at
+  `27d576a6a1aa9381f32c740089c6f4c383df0184`; the proposed independent
+  admission design remains a reference, not a deployed gate.
+- #2683 remains open and Draft; successor adoption remains
+  BLOCKED_PENDING_VERIFIED_DUAL_APPROVAL. No trust enrollment or activation.
+- #2724 and #2725 remain open and Draft, subject to separate review. No
+  historical-routing exemption or scope-policy promotion is granted here.
+- #2733 was closed without merge; the Dependabot comment states that the
+  dependencies are no longer updatable and the PR is no longer needed.
+
+The original 35 F exception authorizations remain UNKNOWN. The nine S rows
+remain skipped. The earlier private-archive readback is retained as a dated
+observation; no fresh archive readback is claimed by this supplement.
+Original 5A recovery, complete per-PR semantic/indirect impact assessment,
+historical effective protection and authenticated exception reconciliation
+remain unresolved. GEAI-001 remains OPEN. CAGE successor adoption, Measurement
+Admission and Joint Execution remain blocked/no-go. No release authorization,
+execution authority, independent attestation or historical waiver is created
+by this document or by its possible integration into main.
