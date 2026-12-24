@@ -1,6 +1,6 @@
 "use client";
 
-import { createContext, useContext, useEffect, useMemo, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { en } from "../locales/en";
 import { ja, type LocaleKey } from "../locales/ja";
 
@@ -23,13 +23,13 @@ const defaultI18nContext: I18nContextValue = {
 const I18nContext = createContext<I18nContextValue>(defaultI18nContext);
 
 export function I18nProvider({ children }: { children: React.ReactNode }): JSX.Element {
-  const [language, setLanguage] = useState<Language>("ja");
+  const [language, setLanguageState] = useState<Language>("ja");
 
   useEffect(() => {
     try {
       const storedLanguage = window.localStorage.getItem("veritas_language");
       if (storedLanguage === "ja" || storedLanguage === "en") {
-        setLanguage(storedLanguage);
+        setLanguageState(storedLanguage);
       }
     } catch {
       // localStorage unavailable (private browsing, quota exceeded, etc.)
@@ -37,19 +37,25 @@ export function I18nProvider({ children }: { children: React.ReactNode }): JSX.E
 
     const handleStorage = (e: StorageEvent) => {
       if (e.key === "veritas_language" && (e.newValue === "ja" || e.newValue === "en")) {
-        setLanguage(e.newValue);
+        setLanguageState(e.newValue);
       }
     };
     window.addEventListener("storage", handleStorage);
     return () => window.removeEventListener("storage", handleStorage);
   }, []);
 
-  useEffect(() => {
+  // Persist only explicit user selections. Initial restoration and
+  // storage-event synchronization must never overwrite stored preferences.
+  const setLanguage = useCallback((nextLanguage: Language) => {
+    setLanguageState(nextLanguage);
     try {
-      window.localStorage.setItem("veritas_language", language);
+      window.localStorage.setItem("veritas_language", nextLanguage);
     } catch {
       // localStorage unavailable
     }
+  }, []);
+
+  useEffect(() => {
     document.documentElement.lang = language;
   }, [language]);
 
@@ -60,7 +66,7 @@ export function I18nProvider({ children }: { children: React.ReactNode }): JSX.E
       t: (ja: string, en: string) => (language === "ja" ? ja : en),
       tk: (key: LocaleKey) => (language === "ja" ? ja[key] : en[key]),
     }),
-    [language],
+    [language, setLanguage],
   );
 
   return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>;

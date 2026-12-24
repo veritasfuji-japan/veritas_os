@@ -98,10 +98,19 @@ async def test_sandbox_startup_failure_closes_pool_without_serving(sandbox_pool,
     pool.close.assert_awaited_once()
 
 
-def test_decision_e2e_startup_keeps_pinned_origin_and_loopback():
+@pytest.mark.parametrize("workflow_name,artifact_step,temp_dir", [
+    ("reproducible-decision-to-effect-e2e.yml",
+     "Upload Decision-to-Effect proof artifacts", "/tmp/veritas-decision-e2e"),
+    ("reproducible-reconciliation-capable-execution-profile.yml",
+     "Upload reconciliation-capable profile proof artifacts",
+     "/tmp/veritas-reconciliation-profile"),
+])
+def test_sandbox_startup_keeps_pinned_origin_and_loopback(
+    workflow_name, artifact_step, temp_dir,
+):
     root = Path(__file__).resolve().parents[2]
     workflow = yaml.load(
-        (root / ".github/workflows/reproducible-decision-to-effect-e2e.yml").read_text(),
+        (root / ".github/workflows" / workflow_name).read_text(),
         Loader=yaml.BaseLoader,
     )
     job = next(iter(workflow["jobs"].values()))
@@ -116,5 +125,6 @@ def test_decision_e2e_startup_keeps_pinned_origin_and_loopback():
     assert command.index("SANDBOX_LOOPBACK_PORT_UNAVAILABLE") < command.index("scripts/run_native_v2_sandbox_service.py")
     assert command.index("SANDBOX_PROCESS_EXITED") < command.index("status=\"$(curl")
     assert "--connect-timeout 1 --max-time 2" in command
-    upload = next(s for s in job["steps"] if s.get("name") == "Upload Decision-to-Effect proof artifacts")
-    assert "/tmp/veritas-decision-e2e/port-before.log" in upload["with"]["path"]
+    upload = next(s for s in job["steps"] if s.get("name") == artifact_step)
+    assert f"{temp_dir}/port-before.log" in upload["with"]["path"]
+    assert "--host 0.0.0.0" not in command
