@@ -559,3 +559,240 @@ async def test_real_postgres_rcec_integrated_corruption_rejected(rcec_fields, mu
         assert await _count_rows(idempotency_key=body.idempotency_key) == 1
     finally:
         await close_pool()
+
+
+# RCEC-05B: a separate, disposable PostgreSQL instance, never the existing
+# service container. The dedicated CI lane already runs this test module.
+@pytest.mark.asyncio
+async def test_real_postgres_rcec_server_restart(rcec_fields, monkeypatch, record_property):
+    """Actual graceful server stop/start, same volume, fresh pool, no effect."""
+    import json
+    import re
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from psycopg import AsyncConnection, OperationalError
+    from veritas_os.policy.rcec_postgres_reader import _read_rcec_consumption_record
+
+    # This destructive infrastructure operation is NOT a generic PG test.
+    # A local or unrelated CI invocation may not stop/start any container.
+    if os.getenv("GITHUB_WORKFLOW") != "Bind Authorization Consumption PostgreSQL":
+        pytest.skip("dedicated disposable PostgreSQL restart CI lane only")
+    assert os.getenv("GITHUB_ACTIONS") == "true"
+    assert os.getenv("GITHUB_JOB") == "consumption-contention"
+    assert os.getenv("RUNNER_ENVIRONMENT") == "github-hosted"
+    assert os.getenv("VERITAS_DATABASE_URL") == (
+        "postgresql+psycopg://veritas:veritas_test@localhost:5432/veritas_test"
+    )
+    root = Path(__file__).resolve().parents[2]
+    assert (root / "alembic.ini").is_file()
+    assert subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=root, text=True
+    ).strip() == os.environ["GITHUB_SHA"]
+
+    def docker(*args, timeout=30):
+        return subprocess.run(
+            ["docker", "--host", "unix:///var/run/docker.sock", *args],
+            check=True, capture_output=True, text=True, timeout=timeout,
+        ).stdout.strip()
+
+    async def ready(dsn):
+        # Bounded retries of a readiness query only; never retry a write.
+        for _ in range(40):
+            try:
+                conn = await AsyncConnection.connect(dsn, connect_timeout=2, autocommit=True)
+                async with conn:
+                    cur = await conn.execute("SELECT 1")
+                    if await cur.fetchone() == (1,):
+                        return
+            except OperationalError:
+                pass
+            await asyncio.sleep(0.5)
+        raise AssertionError("isolated PostgreSQL readiness failed")
+
+    async def server_identity(dsn):
+        conn = await AsyncConnection.connect(dsn, connect_timeout=2, autocommit=True)
+        async with conn:
+            cur = await conn.execute(
+                "SELECT pg_postmaster_start_time(), system_identifier::text, "
+                "current_database(), pg_is_in_recovery(), "
+                "current_setting('fsync'), current_setting('full_page_writes'), "
+                "current_setting('data_directory') FROM pg_control_system()"
+            )
+            identity = await cur.fetchone()
+        assert identity is not None
+        assert identity[2:] == (
+            "rcec_restart", False, "on", "on", "/var/lib/postgresql/data",
+        )
+        return identity
+
+    async def raw_digest(authorization_id):
+        pool = await get_pool()
+        async with pool.connection() as conn:
+            cursor = await conn.execute(
+                "SELECT record::text FROM bind_authorization_consumptions "
+                "WHERE authorization_id=%s", (authorization_id,),
+            )
+            rows = await cursor.fetchall()
+        assert len(rows) == 1 and type(rows[0][0]) is str
+        return hashlib.sha256(rows[0][0].encode("utf-8")).hexdigest()
+
+    token = uuid4().hex
+    name = "veritas-rcec-restart-" + token
+    label = "io.veritas.rcec.restart"
+    # Use the already provisioned CI image; no external image pull.
+    image = docker("image", "inspect", "--format", "{{.Id}}", "postgres:16")
+    assert re.fullmatch(r"sha256:[0-9a-f]{64}", image)
+    container_id = None
+    await close_pool()
+    try:
+        created = docker(
+            "create", "--pull=never", "--name", name, "--label", label + "=" + token,
+            "--publish", "127.0.0.1::5432", "--env", "POSTGRES_USER=rcec_restart",
+            "--env", "POSTGRES_PASSWORD=rcec_test_only", "--env", "POSTGRES_DB=rcec_restart",
+            image,
+        )
+        assert re.fullmatch(r"[0-9a-f]{64}", created)
+        container_id = created
+        assert docker("inspect", "--format", '{{index .Config.Labels "io.veritas.rcec.restart"}}',
+                      container_id) == token
+        assert docker("inspect", "--format", "{{.Image}}", container_id) == image
+        mounts = json.loads(docker("inspect", "--format", "{{json .Mounts}}", container_id))
+        data_mounts = [mount for mount in mounts if mount["Destination"] == "/var/lib/postgresql/data"]
+        assert len(data_mounts) == 1 and data_mounts[0]["Type"] == "volume"
+        volume = data_mounts[0]["Name"]
+        assert volume
+        docker("start", container_id)
+        binding = docker("port", container_id, "5432/tcp")
+        assert re.fullmatch(r"127\.0\.0\.1:[0-9]{1,5}", binding)
+        port = int(binding.rsplit(":", 1)[1])
+        assert 1024 <= port <= 65535 and port != 5432
+        dsn = f"postgresql://rcec_restart:rcec_test_only@127.0.0.1:{port}/rcec_restart"
+        await ready(dsn)
+        before = await server_identity(dsn)
+        record_property("source_sha", os.environ["GITHUB_SHA"])
+        record_property("image_id", image)
+        record_property("container_id", container_id)
+        record_property("data_volume", volume)
+        record_property("system_identifier", before[1])
+        record_property("postmaster_started_before", before[0].isoformat())
+        record_property("loopback_port_before", str(port))
+        record_property("fsync_full_page_writes", "on/on")
+
+        # Only the disposable database receives migrations and synthetic writes.
+        with monkeypatch.context() as patch:
+            patch.setenv("VERITAS_DATABASE_URL", dsn)
+            patch.setenv("VERITAS_DB_POOL_MIN_SIZE", "1")
+            patch.setenv("VERITAS_DB_POOL_MAX_SIZE", "2")
+            patch.setenv("VERITAS_DB_CONNECT_TIMEOUT", "2")
+            patch.setenv("VERITAS_DB_STATEMENT_TIMEOUT_MS", "5000")
+            try:
+                subprocess.run(
+                    [sys.executable, "-m", "alembic", "upgrade", "head"],
+                    cwd=root, check=True, timeout=120,
+                )
+                bodies = [
+                    _rcec_body(rcec_fields, token + ":" + capability,
+                               capability_class=capability)
+                    for capability in ("AUTHORITATIVE_QUERY", "AUTHORITATIVE_EVIDENCE")
+                ]
+                records = [build_rcec_consumption_record_v2(body) for body in bodies]
+                digests = []
+                for body, record in zip(bodies, records, strict=True):
+                    assert await _persist_rcec_consumption_record(
+                        record, expected_historical_body=body
+                    ) is True
+                    assert await _read_rcec_consumption_record(expected_historical_body=body) == record
+                    digests.append(await raw_digest(body.authorization_id))
+                await close_pool()
+
+                # Docker stop/start is an actual graceful PostgreSQL server
+                # restart, not an API or connection pool replacement.
+                docker("stop", "--time", "10", container_id, timeout=30)
+                assert docker("inspect", "--format", "{{.State.Running}}", container_id) == "false"
+                assert docker("inspect", "--format", "{{.State.ExitCode}}", container_id) == "0"
+                record_property("container_stopped", "true")
+                record_property("graceful_exit_code", "0")
+                with pytest.raises(OperationalError):
+                    await AsyncConnection.connect(dsn, connect_timeout=2)
+                with pytest.raises(AuthorizationConsumptionStoreError,
+                                   match="^RCEC_V2_READ_FAILED_OR_INVALID$"):
+                    await asyncio.wait_for(
+                        _read_rcec_consumption_record(expected_historical_body=bodies[0]),
+                        timeout=45,
+                    )
+                await close_pool()
+                record_property("offline_read_refused", "true")
+
+                # One new history attempted while the server is stopped.
+                # Never retry this unknown write, even after recovery.
+                offline = _rcec_body(rcec_fields, token + ":offline")
+                offline_record = build_rcec_consumption_record_v2(offline)
+                with pytest.raises(AuthorizationConsumptionStoreError,
+                                   match="^RCEC_V2_STORE_FAILED_OR_UNKNOWN$"):
+                    await asyncio.wait_for(
+                        _persist_rcec_consumption_record(
+                            offline_record, expected_historical_body=offline
+                        ), timeout=45,
+                    )
+                await close_pool()
+                record_property("offline_write_refused", "true")
+
+                docker("start", container_id)
+                assert docker("inspect", "--format", "{{.State.Running}}", container_id) == "true"
+                # A dynamically published host port can change after stop/start.
+                # Re-discover only from this exact container, not an arbitrary DSN.
+                assert docker("inspect", "--format",
+                              '{{index .Config.Labels "io.veritas.rcec.restart"}}',
+                              container_id) == token
+                assert docker("inspect", "--format", "{{.Image}}", container_id) == image
+                assert json.loads(docker(
+                    "inspect", "--format", "{{json .Mounts}}", container_id
+                )) == mounts
+                restarted_binding = docker("port", container_id, "5432/tcp")
+                assert re.fullmatch(r"127\.0\.0\.1:[0-9]{1,5}", restarted_binding)
+                restarted_port = int(restarted_binding.rsplit(":", 1)[1])
+                assert 1024 <= restarted_port <= 65535 and restarted_port != 5432
+                restarted_dsn = (
+                    f"postgresql://rcec_restart:rcec_test_only@127.0.0.1:"
+                    f"{restarted_port}/rcec_restart"
+                )
+                await ready(restarted_dsn)
+                after = await server_identity(restarted_dsn)
+                assert after[0] > before[0] and after[1:] == before[1:]
+                # Change the application's DSN only after the same cluster is proven.
+                # The outage pool has already been closed; the next read opens a new one.
+                patch.setenv("VERITAS_DATABASE_URL", restarted_dsn)
+                record_property("loopback_port_after", str(restarted_port))
+                record_property("postmaster_started_after", after[0].isoformat())
+                record_property("same_data_volume_and_system", "true")
+
+                for body, record, digest in zip(bodies, records, digests, strict=True):
+                    assert await _read_rcec_consumption_record(expected_historical_body=body) == record
+                    assert await raw_digest(body.authorization_id) == digest
+                    # This is a negative replay control for a KNOWN committed
+                    # history, not a retry of the unknown offline attempt.
+                    assert await _persist_rcec_consumption_record(
+                        record, expected_historical_body=body
+                    ) is False
+                    assert await _count_rows(authorization_id=body.authorization_id) == 1
+                    assert await _count_rows(idempotency_key=body.idempotency_key) == 1
+                    assert await raw_digest(body.authorization_id) == digest
+                    record_property(body.capability_class + "_consumption_hash", record.consumption_hash)
+                    record_property(body.capability_class + "_raw_json_sha256", digest)
+                    record_property(body.capability_class + "_replay_refused", "true")
+                assert await _count_rows(authorization_id=offline.authorization_id) == 0
+                assert await _count_rows(idempotency_key=offline.idempotency_key) == 0
+                with pytest.raises(AuthorizationConsumptionStoreError,
+                                   match="^RCEC_V2_READ_FAILED_OR_INVALID$"):
+                    await _read_rcec_consumption_record(expected_historical_body=offline)
+                record_property("offline_attempt_rows", "0")
+                record_property("offline_attempt_retried", "false")
+                record_property("execution_authority", "false")
+            finally:
+                await close_pool()
+    finally:
+        if container_id is not None:
+            # Only the container created above and its anonymous volume.
+            docker("rm", "--force", "--volumes", container_id)
