@@ -796,3 +796,214 @@ async def test_real_postgres_rcec_server_restart(rcec_fields, monkeypatch, recor
         if container_id is not None:
             # Only the container created above and its anonymous volume.
             docker("rm", "--force", "--volumes", container_id)
+
+
+# RCEC-05C: actual TCP response loss on a test-owned loopback relay. No
+# production transport, server setting, writer or reader is modified.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("capability", ["AUTHORITATIVE_QUERY", "AUTHORITATIVE_EVIDENCE"])
+async def test_real_postgres_rcec_tcp_commit_response_loss(
+    rcec_fields, monkeypatch, record_property, capability,
+):
+    """Observe real server CommandComplete(COMMIT), drop it, close client TCP."""
+    import struct
+    import subprocess
+    from pathlib import Path
+
+    from psycopg import AsyncConnection
+    from veritas_os.policy.rcec_postgres_reader import _read_rcec_consumption_record
+
+    if os.getenv("GITHUB_WORKFLOW") != "Bind Authorization Consumption PostgreSQL":
+        pytest.skip("dedicated PostgreSQL TCP fault CI lane only")
+    assert os.getenv("GITHUB_ACTIONS") == "true"
+    assert os.getenv("GITHUB_JOB") == "consumption-contention"
+    assert os.getenv("RUNNER_ENVIRONMENT") == "github-hosted"
+    assert os.getenv("VERITAS_DATABASE_URL") == (
+        "postgresql+psycopg://veritas:veritas_test@localhost:5432/veritas_test"
+    )
+    root = Path(__file__).resolve().parents[2]
+    assert subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=root, text=True
+    ).strip() == os.environ["GITHUB_SHA"]
+
+    # Only the ephemeral CI service and a loopback-only test relay. Disable
+    # encryption on these test connections so protocol framing is observable.
+    # This is not a change to VERITAS production TLS policy.
+    direct_dsn = (
+        "postgresql://veritas:veritas_test@127.0.0.1:5432/veritas_test"
+        "?sslmode=disable&gssencmode=disable"
+    )
+    token = uuid4().hex
+    control = _rcec_body(rcec_fields, token + ":control", capability_class=capability)
+    target = _rcec_body(rcec_fields, token + ":loss", capability_class=capability)
+    control_record = build_rcec_consumption_record_v2(control)
+    target_record = build_rcec_consumption_record_v2(target)
+    events = []
+    relay_errors = []
+    handlers = set()
+    armed = False
+    dropped = asyncio.Event()
+
+    async def forward_client(source, destination):
+        while data := await source.read(65536):
+            destination.write(data)
+            await destination.drain()
+
+    async def forward_server(source, destination):
+        # PostgreSQL backend protocol v3 messages have a type byte and
+        # length (including the four length bytes). Do not log payloads.
+        while True:
+            header = await source.readexactly(5)
+            length = struct.unpack("!I", header[1:])[0]
+            if not 4 <= length <= 16 * 1024 * 1024:
+                raise AssertionError("unexpected backend frame length")
+            payload = await source.readexactly(length - 4)
+            if header[:1] == b"C":
+                if payload == b"INSERT 0 1\x00":
+                    events.append("insert_complete")
+                elif payload == b"COMMIT\x00":
+                    if armed:
+                        # The server has completed COMMIT. Never forward
+                        # this frame or subsequent ReadyForQuery. Abort the
+                        # real client socket before returning from the relay.
+                        events.append("commit_complete_withheld")
+                        destination.transport.abort()
+                        dropped.set()
+                        return
+                    events.append("commit_complete_forwarded")
+            destination.write(header + payload)
+            await destination.drain()
+
+    async def handle(client_reader, client_writer):
+        task = asyncio.current_task()
+        handlers.add(task)
+        upstream_writer = None
+        pumps = []
+        try:
+            upstream_reader, upstream_writer = await asyncio.open_connection(
+                "127.0.0.1", 5432
+            )
+            pumps = [
+                asyncio.create_task(forward_client(client_reader, upstream_writer)),
+                asyncio.create_task(forward_server(upstream_reader, client_writer)),
+            ]
+            done, _ = await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
+            for finished in done:
+                try:
+                    finished.result()
+                except (asyncio.IncompleteReadError, ConnectionError):
+                    # Ordinary socket closure, including the deliberate cut.
+                    pass
+                except Exception as exc:
+                    relay_errors.append(type(exc).__name__)
+        except Exception as exc:
+            relay_errors.append(type(exc).__name__)
+        finally:
+            for pump in pumps:
+                pump.cancel()
+            if pumps:
+                await asyncio.gather(*pumps, return_exceptions=True)
+            client_writer.close()
+            if upstream_writer is not None:
+                upstream_writer.close()
+            for writer in (client_writer, upstream_writer):
+                if writer is not None:
+                    try:
+                        await asyncio.wait_for(writer.wait_closed(), timeout=2)
+                    except (ConnectionError, TimeoutError):
+                        pass
+            handlers.discard(task)
+
+    async def observe_direct(body):
+        # Independent connection bypasses the fault relay, read-only SQL.
+        conn = await AsyncConnection.connect(direct_dsn, connect_timeout=2, autocommit=True)
+        async with conn:
+            cursor = await conn.execute(
+                "SELECT consumption_id, consumption_hash FROM bind_authorization_consumptions "
+                "WHERE authorization_id=%s OR idempotency_key=%s",
+                (body.authorization_id, body.idempotency_key),
+            )
+            return await cursor.fetchall()
+
+    await close_pool()
+    relay = await asyncio.start_server(handle, "127.0.0.1", 0)
+    try:
+        assert relay.sockets is not None and len(relay.sockets) == 1
+        host, port = relay.sockets[0].getsockname()
+        assert host == "127.0.0.1" and port != 5432
+        relay_dsn = (
+            f"postgresql://veritas:veritas_test@127.0.0.1:{port}/veritas_test"
+            "?sslmode=disable&gssencmode=disable"
+        )
+        assert await observe_direct(control) == []
+        assert await observe_direct(target) == []
+        with monkeypatch.context() as patch:
+            patch.setenv("VERITAS_DATABASE_URL", relay_dsn)
+            patch.setenv("VERITAS_DB_POOL_MIN_SIZE", "1")
+            patch.setenv("VERITAS_DB_POOL_MAX_SIZE", "1")
+            patch.setenv("VERITAS_DB_CONNECT_TIMEOUT", "2")
+            patch.setenv("VERITAS_DB_STATEMENT_TIMEOUT_MS", "5000")
+            try:
+                await get_pool()
+                # Positive transport control: the exact same relay can
+                # forward a normal COMMIT and the actual writer returns True.
+                assert await asyncio.wait_for(
+                    _persist_rcec_consumption_record(
+                        control_record, expected_historical_body=control
+                    ), timeout=20,
+                ) is True
+                assert events == ["insert_complete", "commit_complete_forwarded"]
+                assert await observe_direct(control) == [
+                    (control_record.consumption_id, control_record.consumption_hash)
+                ]
+                events.clear()
+                armed = True
+                # Exactly one invocation of the real writer. The actual
+                # socket fails; no mock driver exception or synthetic return.
+                with pytest.raises(AuthorizationConsumptionStoreError,
+                                   match="^RCEC_V2_STORE_FAILED_OR_UNKNOWN$"):
+                    await asyncio.wait_for(
+                        _persist_rcec_consumption_record(
+                            target_record, expected_historical_body=target
+                        ), timeout=20,
+                    )
+                assert dropped.is_set()
+                assert events == ["insert_complete", "commit_complete_withheld"]
+                # Observe the committed row through a separate real TCP path.
+                assert await observe_direct(target) == [
+                    (target_record.consumption_id, target_record.consumption_hash)
+                ]
+            finally:
+                await close_pool()
+    finally:
+        relay.close()
+        await relay.wait_closed()
+        # Close only our own loopback relay connections.
+        pending = list(handlers)
+        for handler in pending:
+            handler.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    assert not relay_errors, relay_errors
+    assert events == ["insert_complete", "commit_complete_withheld"]
+    # Read back via the original service DSN after the relay is gone.
+    # Never invoke the writer again for the unknown target history.
+    try:
+        assert await _read_rcec_consumption_record(expected_historical_body=target) == target_record
+        assert await _count_rows(authorization_id=target.authorization_id) == 1
+        assert await _count_rows(idempotency_key=target.idempotency_key) == 1
+        assert await _read_rcec_consumption_record(expected_historical_body=control) == control_record
+        record_property("source_sha", os.environ["GITHUB_SHA"])
+        record_property("capability_class", capability)
+        record_property("positive_control_commit_forwarded", "true")
+        record_property("server_insert_complete_count", "1")
+        record_property("server_commit_complete_withheld_count", "1")
+        record_property("client_tcp_aborted", "true")
+        record_property("writer_result", "RCEC_V2_STORE_FAILED_OR_UNKNOWN")
+        record_property("independent_committed_rows", "1")
+        record_property("readback_consumption_hash", target_record.consumption_hash)
+        record_property("unknown_write_retried", "false")
+        record_property("execution_authority", "false")
+    finally:
+        await close_pool()
