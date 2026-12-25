@@ -121,3 +121,68 @@ Do not enroll a live route until the entire applicable enforcement chain is impl
 ## 10. Explicit non-claims
 
 Measurement is not authorization; authorization is not execution; verified capability is not authority, human approval, effect or retry permission. RCEC does not prove external truth, global bypass resistance, independently operated trust roots, exact-once external delivery, availability, or production readiness. No implementation, test result, independent partner approval or execution admission is claimed. The initial guarantee is confined to a declared, verified execution profile under its stated trust assumptions.
+
+
+## 11. RCEC-06A — proposed pre-effect revalidation contract
+
+Review baseline: [8f432f2bbe020e0d66e7b7dfd87904a0e9d7e628](https://github.com/veritasfuji-japan/veritas_os/commit/8f432f2bbe020e0d66e7b7dfd87904a0e9d7e628), following #2740. **DESIGN ONLY / HOLD / NO ENROLLMENT.** This section refines sections 7–9; it does not supersede their trust assumptions or promote the historical implementation to an active runtime guarantee.
+
+### 11.1 Existing seams and remaining gaps
+
+At the pinned baseline:
+
+- [Required-control preparation](https://github.com/veritasfuji-japan/veritas_os/blob/8f432f2bbe020e0d66e7b7dfd87904a0e9d7e628/veritas_os/policy/required_control_preconsumption.py) selects a pinned required profile and runs native current checks plus the capability gate. It accepts an already verified capability proof and produces non-authorizing prepared evidence. The rehearsal entrypoint still unconditionally raises RCEC_ATOMIC_PERSISTENCE_NOT_AVAILABLE.
+- [Native authorization verification](https://github.com/veritasfuji-japan/veritas_os/blob/8f432f2bbe020e0d66e7b7dfd87904a0e9d7e628/veritas_os/policy/native_bind_authorization.py) reconstructs signed issuance at the issuance verification clock. [Native current checks](https://github.com/veritasfuji-japan/veritas_os/blob/8f432f2bbe020e0d66e7b7dfd87904a0e9d7e628/veritas_os/policy/native_bind_authorization_consumption.py) separately check the authorization interval, fresh risk timestamps, exact native binding and approval status; the helper derives current governance by replacing the clock in supplied governance inputs. This is not a deployment-owned current-input loader.
+- [Native governance verification](https://github.com/veritasfuji-japan/veritas_os/blob/8f432f2bbe020e0d66e7b7dfd87904a0e9d7e628/veritas_os/policy/live_adapter_bind_authorization_governance.py) calls the authority signature/revocation and human receipt signature/context validators. The visible governance input contract does not expose a separate current human-approval revocation checker; do not infer an independent withdrawal service from signature or expiry validation. Current withdrawal/status policy and its source are a review prerequisite where required.
+- [Capability verification](https://github.com/veritasfuji-japan/veritas_os/blob/8f432f2bbe020e0d66e7b7dfd87904a0e9d7e628/veritas_os/governance/reconciliation_capability_evidence.py) separates raw evidence verification and process-local proof sealing from current seal validation. Merely validating a previously sealed proof does not invoke the verifier again. Its proof hash binds verified_at; equality with the consumption-time proof hash is not the freshness criterion.
+- [RCEC writer](https://github.com/veritasfuji-japan/veritas_os/blob/8f432f2bbe020e0d66e7b7dfd87904a0e9d7e628/veritas_os/policy/rcec_postgres_writer.py) and [reader](https://github.com/veritasfuji-japan/veritas_os/blob/8f432f2bbe020e0d66e7b7dfd87904a0e9d7e628/veritas_os/policy/rcec_postgres_reader.py) remain disconnected storage primitives. The reader compares a row against an independently expected historical body, not a current authorization or native proof. #2738–#2740 exercise bounded storage behavior with synthetic history; they do not establish native custody, a current-input loader, or a runtime no-retry guarantee.
+- [Existing Sandbox pre-effect path](https://github.com/veritasfuji-japan/veritas_os/blob/8f432f2bbe020e0d66e7b7dfd87904a0e9d7e628/veritas_os/policy/sandbox_pre_effect.py) reconstructs v1 consumption, creates an ownership claim, and then rechecks current governance using trusted clock samples, a current-input loader, and a conservative time horizon. This is a useful reference for clock discipline, not a v2 enforcement path. Do not change its ordering or claim it has enrolled RCEC.
+
+### 11.2 Required inputs, separate time domains and trust
+
+An enrolled route is prohibited until deployment-owned custody and loaders are implemented and independently reviewed. Expected historical body MUST originate outside the presented DB row and request; reconstruct it from independently retained, verified issuance and consumption-time inputs with their original verification clocks and authenticated custody. If history is not reconstructible, refuse. A signed issuance artifact alone does not contain all consumption-time RCEC fields. Neither a copied record nor a hash supplied together with that record is independent history.
+
+The current-input boundary MUST independently load: route/operation identity; profile and independently held current digest/epoch pins; current policy/trust roots and authority revocation state; current human approval artifacts/status and withdrawal source where applicable; fresh native risk and source inputs; exact target and credential-scope identifiers (not credential material); raw admissible capability evidence and deployment-owned verifier; trusted clock with uncertainty and monotonic readings. Missing, ambiguous, stale, failed or unknown source status is refusal. No request-selected verifier, policy, clock, credential, boolean success flag or optional fallback. Separate historical reconstruction inputs from present-day trust and governance inputs; do not replace the historical timestamp with the current one or reuse stale status as current.
+
+Maintain three distinct time domains: issuance verification time, historical evidence verification/consumption times, and fresh pre-effect verification time. Check canonical aware UTC, ordered history, authorization/profile/evidence validity and trusted clock monotonicity. For initial implementation, define an explicitly bounded clock uncertainty and recheck horizon with independent samples; prove the window remains valid across the check, including I/O and verifier delay. Reuse existing sandbox time discipline only after reviewing its applicability; a sampled clock does not eliminate cross-system races.
+
+### 11.3 Non-authorizing validation sequence
+
+1. Confirm deployment enrollment, independently selected policy/profile pins and trusted historical reconstruction prerequisites. Verify signed native issuance at its historical clock. Read strict v2 durable history using the existing reader; reject missing, legacy, altered, swapped, ambiguous or unavailable record. Never repair, upgrade, consume or reconstruct ownership from readback.
+2. Load current context from the trusted boundary, not the historical row. Verify native authorization window and issuer trust under the separately established current policy, then fresh source/context, authority signature and current revocation, current human approval/required withdrawal status, and risk through existing native validators. Require both fresh risk timestamps at the current sample, consistent approval requirement, and the exact signed action/intent/bind context. Do not assume the old issuance governance object is a current snapshot.
+3. Select the current required profile with independent epoch and pin; compare its canonical identity, route, effect boundary, policy digest, required flag, endpoint, configuration, credential reference/scope, authorization/intent/idempotency and capability identities with verified history. No coordinated profile/pin substitution or silent epoch/target/evidence upgrade. Current revocation/denial is never waived by history.
+4. Reacquire the same admissible raw capability artifact, validate its canonical shape, call the configured verifier again to generate a new process-local proof at the fresh clock, and apply the required-capability validator under current trust policy and exact target/configuration. Require identity, digest, class, verifier/policy/trust anchors and validity continuity. Reject old sealed proof as sole input and serialized proof as authority. Require fresh proof time to match the check sample. Historical proof hash remains unchanged; a new proof hash may differ, and must not replace the historical value. Verifier rejection, absence or exception fails closed.
+5. Distinguish stable lineage from time-dependent observations. Stable policy, authorization, action, target, context and capability anchors MUST match. Current runtime risk, authority/human verification proof and runtime result digests are separate observations and may change with time. A changed digest alone is neither proof of unsafe semantic drift nor permission to continue. Require current native checks and independently defined risk/approval semantics to pass, and reject semantic drift affecting the approved action, scope, policy, required controls or approval. Until the semantic comparison contract is reviewed, ambiguous differences fail closed; never implement unconditional acceptance of changed digests or blanket equality of timestamp-bearing hashes as the final solution.
+6. Capture a non-authorizing observation that binds historical consumption ID/hash and commitment hash to fresh verification time, current proof and governance/risk digests, current stable context, clock bounds and source/policy identities. Exact observation schema is a subsequent review gate. No secret material, executable permit, reusable seal, ownership, credential access, write, dispatch or retry grant. Successful rehearsal MUST terminate at an explicit hold. Current checks must be repeated at the actual effect boundary in later stages; do not use the observation as a cached pass.
+
+Contain all failures without exposing provider/driver exceptions or raw sensitive artifacts. Preserve consumed state; no automatic retry or compensating deletion. An unknown write acknowledgement never grants ownership even when historical readback succeeds. Do not add a live runtime caller in 06A or 06B.
+
+### 11.4 Delivery split and acceptance
+
+| Stage | Scope | Acceptance boundary |
+| --- | --- | --- |
+| 06A | This source-grounded design, input/trust separation and negative matrix | Specification only; no new behavior |
+| 06B | Isolated comparison/rehearsal over verified historical and current inputs | Strict model/lineage comparison, genuine verifier invocation and explicit unconditional hold; tests must separate genuine seams from fixtures |
+| 06C | Reviewed custody/current-loader and bounded time-window rehearsal | Independent provenance of inputs, actual native validators, refusal on unavailable/rollback/changed status, fresh observations; no ownership/credential/dispatch |
+| 06D | Integration readiness review and source-bound route inventory | Resolve applicable 03E reachability, direct SQL/legacy reader and all-effect entrypoint coverage; no live enrollment; final effect checks and permit/outcome integration remain 07–08 |
+
+Minimum matrix (proposed, not executed by 06A):
+
+| ID | Stimulus | Required observation |
+| --- | --- | --- |
+| 06-P01/P02 | Both authoritative capability classes, same verified history, new valid verification | New time-bound observation only; historical hash unchanged; explicit hold |
+| 06-N01 | Missing/legacy/malformed/swapped v2 row or non-independent expected history | Refuse, no write/ownership |
+| 06-N02 | Missing profile, optional downgrade, independently pinned epoch/profile/policy drift | Refuse |
+| 06-N03 | Intent/route/effect boundary/target/configuration/credential scope mismatch | Refuse |
+| 06-N04 | Expired/not-yet-valid authorization, evidence, profile or approval; clock rollback or overrun | Refuse |
+| 06-N05 | Revoked authority, unavailable revocation status or current trust mismatch | Refuse |
+| 06-N06 | Required human approval missing, invalid, context mismatch, withdrawn or current withdrawal status unavailable where required | Refuse |
+| 06-N07 | Risk stale, denied, altered approval requirement or unclassified semantic drift | Refuse |
+| 06-N08 | Only historical seal, serialized proof, absent raw evidence, verifier rejected/failed/unavailable | Refuse |
+| 06-N09 | Replaced raw evidence, different capability, verifier or verifier policy/trust anchors | Refuse |
+| 06-N10 | DB/loader/clock/verifier exception, timeout or cancellation | Stop; no ownership, credential or effect; no retry |
+| 06-N11 | Known consumed or unknown acknowledgement replay; fabricated observation as permit | No new authority or retry |
+| 06-N12 | Change after successful rehearsal, before the eventual last controlled boundary | Future effect-boundary check must refuse; not established by rehearsal |
+| 06-N13 | Legacy/direct alternate route or SQL path bypass attempt | Future route proof; no enrollment until addressed |
+
+Require exact-source unit/integration evidence, negative controls, native and BCBR regression, and measured zero write/ownership/credential/dispatch counters where applicable; do not replace independent operational validation with mock results. The 06A proposal makes no new safety or availability claim. RCEC-03E, 07–10, dependency audit failures, historical CAGE evidence and independent review remain open.
