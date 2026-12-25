@@ -838,6 +838,22 @@ async def test_real_postgres_rcec_tcp_commit_response_loss(
     target = _rcec_body(rcec_fields, token + ":loss", capability_class=capability)
     control_record = build_rcec_consumption_record_v2(control)
     target_record = build_rcec_consumption_record_v2(target)
+    # Prepare the synthetic custody pin before the write/ACK-loss experiment.
+    from veritas_os.tests.test_rcec_historical_custody import fixture_bundle
+    from veritas_os.policy.rcec_historical_readback import (
+        RCECHistoricalCustodyBytes, RCECHistoricalReadbackHold,
+        rehearse_rcec_historical_readback,
+    )
+
+    _, _, custody_raw, custody_objects, custody_pin = fixture_bundle(
+        target.model_dump(), capability,
+        target.current_human_approval_proof_digest is not None,
+    )
+
+    async def load_custody(expected):
+        assert expected == custody_pin
+        return RCECHistoricalCustodyBytes(custody_raw, custody_objects)
+
     events = []
     relay_errors = []
     handlers = set()
@@ -991,6 +1007,10 @@ async def test_real_postgres_rcec_tcp_commit_response_loss(
     # Never invoke the writer again for the unknown target history.
     try:
         assert await _read_rcec_consumption_record(expected_historical_body=target) == target_record
+        with pytest.raises(RCECHistoricalReadbackHold, match="^RCEC_HISTORY_MATCH_HOLD$") as custody_hold:
+            await rehearse_rcec_historical_readback(pin=custody_pin, load_history=load_custody)
+        assert custody_hold.value.observation.consumption_hash == target_record.consumption_hash
+        record_property("pinned_custody_readback_result", "RCEC_HISTORY_MATCH_HOLD")
         assert await _count_rows(authorization_id=target.authorization_id) == 1
         assert await _count_rows(idempotency_key=target.idempotency_key) == 1
         assert await _read_rcec_consumption_record(expected_historical_body=control) == control_record
@@ -1005,5 +1025,145 @@ async def test_real_postgres_rcec_tcp_commit_response_loss(
         record_property("readback_consumption_hash", target_record.consumption_hash)
         record_property("unknown_write_retried", "false")
         record_property("execution_authority", "false")
+    finally:
+        await close_pool()
+
+
+# RCEC-06C2C: real PostgreSQL, synthetic custody key and opaque fixture bytes.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", [
+    "query", "evidence", "no_approval", "missing", "deleted",
+    "legacy", "column_mismatch", "coordinated_rehash", "invalid_custody",
+    "closed_pool",
+])
+async def test_real_postgres_rcec_pinned_history_readback(rcec_fields, monkeypatch, case):
+    """The actual strict reader receives only verified signed-body history."""
+    from contextlib import asynccontextmanager
+    from psycopg.types.json import Jsonb
+
+    from veritas_os.policy.rcec_historical_readback import (
+        RCECHistoricalCustodyBytes, RCECHistoricalReadbackError,
+        RCECHistoricalReadbackHold, rehearse_rcec_historical_readback,
+    )
+    from veritas_os.storage import db
+    from veritas_os.tests.test_rcec_historical_custody import fixture_bundle
+
+    _require_real_postgresql()
+    token = uuid4().hex
+    fields = _rcec_body(rcec_fields, token).model_dump()
+    _, payload, raw, objects, pin = fixture_bundle(
+        fields, "AUTHORITATIVE_EVIDENCE" if case == "evidence" else "AUTHORITATIVE_QUERY",
+        case != "no_approval",
+    )
+    body = RequiredControlCommitmentBody.model_validate(payload["historical_body"])
+    record = build_rcec_consumption_record_v2(body)
+    events = []
+
+    async def load(expected):
+        assert expected == pin
+        events.append("source")
+        return RCECHistoricalCustodyBytes(b"invalid" if case == "invalid_custody" else raw, objects)
+
+    async def snapshot():
+        pool = await get_pool()
+        async with pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT consumption_id, consumption_hash, authorization_id, authorization_hash, "
+                "idempotency_key, bind_context_hash, execution_intent_id, execution_intent_hash, "
+                "consumed_at, record::text, xmin::text FROM bind_authorization_consumptions "
+                "WHERE authorization_id=%s OR idempotency_key=%s ORDER BY consumption_id",
+                (body.authorization_id, body.idempotency_key),
+            )
+            return await cur.fetchall()
+
+    try:
+        real_pool = await get_pool()
+        if case == "legacy":
+            legacy = _record(token, authorization_id=body.authorization_id, idempotency_key=body.idempotency_key)
+            assert await PostgresAtomicAuthorizationConsumptionStore().consume_once(legacy) is True
+        elif case != "missing":
+            assert await _persist_rcec_consumption_record(record, expected_historical_body=body) is True
+
+        if case in {"deleted", "column_mismatch", "coordinated_rehash"}:
+            async with real_pool.connection() as conn:
+                if case == "deleted":
+                    cursor = await conn.execute(
+                        "DELETE FROM bind_authorization_consumptions WHERE authorization_id=%s "
+                        "AND consumption_id=%s RETURNING consumption_id",
+                        (body.authorization_id, record.consumption_id),
+                    )
+                    expected_id = record.consumption_id
+                elif case == "column_mismatch":
+                    cursor = await conn.execute(
+                        "UPDATE bind_authorization_consumptions SET bind_context_hash=%s "
+                        "WHERE authorization_id=%s AND consumption_id=%s RETURNING consumption_id",
+                        ("0" * 64, body.authorization_id, record.consumption_id),
+                    )
+                    expected_id = record.consumption_id
+                else:
+                    changed = RequiredControlCommitmentBody.model_validate({
+                        **body.model_dump(), "route_id": "substituted-route",
+                    })
+                    altered = build_rcec_consumption_record_v2(changed)
+                    cursor = await conn.execute(
+                        "UPDATE bind_authorization_consumptions SET consumption_id=%s, "
+                        "consumption_hash=%s, record=%s WHERE authorization_id=%s AND consumption_id=%s "
+                        "RETURNING consumption_id",
+                        (altered.consumption_id, altered.consumption_hash,
+                         Jsonb(altered.model_dump(mode="json")), body.authorization_id, record.consumption_id),
+                    )
+                    expected_id = altered.consumption_id
+                assert await cursor.fetchone() == (expected_id,)
+
+        before = await snapshot()
+        assert len(before) == (0 if case in {"missing", "deleted"} else 1)
+
+        class ObservedConnection:
+            def __init__(self, conn):
+                self.conn = conn
+
+            async def execute(self, sql, params):
+                events.append("select")
+                assert sql.startswith("SELECT ") and "record::text" in sql
+                assert params == (body.authorization_id,)
+                return await self.conn.execute(sql, params)
+
+        class ObservedPool:
+            @asynccontextmanager
+            async def connection(self):
+                events.append("connection")
+                async with real_pool.connection() as conn:
+                    yield ObservedConnection(conn)
+
+        async def observed_pool():
+            events.append("pool")
+            return ObservedPool()
+
+        # A closed actual driver pool, not a PostgreSQL server outage.
+        if case == "closed_pool":
+            await close_pool()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(db, "get_pool", observed_pool)
+            if case in {"query", "evidence", "no_approval"}:
+                with pytest.raises(RCECHistoricalReadbackHold, match="^RCEC_HISTORY_MATCH_HOLD$") as caught:
+                    await rehearse_rcec_historical_readback(pin=pin, load_history=load)
+                assert caught.value.observation.consumption_hash == record.consumption_hash
+                assert caught.value.observation.envelope_sha256 == pin.envelope_sha256
+            else:
+                reason = "CUSTODY_INVALID" if case == "invalid_custody" else "READ_FAILED_OR_INVALID"
+                with pytest.raises(RCECHistoricalReadbackError, match=f"^RCEC_HISTORY_{reason}$") as caught:
+                    await rehearse_rcec_historical_readback(pin=pin, load_history=load)
+                assert type(caught.value) is RCECHistoricalReadbackError
+
+        if case == "invalid_custody":
+            assert events == ["source"]
+        elif case == "closed_pool":
+            assert events == ["source", "pool", "connection"]
+        else:
+            assert events == ["source", "pool", "connection", "select"]
+        # Compare complete indexed fields, JSON text and row version. No repair,
+        # retry, extra row or observed update of the target during the rehearsal.
+        assert await snapshot() == before
     finally:
         await close_pool()
