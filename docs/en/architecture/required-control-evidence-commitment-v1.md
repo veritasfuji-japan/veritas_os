@@ -376,3 +376,54 @@ The register covers all 15 base roles and both conditional approval roles. It do
 | D3 historical native reconstruction readiness | HISTORICAL_RECONSTRUCTION_UNRESOLVED |
 
 Do not treat D3A documentation merge as D3 completion. 06C3 design/isolated checks may proceed independently with D3 recorded as blocked; 06C4 integration/readiness, route enrollment and joint execution remain HOLD. No source contact, external publication of private artifacts, key provisioning, live capture, database change or effect is authorized by this register.
+
+
+## 16. RCEC-06C3A — mandatory current governance verification contract
+
+Baseline: [1b3694776469108cd7db8978ae440d266a9a7965](https://github.com/veritasfuji-japan/veritas_os/commit/1b3694776469108cd7db8978ae440d266a9a7965), after #2753. **DESIGN ONLY / HOLD / NO ENROLLMENT.** Section 15 D3B remains HISTORICAL_RECONSTRUCTION_UNRESOLVED. Isolated current checks do not repair missing historical evidence; no 06C4 readiness or joint execution is established.
+
+### 16.1 Inspected native boundaries
+
+| Native seam | Reuse and restriction |
+| --- | --- |
+| `native_bind_authorization.verify_native_bind_authorization` | Reconstruct exact signed authorization under pinned issuance-time source/governance/trust. A current status cannot replace historical verification inputs. |
+| `native_bind_authorization_consumption._recheck_native_consumption_inputs` | Revalidates authorization window, independently expected source and risk, exact context, contract, gate and approval requirement. Replaces verification_now on supplied governance object. Does not acquire a separate current object, revalidate current issuer trust or check withdrawal. |
+| `native_issuer_trust_anchor.require_pinned_issuer_trust`, `issuer_key_fingerprints` | Concrete production-level Ed25519 native-v2 issuer verifier, signer/verifier policies and detached snapshot. Covers issuer, not authorizer, authority issuer or approver trust; digest is not a live status. |
+| `keycloak_current_issuer_epoch.require_current_issuer_epoch`, `current_issuer_epoch_fence` | Existing opt-in path permits root=None and conditionally checks nonempty key set. RCEC must not inherit either downgrade; its proposed profile requires a nonempty keyed root, authenticated history and independent current checkpoint/head. Read-only observation is not the fence; the original DB session probe cannot guarantee provider-side freshness. |
+| `native_issuer_trust_epoch_store.revalidate_recovery_trust_root` | Read-only authenticated history observation with exact root/anchor/checkpoint; returns integrity/status only, not the complete current epoch or a fence. Do not reinterpret VERIFIED as active or adapt this recovery result into permission. |
+| `authority_evidence.AuthorityRevocationChecker`, `_revocation_failure` | Native result checks source allowlist, age, status and hash shape. Require a separately authenticated operation-specific fresh response before adapting it to this existing checker. No bare checked/revoked result or source_hash alone. |
+| `human_approval_receipt.verify_human_approval_receipt_artifact_to_proof` | Signed receipt hash, structured signature, policy, scope, action and time. This does not observe current withdrawal. Mandatory approval needs an additional receipt-specific authenticated status source. |
+| `required_control_clock.observe_rcec_clock_window` | Supplied clock transcript arithmetic only. Require trusted acquisition, complete windows, independent time and non-resettable operation budget before integration. |
+| `required_control_pre_effect.rehearse_required_control_pre_effect` | Existing unconditional HOLD, separate current capability verification; historical/current governance still shared. No modification to this gate until reviewed integration. |
+
+### 16.2 Separate operation and trust domains
+
+A future deployment-owned current-input loader receives only independently verified operation identity (deployment, authorization ID/hash, execution-intent ID/hash, bind-context hash, idempotency key, route/profile/policy epoch, signed subject/artifact identities), fresh challenge/request ID and acquisition clock. Never allow request data, DB readback or the historical archive to select current trust roots, keys, policy or status provider.
+
+Historical issuance source/governance/trust, historical consumption capture and current source/governance/trust are separate typed snapshots, with no shared mutable policy object or fallback between them. Reject missing, ambiguous or unreviewed schemas. A separate native current check must preserve all signature, signer, scope, intent, context, contract, gate, risk and approval rules. The initial supported profile refuses changed issuer trust digest, root, key set or epoch relative to independently expected historical authorization issuance and deployment current pins; rotation migration, multi-epoch acceptance and root recovery are separate reviewed policies, not implicit reauthorization. Profile policy_epoch is never an issuer epoch. Current authorizer, authority and approval signer/verifier trust must be independently pinned and reverified too; issuer trust alone is insufficient. Separate historical and current acquisition is not established by object inequality alone.
+
+### 16.3 Proposed isolated current status statement contracts
+
+Define separate domain-separated closed versioned canonical schemas for current authority revocation and human approval withdrawal (not the D2A historical format). A reviewed provider-specific contract must bind its independently configured source identity/version, source policy digest, key fingerprint/purpose, active epoch, raw authenticated material digest, unique challenge/request ID, deployment, authorization ID/hash, intent ID/hash, bind-context hash, idempotency key, subject ID, signed artifact digest, phase CURRENT_PRE_EFFECT, acquisition/as-of instant, observed_at, valid_from/valid_until and exact status/reason. No generic signed PASS. Require explicit status NOT_REVOKED or NOT_WITHDRAWN respectively; reject revoked, withdrawn, unknown, unavailable, missing, malformed, ambiguous, future, stale or unsupported status, irrespective of valid signature. Preserve original signed encoding; canonical UTC for time ordering. Source signature and challenge do not prove truthful source state; independent source enrollment and retention/anti-replay policy remain prerequisites.
+
+For current authority, the independently validated response must bind the exact native authority evidence ID and artifact bytes. A narrowly scoped adapter may return the native AuthorityRevocationVerificationResult only for the exact expected subject and acquisition time, with checked=true and revoked=false derived from authenticated status, source identity/version/hash/reason tied to verified source material. Never replay historical response as current; wrong query, repeated out-of-contract use, unknown clock or adapter exception refuses. Do not bypass native signature, role, scope or revocation freshness checks.
+
+For mandatory current approval, require original signed receipt identity/hash and its exact independently reverified current scope/context/policy, plus receipt-specific NOT_WITHDRAWN status. For NOT_REQUIRED, derive requirement from independently verified current contract and risk, require consistency with historical authorization and reject any unexpected receipt/status. A missing receipt is not evidence of NOT_REQUIRED. A withdrawal response cannot be replaced by current issuer key validity, contract PASS or signature verification. No implicit conversion of external measurement evidence (including RGC) into either status domain.
+
+### 16.4 Time and fence limits
+
+At most one reviewed current acquisition segment, bounded by the existing 06C1 arithmetic policy and the original operation budget. Independently authenticated status must be observed no later than acquisition (no future timestamp), within configured maximum age including the conservative completion upper bound, and its validity interval must cover the conservative current lower/upper bounds. No automatic TTL extension, backdating or reset of the budget. Exact expiry refuses. Fresh risk reviewed_at and recorded_at equal the actual current sample. If a source contract cannot cover the uncertainty interval, refuse rather than relax the bound. All current status proofs, trust checkpoints and native validity windows must be included in the later full timing roster.
+
+A challenge-bound signed status and a matching active epoch are observations only. They do not fence remote revocation/withdrawal after the check. No claim of atomic current validity at dispatch. Later last-boundary enforcement requires explicit provider/DB fencing semantics and failure-order review; loss of original session, concurrent status changes, timeout/cancellation or unknown result cannot authorize retry. No DB writer, credential resolution, ownership, permit or effect in the isolated 06C3 stages.
+
+### 16.5 Delivery gates
+
+| Gate | Work and minimum negative controls |
+| --- | --- |
+| 06C3A | This design and source review; no runtime change. |
+| 06C3B | Isolated mandatory keyed issuer trust/epoch/checkpoint comparison using existing primitives; independently expected root, exact epoch, nonempty key set and trust digest, active state; wrong/missing root, empty keys, revoked, old or rotated epoch, wrong history pin, unapproved trust, mutation and unavailable observation refuse. Supplied history/pins remain explicit prerequisites. |
+| 06C3C | Isolated current authority-status signed fixture verifier; exact source/subject/operation/challenge/material, expiry and horizon; signature substitution, replay, stale/future/unknown/revoked and role swaps refuse. No actual provider enrollment. |
+| 06C3D | Isolated current approval-withdrawal signed fixture verifier; receipt-specific mandatory status and explicit NOT_REQUIRED branch, missing/unknown/withdrawn, mismatched receipt/context and unexpected approval refuse. Native signature/contract/risk checks are not replaced. |
+| 06C3E | Separate native current-input rehearsal under reviewed fixture trust/source contracts; current authorizer/authority/approval trust and native recheck, no historical/current fallback, exact binding, status and clock handling. Always HOLD; no live path. |
+
+Gate ordering may be refined by review. All fixtures explicitly labeled; no external source contact, deployment credentials, signer provisioning or production activation. Genuine current-source contracts and independent administration require separate approval. D3B is blocked independently; 06C4 and live/joint gates remain HOLD even if all isolated 06C3 fixture tests pass.
