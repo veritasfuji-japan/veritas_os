@@ -351,3 +351,113 @@ def test_rcec_inventory_never_exempts_mixed_or_unknown_paths(path):
     assert result["legacy_live_gate_satisfied"] is None
     assert result["phase5e_review_ready"] is False
     assert result["execution_authority"] is False
+
+
+def test_rcec_issuer_requires_reviewed_content_not_path_alone():
+    path = route._RCEC_ISSUER_PATH
+    assert not route.is_product_path(path)
+    assert route.classify([path])["historical_review_required"] is True
+    assert route.classify([path], reviewed_rcec_issuer=1)["historical_review_required"] is True
+    result = route.classify([path], reviewed_rcec_issuer=True)
+    assert result["scope"] == "PRODUCT_ONLY"
+    assert result["legacy_live_gate_satisfied"] is None
+    assert result["phase5e_review_ready"] is False
+    assert result["execution_authority"] is False
+    assert result["scope_is_not_legacy_verification"] is True
+
+
+@pytest.mark.parametrize("path", [
+    "scripts/validation/unknown.py",
+    "scripts/validation/rcec_current_issuer.py.bak",
+    "scripts/validation/rcec_current_issuer_v2.py",
+    "scripts/validation/issuer_checkpoint_custody.py",
+    "scripts/validation/issuer_checkpoint_head.py",
+    "scripts/governance/route_cage_historical_review.py",
+    "tests/governance/test_cage_historical_review_scope.py",
+    "artifacts/cage/phase5e-review-manifest.json",
+    route.LEGACY,
+    "requirements.txt",
+])
+def test_reviewed_issuer_does_not_exempt_mixed_paths(path):
+    result = route.classify([route._RCEC_ISSUER_PATH, path], reviewed_rcec_issuer=True)
+    assert result["scope"] == "HISTORICAL_REVIEW_REQUIRED"
+    assert result["non_product_paths"] == [path]
+    assert result["legacy_live_gate_satisfied"] is None
+    assert result["phase5e_review_ready"] is False
+    assert result["execution_authority"] is False
+
+
+@pytest.mark.parametrize("event_kind", ["pr", "push"])
+@pytest.mark.parametrize("fault", [
+    "none", "changed_issuer", "changed_dependency", "missing_dependency",
+    "symlink", "deleted_issuer", "mixed_policy", "mixed_unknown",
+])
+def test_rcec_issuer_real_git_content_bound_scope(
+    source_bound_repo, tmp_path, monkeypatch, event_kind, fault,
+):
+    # Synthetic fixture blobs test the real Git comparison. The hard-coded
+    # reviewed production blob identities remain unchanged in production.
+    git, _ = source_bound_repo
+    issuer = route._RCEC_ISSUER_PATH
+    dependencies = [p for p in route._RCEC_ISSUER_REVIEWED_BLOBS if p != issuer]
+    reviewed = {}
+    for name in [issuer, *dependencies]:
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("reviewed fixture: " + name)
+        reviewed[name] = git("hash-object", name)
+    monkeypatch.setattr(route, "_RCEC_ISSUER_REVIEWED_BLOBS", reviewed)
+    # Pre-existing ETR dependencies; issuer new except deletion control.
+    if fault != "deleted_issuer":
+        (tmp_path / issuer).unlink()
+    git("add", ".")
+    git("commit", "-qm", "ETR dependency baseline")
+    base = git("rev-parse", "HEAD")
+    if event_kind == "pr":
+        git("checkout", "-qb", "candidate")
+    path = tmp_path / issuer
+    if fault == "deleted_issuer":
+        path.unlink()
+    elif fault == "symlink":
+        path.symlink_to("issuer_checkpoint_head.py")
+    else:
+        path.write_text("reviewed fixture: " + issuer)
+    if fault == "changed_issuer":
+        path.write_text("unreviewed")
+    elif fault == "changed_dependency":
+        (tmp_path / dependencies[0]).write_text("unreviewed")
+    elif fault == "missing_dependency":
+        (tmp_path / dependencies[0]).unlink()
+    elif fault in ("mixed_policy", "mixed_unknown"):
+        other = tmp_path / (
+            "scripts/governance/route_cage_historical_review.py"
+            if fault == "mixed_policy" else "scripts/validation/unknown.py"
+        )
+        other.parent.mkdir(parents=True, exist_ok=True)
+        other.write_text("unreviewed")
+    git("add", ".")
+    git("commit", "-qm", "issuer candidate")
+    head = git("rev-parse", "HEAD")
+    if event_kind == "pr":
+        git("checkout", "-q", "main")
+        git("merge", "--no-ff", "-qm", "synthetic merge", "candidate")
+        event = {"pull_request": {"head": {"sha": head}, "base": {"sha": base}}}
+    else:
+        event = {"before": base, "after": head}
+    source = git("rev-parse", "HEAD")
+    result = route.evaluate(event, source)
+    assert result["historical_review_required"] is (fault != "none")
+    assert result["rcec_issuer_reviewed_blob_match"] is (
+        fault in ("none", "mixed_policy", "mixed_unknown")
+    )
+    assert result["legacy_live_gate_satisfied"] is None
+    assert result["phase5e_review_ready"] is False
+    assert result["execution_authority"] is False
+
+
+def test_rcec_issuer_reviewed_blob_roster_exact():
+    assert route._RCEC_ISSUER_REVIEWED_BLOBS == {
+        "scripts/validation/rcec_current_issuer.py": "164cbcbef53063ed208536f0273a7a604575d778",
+        "scripts/validation/issuer_checkpoint_custody.py": "1840bf6b6d6f68ed700c797173e53f9d56ff056c",
+        "scripts/validation/issuer_checkpoint_head.py": "69d88ce75ea5f25127c3009212256e72ff6652a0",
+    }

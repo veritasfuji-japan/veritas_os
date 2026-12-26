@@ -46,6 +46,16 @@ PRODUCT_EXACT = frozenset({
     "docs/en/validation/bind-coverage-evidence.latest.json",
     "docs/en/validation/bind-coverage-evidence.latest.md",
 })
+# One reviewed RCEC-06C3B offline rehearsal revision (#2755). Unlike
+# PRODUCT_EXACT, this exception is content-bound and never path-only.
+# The two ETR script dependencies must also remain at the reviewed blobs.
+_RCEC_ISSUER_PATH = "scripts/validation/rcec_current_issuer.py"
+_RCEC_ISSUER_REVIEWED_BLOBS = {
+    _RCEC_ISSUER_PATH: "164cbcbef53063ed208536f0273a7a604575d778",
+    "scripts/validation/issuer_checkpoint_custody.py": "1840bf6b6d6f68ed700c797173e53f9d56ff056c",
+    "scripts/validation/issuer_checkpoint_head.py": "69d88ce75ea5f25127c3009212256e72ff6652a0",
+}
+
 PRODUCT_PREFIXES = (
     "veritas_os/api/", "veritas_os/core/", "veritas_os/policy/",
     "veritas_os/memory/", "veritas_os/tests/",
@@ -98,9 +108,13 @@ def is_product_path(path):
     return path in PRODUCT_EXACT or any(path.startswith(prefix) for prefix in PRODUCT_PREFIXES)
 
 
-def classify(paths):
+def classify(paths, *, reviewed_rcec_issuer=False):
     paths = sorted(set(paths))
-    outside = [path for path in paths if not is_product_path(path)]
+    outside = [
+        path for path in paths
+        if not is_product_path(path)
+        and not (path == _RCEC_ISSUER_PATH and reviewed_rcec_issuer is True)
+    ]
     required = not paths or bool(outside)
     return {
         "scope": "HISTORICAL_REVIEW_REQUIRED" if required else "PRODUCT_ONLY",
@@ -119,6 +133,15 @@ def changed_paths(base, head):
     # No API pagination or GitHub paths filter (300-file truncation).
     raw = git("diff", "--name-only", "--no-renames", "-z", base, head, "--")
     return [item.decode("utf-8", errors="strict") for item in raw.split(b"\0") if item]
+
+
+def _reviewed_rcec_issuer_at(ref):
+    """Exact regular-file Git blob identities, never working-tree contents."""
+    for path, blob in _RCEC_ISSUER_REVIEWED_BLOBS.items():
+        expected = f"100644 blob {blob}\t{path}".encode("ascii") + b"\x00"
+        if git("ls-tree", "-z", ref, "--", path) != expected:
+            return False
+    return True
 
 
 def evaluate(event, source):
@@ -140,7 +163,14 @@ def evaluate(event, source):
         head, base = event["after"], event["before"]
         require(head == source and base != "0" * 40, "push source or prior commit unavailable")
         paths = changed_paths(base, head)
-    return {**classify(paths), "source_sha": source, "base_sha": base, "head_sha": head,
+    reviewed_rcec_issuer = (
+        _RCEC_ISSUER_PATH in paths
+        and _reviewed_rcec_issuer_at(head)
+        and _reviewed_rcec_issuer_at(source)
+    )
+    return {**classify(paths, reviewed_rcec_issuer=reviewed_rcec_issuer),
+            "source_sha": source, "base_sha": base, "head_sha": head,
+            "rcec_issuer_reviewed_blob_match": reviewed_rcec_issuer,
             "format_version": "veritas-cage-historical-review-scope/v1"}
 
 
