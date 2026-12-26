@@ -82,6 +82,11 @@ def test_health_pr_is_product_only_without_claiming_legacy_success():
     "veritas_os/core/CAGE.py",
     "veritas_os/tests/test_Cage_runtime.py",
     "requirements.txt",
+    "veritas_os/requirements.txt",
+    "veritas_os/requirements-core.txt",
+    "veritas_os/requirements-ci.txt",
+    "veritas_os/requirements-cpu.txt",
+    ".github/workflows/docker-security-pr.yml",
     "pyproject.toml",
     "Dockerfile",
     ".github/workflows/unknown.yml",
@@ -197,6 +202,12 @@ def source_bound_repo(tmp_path, monkeypatch):
     ("veritas_os/api/routes_system.py", False),
     ("artifacts/cage/phase5e-baseline-transition-v1.json", True),
     ("requirements.txt", True),
+    ("veritas_os/requirements.txt", True),
+    ("veritas_os/requirements-core.txt", True),
+    ("veritas_os/requirements-ci.txt", True),
+    ("veritas_os/requirements-cpu.txt", True),
+    (".github/workflows/docker-security-pr.yml", True),
+    ("pyproject.toml", True),
 ])
 def test_real_merge_graph_routes_product_and_review_changes(source_bound_repo, tmp_path, changed_path, required):
     git, base = source_bound_repo
