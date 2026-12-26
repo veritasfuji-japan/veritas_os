@@ -351,3 +351,272 @@ def test_rcec_inventory_never_exempts_mixed_or_unknown_paths(path):
     assert result["legacy_live_gate_satisfied"] is None
     assert result["phase5e_review_ready"] is False
     assert result["execution_authority"] is False
+
+
+def test_rcec_workflow_path_only_never_exempts():
+    assert route.classify([route.RCEC_WORKFLOW])["historical_review_required"] is True
+
+
+@pytest.mark.parametrize("event_kind", ["push", "pull_request"])
+@pytest.mark.parametrize("case,required", [
+    ("exact_addition", False),
+    ("wrong_blob", True),
+    ("executable", True),
+    ("symlink", True),
+    ("modify", True),
+    ("delete", True),
+    ("similar_path", True),
+    ("mixed_cage", True),
+    ("mixed_router", True),
+    ("mixed_unknown", True),
+])
+def test_workflow_scope_requires_exact_new_regular_blob(
+    source_bound_repo, tmp_path, monkeypatch, event_kind, case, required,
+):
+    git, base = source_bound_repo
+    # Test-only pin for a local inert fixture; production constant is separate.
+    content = "name: reviewed fixture\n"
+    blob = hashlib.sha1(
+        b"blob " + str(len(content.encode())).encode() + b"\x00" + content.encode()
+    ).hexdigest()
+    monkeypatch.setattr(route, "RCEC_WORKFLOW_BLOB", blob)
+    target = tmp_path / route.RCEC_WORKFLOW
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if case in {"modify", "delete"}:
+        target.write_text("name: old fixture\n")
+        git("add", ".")
+        git("commit", "-qm", "existing workflow")
+        base = git("rev-parse", "HEAD")
+    if event_kind == "pull_request":
+        git("checkout", "-qb", "candidate")
+    if case == "delete":
+        target.unlink()
+    elif case == "similar_path":
+        target.with_suffix(".yaml").write_text(content)
+    elif case == "symlink":
+        target.symlink_to("other.yml")
+    else:
+        target.write_text("name: substituted\n" if case == "wrong_blob" else content)
+    if case in {"mixed_cage", "mixed_router", "mixed_unknown"}:
+        path = {
+            "mixed_cage": "artifacts/cage/extra.json",
+            "mixed_router": "scripts/governance/route_cage_historical_review.py",
+            "mixed_unknown": ".github/workflows/unknown.yml",
+        }[case]
+        other = tmp_path / path
+        other.parent.mkdir(parents=True, exist_ok=True)
+        other.write_text("fixture")
+    git("add", "-A")
+    if case == "executable":
+        target.chmod(0o755)
+        git("update-index", "--chmod=+x", route.RCEC_WORKFLOW)
+    git("commit", "-qm", "candidate")
+    head = git("rev-parse", "HEAD")
+    if case == "executable":
+        assert git("ls-tree", head, "--", route.RCEC_WORKFLOW) == (
+            f"100755 blob {blob}\t{route.RCEC_WORKFLOW}"
+        )
+    assert git("status", "--porcelain") == ""
+    if event_kind == "pull_request":
+        git("checkout", "-q", "main")
+        git("merge", "--no-ff", "-qm", "synthetic merge", "candidate")
+        source = git("rev-parse", "HEAD")
+        event = {"pull_request": {"head": {"sha": head}, "base": {"sha": base}}}
+    else:
+        source = head
+        event = {"before": base, "after": head}
+    result = route.evaluate(event, source)
+    assert result["historical_review_required"] is required
+    assert result["legacy_live_gate_satisfied"] is None
+    assert result["phase5e_review_ready"] is False
+    assert result["execution_authority"] is False
+
+
+@pytest.mark.parametrize("paths,expected", [
+    (["frontend/app/page.tsx"], {"PRODUCT_CI"}),
+    (["veritas_os/policy/bind_artifacts.py"], {"PRODUCT_CI", "EVIDENCE_INTEGRITY"}),
+    (["veritas_os/logging/redact.py"], {"PRODUCT_CI", "EVIDENCE_INTEGRITY",
+                                      "CAGE_HISTORICAL", "ROUTING_REVIEW"}),
+    (["artifacts/cage/phase5e-review-manifest.json"], {"PRODUCT_CI", "EVIDENCE_INTEGRITY",
+                                                     "CAGE_HISTORICAL", "ROUTING_REVIEW"}),
+    (["frontend/app/page.tsx", "artifacts/cage/extra.json"],
+     {"PRODUCT_CI", "EVIDENCE_INTEGRITY", "CAGE_HISTORICAL", "ROUTING_REVIEW"}),
+    (["scripts/governance/route_cage_historical_review.py"],
+     {"PRODUCT_CI", "EVIDENCE_INTEGRITY", "CAGE_HISTORICAL", "ROUTING_REVIEW"}),
+    (["unknown.txt"], {"PRODUCT_CI", "EVIDENCE_INTEGRITY",
+                       "CAGE_HISTORICAL", "ROUTING_REVIEW"}),
+    ([], {"PRODUCT_CI", "EVIDENCE_INTEGRITY", "CAGE_HISTORICAL", "ROUTING_REVIEW"}),
+    ([".github/workflows/main.yml"], {"PRODUCT_CI", "ROUTING_REVIEW"}),
+    (["veritas_os/api/../policy/file.py"], {"PRODUCT_CI", "EVIDENCE_INTEGRITY",
+                                          "CAGE_HISTORICAL", "ROUTING_REVIEW"}),
+])
+def test_validation_domain_observation_never_authorizes(paths, expected):
+    observation = route.classify(paths)["validation_observation"]
+    assert set(observation["validation_domains"]) == expected
+    assert observation["mode"] == "OBSERVATION_ONLY"
+    assert observation["semantic_independence_verified"] is False
+    assert observation["authorizes_merge"] is False
+    assert observation["changes_historical_routing"] is False
+
+
+def test_bind_uuid_repair_scope_stays_historical_pending_review():
+    paths = [
+        "veritas_os/logging/redact.py",
+        "veritas_os/policy/bind_artifacts.py",
+        "veritas_os/tests/test_bind_artifacts.py",
+        "veritas_os/tests/test_bind_target_catalog_consistency.py",
+    ]
+    result = route.classify(paths)
+    assert result["historical_review_required"] is True
+    assert result["legacy_live_gate_satisfied"] is None
+    assert result["validation_observation"]["unresolved_paths"] == [
+        "veritas_os/logging/redact.py",
+    ]
+    assert "EVIDENCE_INTEGRITY" in result["validation_observation"]["validation_domains"]
+
+
+def test_observation_does_not_override_exact_reviewed_addition():
+    result = route._classify([route.RCEC_WORKFLOW], reviewed_workflow_addition=True)
+    assert result["historical_review_required"] is False
+    assert result["validation_observation"]["unresolved_paths"] == [route.RCEC_WORKFLOW]
+    assert result["validation_observation"]["authorizes_merge"] is False
+    assert result["legacy_live_gate_satisfied"] is None
+
+@pytest.mark.parametrize("paths,direct,unverified", [
+    (["frontend/app/page.tsx"], {"PRODUCT_CI"},
+     {"EVIDENCE_INTEGRITY", "CAGE_HISTORICAL", "ROUTING_REVIEW"}),
+    (["veritas_os/audit/trustlog_verify.py"], {"PRODUCT_CI", "EVIDENCE_INTEGRITY"},
+     {"CAGE_HISTORICAL", "ROUTING_REVIEW"}),
+    (["veritas_os/logging/redact.py"], {"PRODUCT_CI", "EVIDENCE_INTEGRITY"},
+     {"CAGE_HISTORICAL", "ROUTING_REVIEW"}),
+    (["artifacts/cage/phase5e-review-manifest.json"],
+     {"PRODUCT_CI", "EVIDENCE_INTEGRITY", "CAGE_HISTORICAL"}, {"ROUTING_REVIEW"}),
+    ([".github/workflows/trustlog-cross-host-preflight.yml"],
+     {"PRODUCT_CI", "ROUTING_REVIEW"}, {"EVIDENCE_INTEGRITY", "CAGE_HISTORICAL"}),
+    (["veritas_os/audit/trustlog_verify.py", "artifacts/cage/extra.json"],
+     {"PRODUCT_CI", "EVIDENCE_INTEGRITY", "CAGE_HISTORICAL"}, {"ROUTING_REVIEW"}),
+    (["scripts/governance/route_cage_historical_review.py"],
+     {"PRODUCT_CI", "CAGE_HISTORICAL", "ROUTING_REVIEW"}, {"EVIDENCE_INTEGRITY"}),
+    (["unknown.txt"], {"PRODUCT_CI"},
+     {"EVIDENCE_INTEGRITY", "CAGE_HISTORICAL", "ROUTING_REVIEW"}),
+    ([], {"PRODUCT_CI"}, {"EVIDENCE_INTEGRITY", "CAGE_HISTORICAL", "ROUTING_REVIEW"}),
+    (["veritas_os/api/../cage/file.py"], {"PRODUCT_CI"},
+     {"EVIDENCE_INTEGRITY", "CAGE_HISTORICAL", "ROUTING_REVIEW"}),
+])
+def test_impact_hints_distinguish_direct_from_unverified(paths, direct, unverified):
+    result = route.classify(paths)
+    hints = result["validation_observation"]["impact_hints"]
+    assert set(hints["direct_domain_hints"]) == direct
+    assert set(hints["unverified_domain_impact"]) == unverified
+    assert hints["semantic_independence_verified"] is False
+    assert hints["authorizes_merge"] is False
+    # Advisory distinctions never weaken the existing conservative gate.
+    assert result["historical_review_required"] is (not paths or any(
+        not route.is_product_path(path) for path in paths
+    ))
+    assert result["legacy_live_gate_satisfied"] is None
+    assert result["phase5e_review_ready"] is False
+    assert result["execution_authority"] is False
+
+
+def test_impact_hints_keep_shared_and_unknown_paths_visible():
+    paths = [
+        ".github/workflows/trustlog-cross-host-preflight.yml",
+        "veritas_os/audit/trustlog_verify.py",
+        "unknown.txt",
+    ]
+    result = route.classify(paths)
+    hints = result["validation_observation"]["impact_hints"]
+    assert hints["shared_control_path_hints"] == [paths[0]]
+    assert hints["unclassified_path_hints"] == [paths[2]]
+    assert set(hints["direct_domain_hints"]) == {
+        "PRODUCT_CI", "EVIDENCE_INTEGRITY", "ROUTING_REVIEW",
+    }
+    assert hints["unverified_domain_impact"] == ["CAGE_HISTORICAL"]
+    assert result["historical_review_required"] is True
+    assert set(result["validation_observation"]["validation_domains"]) == {
+        "PRODUCT_CI", "EVIDENCE_INTEGRITY", "ROUTING_REVIEW", "CAGE_HISTORICAL",
+    }
+
+
+def test_impact_hints_do_not_change_reviewed_rcec_transition():
+    result = route._classify([route.RCEC_WORKFLOW], reviewed_workflow_addition=True)
+    hints = result["validation_observation"]["impact_hints"]
+    assert result["historical_review_required"] is False
+    assert hints["shared_control_path_hints"] == [route.RCEC_WORKFLOW]
+    assert "CAGE_HISTORICAL" in hints["unverified_domain_impact"]
+    assert hints["semantic_independence_verified"] is False
+
+
+def _scope_workflow_text():
+    return (route.ROOT / ".github/workflows/veritas-cage-historical-scope.yml").read_text()
+
+
+def test_scope_workflow_requires_prior_and_candidate_agreement():
+    workflow = _scope_workflow_text()
+    assert workflow.index("id: base-route") < workflow.index("Exercise scope counterexamples")
+    assert workflow.index("id: base-route") < workflow.index("id: route")
+    assert "base_historical_review_required: ${{ steps.base-route.outputs.historical_review_required }}" in workflow
+    assert "historical_review_required: ${{ steps.route.outputs.historical_review_required }}" in workflow
+    assert "always() && (needs.scope-policy.result != 'success' || needs.scope-policy.outputs.base_historical_review_required != 'false' || needs.scope-policy.outputs.historical_review_required != 'false')" in workflow
+    assert "uses: ./.github/workflows/veritas-cage-phase5e.yml" in workflow
+    assert "continue-on-error:" not in workflow
+
+
+@pytest.mark.parametrize("kind", ["pull_request", "push", "invalid_base", "missing_blob"])
+def test_prior_policy_loader_uses_git_blob_not_candidate_checkout(tmp_path, kind):
+    """Exercise the workflow's actual inline loader with synthetic Git inputs."""
+    import json
+    import os
+    import sys
+    import textwrap
+    from pathlib import Path
+
+    workflow = _scope_workflow_text()
+    script = workflow.split("python -I -S - <<'PY'\n", 1)[1].split("\n          PY\n", 1)[0]
+    script = textwrap.dedent(script)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(repo), *args]).decode().strip()
+
+    git("init", "-q")
+    git("config", "user.email", "scope-fixture@example.invalid")
+    git("config", "user.name", "scope-fixture")
+    policy = repo / "scripts/governance/route_cage_historical_review.py"
+    policy.parent.mkdir(parents=True)
+    (repo / "README").write_text("base fixture")
+    if kind != "missing_blob":
+        policy.write_text(
+            "import sys\nfrom pathlib import Path\n"
+            "assert sys.flags.isolated and sys.flags.no_site\n"
+            "assert Path(__file__).resolve().parents[2] == Path.cwd()\n"
+            "Path(sys.argv[sys.argv.index('--github-output') + 1]).write_text("
+            "'historical_review_required=true\\n')\n"
+        )
+    git("add", ".")
+    git("commit", "-qm", "prior policy fixture")
+    base = git("rev-parse", "HEAD")
+    policy.write_text("raise RuntimeError('candidate policy must not execute')\n")
+    git("add", ".")
+    git("commit", "-qm", "candidate policy fixture")
+    source = git("rev-parse", "HEAD")
+    if kind == "pull_request":
+        event = {"pull_request": {"base": {"sha": base}}}
+    else:
+        event = {"before": "0" * 40 if kind == "invalid_base" else base}
+    event_path = tmp_path / "event.json"
+    event_path.write_text(json.dumps(event))
+    output = tmp_path / "output"
+    env = dict(os.environ, GITHUB_WORKSPACE=str(repo),
+               GITHUB_EVENT_PATH=str(event_path), GITHUB_SHA=source,
+               GITHUB_OUTPUT=str(output))
+    result = subprocess.run([sys.executable, "-I", "-S", "-"], input=script,
+                            text=True, capture_output=True, env=env, timeout=15)
+    if kind in ("invalid_base", "missing_blob"):
+        assert result.returncode != 0
+        assert not output.exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        assert output.read_text() == "historical_review_required=true\n"

@@ -17,6 +17,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       historical_review_required: ${{ steps.route.outputs.historical_review_required }}
+      base_historical_review_required: ${{ steps.base-route.outputs.historical_review_required }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -25,6 +26,42 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Evaluate previously merged scope policy before candidate tests
+        id: base-route
+        run: |
+          set -euo pipefail
+          python -I -S - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          root = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+          os.chdir(root)
+          event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+          source = os.environ["GITHUB_SHA"]
+          base = (event["pull_request"]["base"]["sha"]
+                  if "pull_request" in event else event["before"])
+          if not all(isinstance(value, str)
+                     and re.fullmatch(r"[0-9a-f]{40}", value)
+                     and value != "0" * 40 for value in (base, source)):
+              raise SystemExit("SCOPE_BASE_IDENTITY_UNVERIFIED")
+          path = "scripts/governance/route_cage_historical_review.py"
+          # Execute only the prior policy's Git blob; do not import candidate
+          # modules or load candidate/site startup hooks in this step.
+          code = subprocess.check_output(["git", "show", f"{base}:{path}"])
+          sys.argv = [
+              path, "--event", os.environ["GITHUB_EVENT_PATH"],
+              "--source", source,
+              "--report", "reports/cage-base-historical-scope.json",
+              "--github-output", os.environ["GITHUB_OUTPUT"],
+          ]
+          filename = str(root / path)
+          exec(compile(code, filename, "exec"),
+               {"__name__": "__main__", "__file__": filename})
+          PY
       - name: Exercise scope counterexamples and unchanged audit contract
         run: |
           set -euo pipefail
@@ -45,8 +82,11 @@ jobs:
           if-no-files-found: error
       - name: Explain scope, not historical evidence success
         if: success()
+        env:
+          BASE_REQUIRED: ${{ steps.base-route.outputs.historical_review_required }}
+          CANDIDATE_REQUIRED: ${{ steps.route.outputs.historical_review_required }}
         run: |
-          if test '${{ steps.route.outputs.historical_review_required }}' = true; then
+          if [ "$BASE_REQUIRED" != false ] || [ "$CANDIDATE_REQUIRED" != false ]; then
             echo 'Historical review required; live audit must run.' >> "$GITHUB_STEP_SUMMARY"
           else
             echo 'PRODUCT_ONLY: historical live audit not invoked by this router. No Phase 5E review readiness or legacy audit success is asserted.' >> "$GITHUB_STEP_SUMMARY"
@@ -56,7 +96,10 @@ jobs:
     # This is a separately named caller, not a replacement PASS status for
     # the original job. Existing required checks must be reviewed by admins.
     needs: scope-policy
-    if: needs.scope-policy.outputs.historical_review_required == 'true'
+    # Only two explicit false decisions on a successful scope job may skip.
+    # Candidate workflow edits still need external review; this is not an
+    # independently enforced admission control or a waiver of legacy failures.
+    if: ${{ always() && (needs.scope-policy.result != 'success' || needs.scope-policy.outputs.base_historical_review_required != 'false' || needs.scope-policy.outputs.historical_review_required != 'false') }}
     uses: ./.github/workflows/veritas-cage-phase5e.yml
     permissions:
       contents: read
