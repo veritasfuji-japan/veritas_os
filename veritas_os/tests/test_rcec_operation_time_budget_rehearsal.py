@@ -7,14 +7,17 @@ Neither test establishes a trusted clock, hard I/O deadline or live gate.
 """
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import asyncio
 import time
 
 import pytest
 
 from scripts.validation.rcec_historical_current_capability_rehearsal import (
-    RCECPreEffectCompositionHold,
+    RCECPreEffectCompositionError, RCECPreEffectCompositionHold,
+    RCECMeasuredCompletionHold, rehearse_with_measured_completion,
     rehearse_historical_current_capability,
 )
+from scripts.validation import rcec_historical_current_capability_rehearsal as composition
 from veritas_os.policy.required_control_clock import (
     RCECClockError,
     RCECClockSample,
@@ -131,3 +134,143 @@ async def test_e2_precomputed_finish_cannot_attest_actual_duration(
     record_property("e2_disposition", "HOLD")
     record_property("postcheck_disposition", "REFUSED")
     record_property("execution_authority", "false")
+
+
+@pytest.mark.asyncio
+async def test_e4_actual_delayed_e2_refuses_after_hold(consumable, no_write, monkeypatch):
+    artifact, opts, verifier, _ = await scenario(consumable)
+    started, acquired, supplied_finish = (
+        opts.pop("started"), opts.pop("acquired"), opts.pop("finished"),
+    )
+    opts.pop("operation_budget_us")
+    budget = supplied_finish.monotonic_us - started.monotonic_us
+    events = []
+    original_verify = verifier.verify
+
+    def delayed_verify(evidence):
+        events.append("verify")
+        time.sleep(0.15)
+        return original_verify(evidence)
+
+    monkeypatch.setattr(verifier, "verify", delayed_verify)
+
+    def clock():
+        if not events:
+            events.append("start")
+            return started
+        if events == ["start"]:
+            events.append("acquire")
+            return acquired
+        assert events == ["start", "acquire", "load", "verify"]
+        events.append("finish")
+        # Deliberately supply the same stale completion coordinate as E3.
+        # The independently measured local elapsed duration must refuse it.
+        return supplied_finish
+
+    def load(sample):
+        assert sample is acquired
+        events.append("load")
+        return opts
+
+    with pytest.raises(RCECPreEffectCompositionError,
+                       match="^RCEC_MEASURED_COMPLETION_REFUSED$"):
+        rehearse_with_measured_completion(
+            artifact, read_clock=clock, load_inputs=load, operation_budget_us=budget,
+        )
+    assert events == ["start", "acquire", "load", "verify", "finish"]
+    assert len(verifier.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", [
+    "bounded", "wall_late", "mono_late", "uncertainty", "rollback",
+    "clock_error", "reserved", "unexpected_return", "cancel", "local_budget",
+])
+async def test_e4_owned_timing_contract_with_stubbed_e2(
+    consumable, no_write, monkeypatch, mode,
+):
+    # Deterministic wrapper controls, NOT an end-to-end real-time success.
+    artifact, opts, _, _ = await scenario(consumable)
+    started, acquired, horizon = (
+        opts.pop("started"), opts.pop("acquired"), opts.pop("finished"),
+    )
+    opts.pop("operation_budget_us")
+    budget = horizon.monotonic_us - started.monotonic_us
+    finished = replace(acquired, wall_time=acquired.wall_time + timedelta(milliseconds=50),
+                       monotonic_us=acquired.monotonic_us + 50_000)
+    if mode == "wall_late":
+        finished = replace(finished, wall_time=horizon.wall_time + timedelta(microseconds=1))
+    elif mode == "mono_late":
+        finished = replace(finished, monotonic_us=horizon.monotonic_us + 1)
+    elif mode == "uncertainty":
+        finished = replace(finished, uncertainty_us=500_000)
+    elif mode == "rollback":
+        finished = replace(finished, monotonic_us=acquired.monotonic_us - 1)
+    events = []
+    ticks = iter((0, 200_000_000, 300_000_001 if mode == "local_budget" else 250_000_000))
+    monkeypatch.setattr(composition, "monotonic_ns", lambda: next(ticks))
+
+    def clock():
+        if not events:
+            events.append("start")
+            return started
+        if events == ["start"]:
+            events.append("acquire")
+            return acquired
+        assert events == ["start", "acquire", "load", "e2"]
+        events.append("finish")
+        if mode == "clock_error":
+            raise RuntimeError("private clock detail")
+        return finished
+
+    def load(sample):
+        assert sample is acquired
+        events.append("load")
+        return {**opts, "operation_budget_us": 30_000_000} if mode == "reserved" else opts
+
+    def fake_e2(value, **kwargs):
+        events.append("e2")
+        assert value is artifact
+        assert kwargs["started"] is started and kwargs["acquired"] is acquired
+        assert kwargs["finished"] == horizon and kwargs["operation_budget_us"] == budget
+        if mode == "unexpected_return":
+            return None
+        if mode == "cancel":
+            raise asyncio.CancelledError()
+        observation = composition.RCECPreEffectCompositionObservation(
+            "synthetic", "synthetic", "synthetic", "synthetic", "synthetic",
+            "synthetic", None, (),
+        )
+        raise RCECPreEffectCompositionHold(observation)
+
+    monkeypatch.setattr(composition, "rehearse_historical_current_capability", fake_e2)
+    invoke = lambda: rehearse_with_measured_completion(
+        artifact, read_clock=clock, load_inputs=load, operation_budget_us=budget,
+    )
+    if mode == "bounded":
+        with pytest.raises(RCECMeasuredCompletionHold) as caught:
+            invoke()
+        assert caught.value.observation.disposition == "HOLD"
+        assert caught.value.timing.operation_monotonic_elapsed_us == 250_000
+    elif mode == "reserved":
+        with pytest.raises(RCECPreEffectCompositionError,
+                           match="^RCEC_MEASURED_INPUTS_OR_HORIZON_REFUSED$"):
+            invoke()
+        assert events == ["start", "acquire", "load"]
+        return
+    elif mode == "unexpected_return":
+        with pytest.raises(RCECPreEffectCompositionError,
+                           match="^RCEC_MEASURED_UNEXPECTED_RETURN$"):
+            invoke()
+        assert events == ["start", "acquire", "load", "e2"]
+        return
+    elif mode == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            invoke()
+        assert events == ["start", "acquire", "load", "e2"]
+        return
+    else:
+        with pytest.raises(RCECPreEffectCompositionError,
+                           match="^RCEC_MEASURED_COMPLETION_REFUSED$"):
+            invoke()
+    assert events == ["start", "acquire", "load", "e2", "finish"]

@@ -7,8 +7,10 @@ complete comparison raises HOLD; unreviewed governance continuity remains open.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import datetime
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
+from time import monotonic_ns
 from typing import Any, NoReturn
 
 from scripts.validation.rcec_current_inputs_rehearsal import (
@@ -35,7 +37,8 @@ from veritas_os.policy.rcec_consumption_record_v2 import (
 )
 from veritas_os.policy.rcec_current_approval_withdrawal import RCECApprovalOperationPin
 from veritas_os.policy.required_control_clock import (
-    RCECClockSample, RCECValidityWindow, observe_rcec_clock_window,
+    RCECClockObservation, RCECClockSample, RCECValidityWindow, observe_rcec_clock_window,
+    _MAX_CURRENT_SEGMENT_US, _MAX_OPERATION_BUDGET_US,
 )
 from veritas_os.policy.required_control_deployment_profile import (
     RequiredControlDeploymentProfile, RequiredControlExpectedContext,
@@ -290,3 +293,127 @@ def rehearse_historical_current_capability(
         historical.verification_proof_hash, proof.verification_proof_hash,
         risk.packet_hash, observation, tuple(sorted(stable)),
     ))
+
+
+class RCECMeasuredCompletionHold(RCECPreEffectCompositionError):
+    """Timing-checked diagnostic only, not portable trust or permission."""
+
+    def __init__(
+        self, observation: RCECPreEffectCompositionObservation,
+        timing: RCECClockObservation,
+    ):
+        self.observation = observation
+        self.timing = timing
+        super().__init__("RCEC_MEASURED_COMPLETION_HOLD")
+
+
+def rehearse_with_measured_completion(
+    artifact: NativeBindAuthorizationArtifact, *,
+    read_clock: Callable[[], RCECClockSample],
+    load_inputs: Callable[[RCECClockSample], dict[str, Any]],
+    operation_budget_us: int,
+) -> NoReturn:
+    """06C3E4: bound the isolated E2 diagnostic by measured completion.
+
+    Own start/acquisition/finish sampling; start before the loader. The
+    original E2 receives a conservative planned horizon, NOT a measured
+    finish. After its HOLD, obtain an actual finish observation and require
+    the complete measured envelope to be inside the checked horizon. Never
+    rerun E2 or extend/reset the original budget. Local monotonic duration
+    independently bounds the callback and verifier work even if the supplied
+    clock understates it. Health, UTC truth and loader independence remain
+    deployment assumptions. Only named existing windows are covered.
+    Late results are refused, not interrupted. No live gate or new authority.
+    """
+    if (
+        type(operation_budget_us) is not int
+        or not 0 < operation_budget_us <= _MAX_OPERATION_BUDGET_US
+        or type(artifact) is not NativeBindAuthorizationArtifact
+    ):
+        raise RCECPreEffectCompositionError("RCEC_MEASURED_INPUTS_REFUSED")
+    budget = operation_budget_us
+    try:
+        local_start = monotonic_ns()
+        started = read_clock()
+        local_acquired = monotonic_ns()
+        acquired = read_clock()
+        supplied = load_inputs(acquired)
+        if type(supplied) is not dict or set(supplied).intersection({
+            "artifact", "started", "acquired", "finished", "operation_budget_us",
+        }):
+            raise ValueError("reserved timing inputs")
+        inputs = dict(supplied)
+        body = inputs["expected_historical_body"]
+        if type(body) is not RequiredControlCommitmentBody:
+            raise ValueError("historical expectation")
+        # Snapshot refusal-only bounds before running E2; E2 independently
+        # validates the actual historical record and all its existing windows.
+        consumed = datetime.fromisoformat(body.consumed_at)
+        windows = (RCECValidityWindow(
+            "native_authorization", datetime.fromisoformat(artifact.valid_from),
+            datetime.fromisoformat(artifact.valid_until), "operation",
+        ),)
+        initial = observe_rcec_clock_window(
+            started=started, acquired=acquired, finished=acquired,
+            historical_consumed_at=consumed, validity_windows=windows,
+            operation_budget_us=budget,
+        )
+        remaining = min(
+            _MAX_CURRENT_SEGMENT_US,
+            budget - max(
+                initial.operation_wall_elapsed_us, initial.operation_monotonic_elapsed_us,
+            ),
+        )
+        if remaining <= 0:
+            raise ValueError("no remaining budget")
+        horizon = replace(
+            acquired, wall_time=acquired.wall_time + timedelta(microseconds=remaining),
+            monotonic_us=acquired.monotonic_us + remaining,
+            uncertainty_us=max(started.uncertainty_us, acquired.uncertainty_us),
+        )
+        planned = observe_rcec_clock_window(
+            started=started, acquired=acquired, finished=horizon,
+            historical_consumed_at=consumed, validity_windows=windows,
+            operation_budget_us=budget,
+        )
+    except Exception:
+        raise RCECPreEffectCompositionError("RCEC_MEASURED_INPUTS_OR_HORIZON_REFUSED") from None
+
+    try:
+        rehearse_historical_current_capability(
+            artifact, **inputs, started=started, acquired=acquired,
+            finished=horizon, operation_budget_us=budget,
+        )
+    except RCECPreEffectCompositionHold as held:
+        observation = held.observation
+    else:
+        raise RCECPreEffectCompositionError("RCEC_MEASURED_UNEXPECTED_RETURN")
+
+    try:
+        if type(observation) is not RCECPreEffectCompositionObservation or observation.disposition != "HOLD":
+            raise ValueError("unexpected observation")
+        finished = read_clock()
+        local_finished = monotonic_ns()
+        if not (
+            0 <= local_acquired - local_start
+            <= local_finished - local_start <= budget * 1000
+            and 0 <= local_finished - local_acquired <= _MAX_CURRENT_SEGMENT_US * 1000
+        ):
+            raise ValueError("measured local budget")
+        measured = observe_rcec_clock_window(
+            started=started, acquired=acquired, finished=finished,
+            historical_consumed_at=consumed, validity_windows=windows,
+            operation_budget_us=budget,
+        )
+        if not (
+            finished.wall_time <= horizon.wall_time
+            and finished.monotonic_us <= horizon.monotonic_us
+            and planned.operation_lower <= measured.operation_lower
+            <= measured.operation_upper <= planned.operation_upper
+            and planned.current_lower <= measured.current_lower
+            <= measured.current_upper <= planned.current_upper
+        ):
+            raise ValueError("actual interval exceeds verified horizon")
+    except Exception:
+        raise RCECPreEffectCompositionError("RCEC_MEASURED_COMPLETION_REFUSED") from None
+    raise RCECMeasuredCompletionHold(observation, measured)
