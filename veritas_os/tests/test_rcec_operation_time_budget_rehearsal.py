@@ -149,7 +149,8 @@ async def test_e4_actual_delayed_e2_refuses_after_hold(consumable, no_write, mon
 
     def delayed_verify(evidence):
         events.append("verify")
-        time.sleep(0.15)
+        # Exceed the entire budget independently of CI host performance.
+        time.sleep((budget + 50_000) / 1_000_000)
         return original_verify(evidence)
 
     monkeypatch.setattr(verifier, "verify", delayed_verify)
@@ -244,9 +245,11 @@ async def test_e4_owned_timing_contract_with_stubbed_e2(
         raise RCECPreEffectCompositionHold(observation)
 
     monkeypatch.setattr(composition, "rehearse_historical_current_capability", fake_e2)
-    invoke = lambda: rehearse_with_measured_completion(
-        artifact, read_clock=clock, load_inputs=load, operation_budget_us=budget,
-    )
+    def invoke():
+        rehearse_with_measured_completion(
+            artifact, read_clock=clock, load_inputs=load, operation_budget_us=budget,
+        )
+
     if mode == "bounded":
         with pytest.raises(RCECMeasuredCompletionHold) as caught:
             invoke()
