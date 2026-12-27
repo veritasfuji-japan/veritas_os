@@ -140,15 +140,19 @@ def provision(tmp_path, plan, profile, settings, epoch_case, identities, sample)
 
 
 @contextmanager
-def _provider(raw, pin, policy, signer, observe, server, access, approved, ca, directory, count):
+def _provider(raw, pin, policy, signer, observe, server, access, approved, ca, directory, count,
+              *, manifest_args=None):
     directory.mkdir(mode=0o700)
     config = dict(expected_sha256=pin, policy=policy, access=access,
                   cert_path=server["cert_path"], port=0, timeout_ms=5000,
                   max_observations=4, max_connections=4)
     service_pin = service.service_identity(**config)
-    with service.open_provider_service(plan_raw=raw, signer=signer, observe=observe,
+    opener = service.open_provider_service if manifest_args is None else service.open_manifest_provider_service
+    binder = wire.bind_provider if manifest_args is None else wire.bind_manifest_provider
+    manifest_kwargs = {} if manifest_args is None else manifest_args
+    with opener(plan_raw=raw, signer=signer, observe=observe,
             key_path=server["tls_key_path"], expected_service_sha256=service_pin,
-            session_directory=directory, **config) as listener:
+            session_directory=directory, **config, **manifest_kwargs) as listener:
         results = []
         def worker():
             for _ in range(count):
@@ -163,8 +167,8 @@ def _provider(raw, pin, policy, signer, observe, server, access, approved, ca, d
             endpoint_pin = wire.endpoint_identity(endpoint, pin)
             # Distinct per-role client budgets; common provider enforces
             # global challenge uniqueness and four-observation budget.
-            callbacks = [wire.bind_provider(raw, pin, policy, endpoint,
-                         expected_endpoint_sha256=endpoint_pin) for _ in range(2)]
+            callbacks = [binder(raw, pin, policy, endpoint,
+                         expected_endpoint_sha256=endpoint_pin, **manifest_kwargs) for _ in range(2)]
             yield callbacks, results
         finally:
             thread.join(timeout=22)
@@ -215,9 +219,11 @@ def test_full_measured_network_path(provision, tmp_path, scenario, identity_prof
      clock_signer, status, status_signer, access, approved, ca) = provision
     common_tls = separation.RoleTLS(ca, server["cert_path"], server["tls_key_path"], access, approved)
     role_tls = {role: common_tls for role in separation.ROLES}
+    manifest_args = None
     if identity_profile == "separated":
         role_tls, manifest, manifest_pin = request.getfixturevalue("separated")
         separation.require_separation(raw, pin, manifest, manifest_pin, role_tls)
+        manifest_args = {"manifest_raw": manifest, "expected_manifest_sha256": manifest_pin}
         record_property("provider_identity_manifest_sha256", manifest_pin)
     record_property("tls_identity_profile", identity_profile)
     clock_tls, status_tls = role_tls["clock"], role_tls["status"]
@@ -247,12 +253,12 @@ def test_full_measured_network_path(provision, tmp_path, scenario, identity_prof
             raw, pin, clock, clock_signer, clock_observe,
             {"cert_path": clock_tls.cert_path, "tls_key_path": clock_tls.key_path},
             clock_tls.access, clock_tls.client, clock_tls.server_ca,
-            tmp_path / "clock-sessions", expected))
+            tmp_path / "clock-sessions", expected, manifest_args=manifest_args))
         statuses, status_results = stack.enter_context(_provider(
             raw, pin, status, status_signer, status_observe,
             {"cert_path": status_tls.cert_path, "tls_key_path": status_tls.key_path},
             status_tls.access, status_tls.client, status_tls.server_ca,
-            tmp_path / "status-sessions", expected))
+            tmp_path / "status-sessions", expected, manifest_args=manifest_args))
         common = {"epoch_context": epoch, "trusted_witness_key": args["trusted_witness_key"]}
         custody = stack.enter_context(measured.open_bound_custody(
             raw, pin, repo, materials["custody"], server | common | {
@@ -325,3 +331,101 @@ def test_identity_separation_refuses(provision, separated, fault):
               "shared_role": "identity_reused", "custody_plan": "custody_plan_mismatch"}[fault]
     with pytest.raises(preflight.PlanError, match=reason):
         separation.require_separation(raw, pin, manifest, manifest_pin, materials)
+
+
+def _endpoint_for(material, *, port=1):
+    return wire.Endpoint("clock", "localhost", port, material.server_ca,
+                         digest(material.server_ca.encode("ascii")),
+                         material.client.server_leaf_sha256,
+                         material.client.cert_path, material.client.key_path, 1500)
+
+
+@pytest.mark.parametrize("fault", ["ca", "leaf", "client", "whole_role"])
+def test_manifest_endpoint_repin_refused(provision, separated, fault, monkeypatch):
+    raw, pin = provision[:2]
+    policy = provision[8]
+    materials, manifest, manifest_pin = separated
+    clock, status = materials["clock"], materials["status"]
+    endpoint = _endpoint_for(clock)
+    if fault == "ca":
+        endpoint = replace(endpoint, ca_pem=status.server_ca,
+                           ca_sha256=digest(status.server_ca.encode("ascii")))
+    elif fault == "leaf":
+        endpoint = replace(endpoint, leaf_sha256=status.client.server_leaf_sha256)
+    elif fault == "client":
+        endpoint = replace(endpoint, client_cert=status.client.cert_path,
+                           client_key=status.client.key_path)
+    else:
+        endpoint = _endpoint_for(status)
+    # A perfectly matching NEW endpoint digest cannot replace the old manifest.
+    endpoint_pin = wire.endpoint_identity(endpoint, pin)
+    monkeypatch.setattr(wire.socket, "socket", lambda *a, **k: pytest.fail("network reached"))
+    with pytest.raises(wire.ProviderTransportError, match="provider_manifest_endpoint_mismatch"):
+        wire.bind_manifest_provider(raw, pin, policy, endpoint, manifest_raw=manifest,
+            expected_manifest_sha256=manifest_pin, expected_endpoint_sha256=endpoint_pin)
+
+
+@pytest.mark.parametrize("fault", ["server", "client_ca", "allowlist", "whole_role"])
+def test_manifest_service_repin_refused(provision, separated, tmp_path, fault, monkeypatch):
+    raw, pin = provision[:2]
+    policy, signer = provision[8:10]
+    materials, manifest, manifest_pin = separated
+    clock, status = materials["clock"], materials["status"]
+    cert, key, access = clock.cert_path, clock.key_path, clock.access
+    if fault in ("server", "whole_role"):
+        cert, key = status.cert_path, status.key_path
+    if fault == "client_ca":
+        access = replace(access, client_ca_pem=status.access.client_ca_pem)
+    elif fault == "allowlist":
+        access = replace(access, allowed_client_sha256=status.access.allowed_client_sha256)
+    elif fault == "whole_role":
+        access = status.access
+    directory = tmp_path / "refused-session"
+    directory.mkdir(mode=0o700)
+    config = dict(expected_sha256=pin, policy=policy, access=access, cert_path=cert,
+                  port=0, timeout_ms=2000, max_observations=1, max_connections=1)
+    service_pin = service.service_identity(**config)
+    monkeypatch.setattr(service.socket, "socket", lambda *a, **k: pytest.fail("listener reached"))
+    with pytest.raises(service.ProviderServiceError, match="provider_manifest_service_mismatch"):
+        with service.open_manifest_provider_service(plan_raw=raw, signer=signer,
+                observe=lambda: pytest.fail("observed"), key_path=key,
+                expected_service_sha256=service_pin, session_directory=directory,
+                manifest_raw=manifest, expected_manifest_sha256=manifest_pin, **config):
+            pytest.fail("service admitted")
+    assert list(directory.iterdir()) == []
+
+
+@pytest.mark.parametrize("fault", ["missing_pin", "wrong_pin", "wrong_plan", "extra_field"])
+def test_runtime_manifest_requires_exact_public_contract(provision, separated, fault):
+    raw, pin = provision[:2]
+    materials, manifest, manifest_pin = separated
+    endpoint = _endpoint_for(materials["clock"])
+    if fault == "missing_pin":
+        manifest_pin = None
+    elif fault == "wrong_pin":
+        manifest_pin = "f" * 64
+    else:
+        document = json.loads(manifest)
+        if fault == "wrong_plan":
+            document["plan_sha256"] = "f" * 64
+        else:
+            document["roles"]["clock"]["extra"] = {}
+        manifest = preflight.canonical_plan(document)
+        manifest_pin = digest(manifest)
+    with pytest.raises(preflight.PlanError, match="provider_identity_manifest_"):
+        wire.bind_manifest_provider(raw, pin, provision[8], endpoint, manifest_raw=manifest,
+            expected_manifest_sha256=manifest_pin,
+            expected_endpoint_sha256=wire.endpoint_identity(endpoint, pin))
+
+
+def test_manifest_client_mutation_after_bind(provision, separated, monkeypatch):
+    raw, pin = provision[:2]
+    materials, manifest, manifest_pin = separated
+    endpoint = _endpoint_for(materials["clock"])
+    request = wire.bind_manifest_provider(raw, pin, provision[8], endpoint, manifest_raw=manifest,
+        expected_manifest_sha256=manifest_pin,
+        expected_endpoint_sha256=wire.endpoint_identity(endpoint, pin))
+    endpoint.client_cert.write_bytes(materials["status"].client.cert_path.read_bytes())
+    monkeypatch.setattr(wire.socket, "socket", lambda *a, **k: pytest.fail("network reached"))
+    with pytest.raises(wire.ProviderTransportError, match="provider_endpoint_pin_mismatch"):
+        request("changed-client", "a" * 64)
