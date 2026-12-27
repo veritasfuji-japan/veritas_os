@@ -142,7 +142,7 @@ def provision(tmp_path, plan, profile, settings, epoch_case, identities, sample)
 
 @contextmanager
 def _provider(raw, pin, policy, signer, observe, server, access, approved, ca, directory, count,
-              *, manifest_args=None):
+              *, manifest_args=None, agreed=False):
     directory.mkdir(mode=0o700)
     config = dict(expected_sha256=pin, policy=policy, access=access,
                   cert_path=server["cert_path"], port=0, timeout_ms=5000,
@@ -150,6 +150,10 @@ def _provider(raw, pin, policy, signer, observe, server, access, approved, ca, d
     service_pin = service.service_identity(**config)
     opener = service.open_provider_service if manifest_args is None else service.open_manifest_provider_service
     binder = wire.bind_provider if manifest_args is None else wire.bind_manifest_provider
+    if agreed:
+        assert manifest_args is not None
+        opener = service.open_agreed_manifest_provider_service
+        binder = wire.bind_agreed_manifest_provider
     manifest_kwargs = {} if manifest_args is None else manifest_args
     with opener(plan_raw=raw, signer=signer, observe=observe,
             key_path=server["tls_key_path"], expected_service_sha256=service_pin,
@@ -213,7 +217,7 @@ def separated(provision, tmp_path):
     return materials, manifest, manifest_pin
 
 
-@pytest.mark.parametrize("identity_profile", ["shared_baseline", "separated"])
+@pytest.mark.parametrize("identity_profile", ["shared_baseline", "separated", "agreed"])
 @pytest.mark.parametrize("scenario", ["active", "second_custody_status_revoked"])
 def test_full_measured_network_path(provision, tmp_path, scenario, identity_profile, request, record_property):
     (raw, pin, repo, materials, originals, args, server, epoch, clock,
@@ -221,7 +225,7 @@ def test_full_measured_network_path(provision, tmp_path, scenario, identity_prof
     common_tls = separation.RoleTLS(ca, server["cert_path"], server["tls_key_path"], access, approved)
     role_tls = {role: common_tls for role in separation.ROLES}
     manifest_args = None
-    if identity_profile == "separated":
+    if identity_profile in ("separated", "agreed"):
         role_tls, manifest, manifest_pin = request.getfixturevalue("separated")
         separation.require_separation(raw, pin, manifest, manifest_pin, role_tls)
         manifest_args = {"manifest_raw": manifest, "expected_manifest_sha256": manifest_pin}
@@ -254,12 +258,12 @@ def test_full_measured_network_path(provision, tmp_path, scenario, identity_prof
             raw, pin, clock, clock_signer, clock_observe,
             {"cert_path": clock_tls.cert_path, "tls_key_path": clock_tls.key_path},
             clock_tls.access, clock_tls.client, clock_tls.server_ca,
-            tmp_path / "clock-sessions", expected, manifest_args=manifest_args))
+            tmp_path / "clock-sessions", expected, manifest_args=manifest_args, agreed=identity_profile == "agreed"))
         statuses, status_results = stack.enter_context(_provider(
             raw, pin, status, status_signer, status_observe,
             {"cert_path": status_tls.cert_path, "tls_key_path": status_tls.key_path},
             status_tls.access, status_tls.client, status_tls.server_ca,
-            tmp_path / "status-sessions", expected, manifest_args=manifest_args))
+            tmp_path / "status-sessions", expected, manifest_args=manifest_args, agreed=identity_profile == "agreed"))
         common = {"epoch_context": epoch, "trusted_witness_key": args["trusted_witness_key"]}
         custody = stack.enter_context(measured.open_bound_custody(
             raw, pin, repo, materials["custody"], server | common | {
@@ -567,11 +571,12 @@ def _t2_observe(provision, kind, observations):
     return observe
 
 
-def _t2_bind(provision, kind, material, port, manifest, manifest_pin):
+def _t2_bind(provision, kind, material, port, manifest, manifest_pin, *, agreed=False):
     raw, pin = provision[:2]
     policy, _ = _t2_policy(provision, kind)
     endpoint = replace(_endpoint_for(material, port=port), kind=kind)
-    return wire.bind_manifest_provider(raw, pin, policy, endpoint,
+    binder = wire.bind_agreed_manifest_provider if agreed else wire.bind_manifest_provider
+    return binder(raw, pin, policy, endpoint,
         manifest_raw=manifest, expected_manifest_sha256=manifest_pin,
         expected_endpoint_sha256=wire.endpoint_identity(endpoint, pin))
 
@@ -592,9 +597,10 @@ def _t2_positive(request, provision, kind):
 
 @contextmanager
 def _t2_listener(provision, kind, material, manifest, manifest_pin, directory,
-                 observations, results, *, connections):
+                 observations, results, *, connections, agreed=False):
     directory.mkdir(mode=0o700)
-    with service.open_manifest_provider_service(
+    opener = service.open_agreed_manifest_provider_service if agreed else service.open_manifest_provider_service
+    with opener(
             **_t2_service(provision, kind, material, connections=connections),
             observe=_t2_observe(provision, kind, observations), session_directory=directory,
             manifest_raw=manifest, expected_manifest_sha256=manifest_pin) as listener:
@@ -788,3 +794,83 @@ def test_t2_diagnostic_nonlocal_manifest_disagreement_not_wire_bound(
     record_property("server_manifest_sha256", manifest_pin)
     record_property("global_manifest_agreement_verified", False)
     record_property("execution_authority", False)
+
+
+@pytest.mark.parametrize("kind", ["clock", "status"])
+@pytest.mark.parametrize("fault", ["different_manifest", "legacy_request"])
+def test_t2b_agreed_service_refuses_before_observation(provision, separated, tmp_path,
+                                                       kind, fault, record_property):
+    raw, pin = provision[:2]
+    materials, manifest, manifest_pin = separated
+    changed, changed_pin = manifest, manifest_pin
+    if fault == "different_manifest":
+        other = "status" if kind == "clock" else "clock"
+        alternate = dict(materials)
+        alternate[other] = _separate_material(tmp_path / "alternate-nonlocal")
+        changed = separation.manifest_bytes(pin, alternate)
+        changed_pin = digest(changed)
+        assert changed_pin != manifest_pin
+        separation.require_separation(raw, pin, changed, changed_pin, alternate)
+    observations, results = [], []
+    with _t2_listener(provision, kind, materials[kind], manifest, manifest_pin,
+            tmp_path / "t2b-session", observations, results, connections=2, agreed=True) as listener:
+        wrong = _t2_bind(provision, kind, materials[kind], listener.port, changed, changed_pin,
+                         agreed=fault != "legacy_request")
+        with pytest.raises(wire.ProviderTransportError):
+            wrong("t2b-wrong", "a" * 64)
+        right = _t2_bind(provision, kind, materials[kind], listener.port, manifest, manifest_pin,
+                         agreed=True)
+        record_property("positive_artifact_sha256", _t2_positive(right, provision, kind))
+    assert results == ["REFUSED", "ARTIFACT_SENT"]
+    assert observations == [kind]
+    record_property("fault", fault)
+    record_property("manifest_sha256", manifest_pin)
+
+
+@pytest.mark.parametrize("kind", ["clock", "status"])
+def test_t2b_agreed_client_never_downgrades(provision, separated, tmp_path, kind):
+    materials, manifest, manifest_pin = separated
+    observations, results = [], []
+    with _t2_listener(provision, kind, materials[kind], manifest, manifest_pin,
+            tmp_path / "legacy-session", observations, results, connections=2) as listener:
+        strict = _t2_bind(provision, kind, materials[kind], listener.port, manifest, manifest_pin,
+                          agreed=True)
+        with pytest.raises(wire.ProviderTransportError):
+            strict("t2b-v2-to-v1", "a" * 64)
+        legacy = _t2_bind(provision, kind, materials[kind], listener.port, manifest, manifest_pin)
+        _t2_positive(legacy, provision, kind)
+    assert results == ["REFUSED", "ARTIFACT_SENT"]
+    assert observations == [kind]
+
+
+@pytest.mark.parametrize("fault", ["manifest", "request", "artifact", "signature",
+                                  "extra", "legacy", "noncanonical", "wrong_signer"])
+def test_t2b_signed_receipt_refusal(sample, fault):
+    policy, signed = sample
+    request = b"exact request bytes"
+    manifest_pin = "a" * 64
+    artifact = signed("t2b-receipt", "b" * 64)
+    receipt = wire.agreement_receipt(request, manifest_pin, artifact)
+    def envelope(receipt, signer=signed.signer):
+        return {"receipt": receipt, "signature": signer.sign(preflight.canonical_plan(receipt)).hex(),
+                "artifact": artifact.decode("ascii")}
+    good = preflight.canonical_plan(envelope(receipt))
+    assert wire._unwrap_agreed_response(good, request, manifest_pin, policy) == artifact
+    obj = envelope(dict(receipt))
+    if fault in ("manifest", "request", "artifact"):
+        field = fault + "_sha256"
+        obj["receipt"][field] = "f" * 64
+        obj = envelope(obj["receipt"])  # valid signature, wrong binding
+    elif fault == "signature":
+        obj["signature"] = "00" * 64
+    elif fault == "extra":
+        obj["extra"] = True
+    elif fault == "wrong_signer":
+        obj = envelope(receipt, Ed25519PrivateKey.generate())
+    raw = preflight.canonical_plan(obj)
+    if fault == "legacy":
+        raw = artifact
+    elif fault == "noncanonical":
+        raw += b" "
+    with pytest.raises(wire.ProviderTransportError, match="provider_manifest_receipt_invalid"):
+        wire._unwrap_agreed_response(raw, request, manifest_pin, policy)

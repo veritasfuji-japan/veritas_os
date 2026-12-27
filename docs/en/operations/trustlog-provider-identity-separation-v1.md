@@ -114,3 +114,36 @@ identity manifest across peers. T1/T2 remain Draft/HOLD; full manifest
 agreement and caller identity separation remain open. Do not merge based
 on a green diagnostic suite. CAGE historical review and dependency audits
 remain mandatory, unmodified and unresolved.
+
+
+## T2B — explicit bilateral manifest agreement candidate (HOLD)
+
+Parent #2763 4261646947e053356b1faaed30d2ab94425e682b; no parent modification. The v1 request
+and native Clock/Status signed artifact contracts remain intact. Existing
+T1/T2 entrypoints are historical reference profiles, not agreement
+profiles. Add explicitly selected v2 client/service entrypoints; v2
+requests carry the exact separately pinned manifest digest in a closed
+canonical schema. Server compares to its own pin before challenge
+consumption, observation or signing. No automatic protocol negotiation,
+downgrade or fallback. A v2 response carries an unchanged native artifact
+as ASCII text plus a domain-separated signed receipt over manifest digest,
+exact request digest and exact native artifact digest, using the existing
+pinned provider signer. Client verifies the receipt before returning the
+original artifact bytes to existing native observers. Receipt is not
+authority, not proof of independent administration, and not exposed as
+portable retained evidence by the callback. Both request and response
+frame caps remain unchanged (1024/4096); wrapper overhead reduces the
+available native artifact size in the strict profile, failing closed.
+Existing deadlines, budgets, session marker and TLS checks unchanged.
+Session markers and local endpoint/service pins remain v1 identities,
+not standalone manifest agreement evidence. This is explicit synthetic
+online agreement under provisioned pins and trusted endpoints, not
+global enforcement or independent external pin provenance.
+
+Retain all 765 cases including the v1 historical diagnostic. Add two
+agreed full integration scenarios, four live v2 service negatives
+(mismatched nonlocal manifest and v1 request for each role), two live v2
+client-to-v1 service refusal cases, and eight receipt validation negatives
+with positive exact-byte control. Expected 781 cases (765 + 16).
+No product or authorization modifications. Local execution and CI pending.
+No merge; CAGE and dependency audit requirements unchanged.
