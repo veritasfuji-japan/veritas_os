@@ -162,3 +162,39 @@ client deadline refusal after actual TLS and receipt verification. The
 latter can occur after the service has sent an artifact: no usable client
 result, not a claim of no observation or rollback. Expected 785 cases
 (765 retained + 20), superseding 781. HOLD.
+
+
+## T3A — retained receipt transcripts and actual checkout binding (HOLD)
+
+Exact parent #2764 b6c760d3c90de90affc8e4cbfb90ca5eac5841fe. First prepare evidence before expanding
+process topology. No new runtime API or cryptographic protocol. In the
+two existing agreed integration cases, a test-only delegating observer
+retains exact successfully verified v2 requests/responses and correlates
+their native hashes with actually returned artifacts. Preserve plan,
+manifest, public policy preimages, synthetic challenges/nonces, signed
+receipts and native bytes. No private key or TLS session secret. Caller
+labels are fixture observations, not authenticated per-caller identity.
+
+The dedicated CI supplies its actual checked-out commit to the agreed
+fixture rather than a toy source repository. Existing local measurement
+checks source root, exact HEAD, index flags and clean tracked/untracked
+status. Before and after the network integration, 14 explicitly named
+file-backed loaded module origins and actual source bytes must match the
+pinned Git objects. This is bounded source-file/checkout agreement,
+not a measurement of in-memory code, Python/dependency integrity,
+ignored files, hostile administrators, or all transitive imports.
+Ordinary regression contexts without the dedicated external pin retain
+the existing synthetic repository. CI refuses missing capture/source
+binding, and rechecks both scenarios in a separate Python invocation:
+14 exact receipt signatures/bindings, native signatures, request and
+artifact correlations, plan/manifest/policy pins, and status sequence.
+The CI artifact includes a canonical public synthetic transcript JSON.
+The recheck uses existing validators, not an independent trust provider
+or an independent implementation. WORM and external provenance remain
+unproven. No portable authority or live freshness claim.
+
+Keep the existing 785 test identities, add assertions and a mandatory
+post-suite evidence gate; no count inflation. Actual execution pending.
+Separate caller credentials, four-role process composition, fixed 12
+scenarios and separate hosts remain open. No merge; CAGE and dependency
+audits unchanged.

@@ -6,16 +6,20 @@ from contextlib import closing, contextmanager, ExitStack
 from dataclasses import asdict, replace
 from hashlib import sha256
 import json
+import os
+from pathlib import Path
 import sqlite3
 import socket
 import ssl
 import subprocess
+import sys
 from threading import Thread
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
 from scripts.validation import trustlog_cross_host_preflight_v1 as preflight
+from scripts.validation import trustlog_cross_host_local_measurement_v1 as local
 from scripts.validation import trustlog_measured_public_config_v1 as measured
 from scripts.validation import trustlog_provider_identity_separation_v1 as separation
 from veritas_os.audit.custody_tls_access import CustodyClientAccess, CustodyClientIdentity
@@ -68,8 +72,44 @@ def _policy_bytes(policy):
     return raw
 
 
+# These imports are the actual file-backed modules used in this rehearsal.
+# Scope is explicitly bounded; this is not an interpreter or dependency attestation.
+_T3A_SOURCE_MODULES = (
+    "scripts.validation.trustlog_cross_host_preflight_v1",
+    "scripts.validation.trustlog_cross_host_local_measurement_v1",
+    "scripts.validation.trustlog_measured_role_inputs_v1",
+    "scripts.validation.trustlog_measured_public_config_v1",
+    "scripts.validation.trustlog_measured_tls_identity_v1",
+    "scripts.validation.trustlog_provider_identity_separation_v1",
+    "scripts.validation.trustlog_rehearsal_provider_transport_v1",
+    "scripts.validation.trustlog_rehearsal_provider_service_v1",
+    "veritas_os.audit.custody_head_https_service",
+    "veritas_os.audit.operational_snapshot_verification",
+    "veritas_os.audit.signed_clock_observation",
+    "veritas_os.audit.signed_epoch_status",
+    "veritas_os.governance.external_clock_evidence",
+    "veritas_os.tests.test_trustlog_measured_integrated_rehearsal",
+)
+
+
+def _t3a_source_bindings(repo, expected):
+    local._check_source(repo, expected)
+    result = {}
+    for name in _T3A_SOURCE_MODULES:
+        # Pytest imports the test module under its package name in this suite.
+        module = sys.modules[name]
+        relative = name.replace(".", "/") + ".py"
+        path = repo / relative
+        assert Path(module.__file__).resolve() == path.resolve()
+        raw = path.read_bytes()
+        assert raw == local._git(repo, "show", expected + ":" + relative)
+        result[relative] = digest(raw)
+    local._check_source(repo, expected)
+    return result
+
+
 @pytest.fixture
-def provision(tmp_path, plan, profile, settings, epoch_case, identities, sample):
+def provision(tmp_path, plan, profile, settings, epoch_case, identities, sample, request):
     args, receipt, _, _, _, _ = profile
     server, ca, _ = settings
     epoch, genesis, _ = epoch_case()
@@ -78,16 +118,29 @@ def provision(tmp_path, plan, profile, settings, epoch_case, identities, sample)
     status_signer = Ed25519PrivateKey.generate()
     status = EpochStatusPolicy("status.test", status_signer.public_key().public_bytes_raw(), 2000)
     scope, head, anchor = args["custody_scope"], args["expected_pin"], epoch.anchor
-    repo = tmp_path / "source-repo"
-    repo.mkdir()
-    def git(*argv):
-        return subprocess.check_output(["git", "-C", str(repo), *argv], stderr=subprocess.DEVNULL).strip()
-    git("init")
-    (repo / "source.txt").write_text("synthetic integration fixture\n")
-    git("add", "source.txt")
-    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-        "-c", "commit.gpgsign=false", "commit", "-m", "fixture")
-    plan.update(source_commit=git("rev-parse", "HEAD").decode(),
+    # Only the explicitly selected agreed profile in dedicated CI uses
+    # the externally fixed actual checkout. Retain existing fixture
+    # repositories for historical/ordinary regression contexts.
+    expected_source = os.environ.get("VERITAS_TRUSTLOG_REHEARSAL_SOURCE_COMMIT")
+    callspec = getattr(request.node, "callspec", None)
+    agreed = callspec is not None and callspec.params.get("identity_profile") == "agreed"
+    if agreed and expected_source is not None:
+        repo = Path(__file__).resolve().parents[2]
+        assert preflight._COMMIT.fullmatch(expected_source)
+        local._check_source(repo, expected_source)
+        source_commit = expected_source
+    else:
+        repo = tmp_path / "source-repo"
+        repo.mkdir()
+        def git(*argv):
+            return subprocess.check_output(["git", "-C", str(repo), *argv], stderr=subprocess.DEVNULL).strip()
+        git("init")
+        (repo / "source.txt").write_text("synthetic integration fixture\n")
+        git("add", "source.txt")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "-c", "commit.gpgsign=false", "commit", "-m", "fixture")
+        source_commit = git("rev-parse", "HEAD").decode()
+    plan.update(source_commit=source_commit,
                 deployment_id=scope.deployment_id, ledger_id=scope.ledger_id,
                 sequence=head.sequence, epoch=anchor.expected_epoch)
     keys = {"root": anchor.root_public_key, "custody": scope.public_key,
@@ -219,7 +272,7 @@ def separated(provision, tmp_path):
 
 @pytest.mark.parametrize("identity_profile", ["shared_baseline", "separated", "agreed"])
 @pytest.mark.parametrize("scenario", ["active", "second_custody_status_revoked"])
-def test_full_measured_network_path(provision, tmp_path, scenario, identity_profile, request, record_property):
+def test_full_measured_network_path(provision, tmp_path, scenario, identity_profile, request, record_property, monkeypatch):
     (raw, pin, repo, materials, originals, args, server, epoch, clock,
      clock_signer, status, status_signer, access, approved, ca) = provision
     common_tls = separation.RoleTLS(ca, server["cert_path"], server["tls_key_path"], access, approved)
@@ -235,6 +288,25 @@ def test_full_measured_network_path(provision, tmp_path, scenario, identity_prof
     plan = json.loads(raw)
     counts = {"clock": 0, "status": 0}
     artifacts = {"clock": [], "status": []}
+    transcripts, returned = [], []
+    source_bindings = None
+    if identity_profile == "agreed":
+        expected_source = os.environ.get("VERITAS_TRUSTLOG_REHEARSAL_SOURCE_COMMIT")
+        if expected_source is not None:
+            assert plan["source_commit"] == expected_source
+            source_bindings = _t3a_source_bindings(repo, expected_source)
+        original_unwrap = wire._unwrap_agreed_response
+
+        def capture_verified_response(response, request_raw, manifest_sha256, policy):
+            native = original_unwrap(response, request_raw, manifest_sha256, policy)
+            # Synthetic public wire data only; no private key, filesystem
+            # path, TLS secret or production identifier is captured.
+            transcripts.append({"request": request_raw.decode("ascii"),
+                                "response": response.decode("ascii"),
+                                "artifact_sha256": digest(native)})
+            return native
+
+        monkeypatch.setattr(wire, "_unwrap_agreed_response", capture_verified_response)
     def clock_observe():
         counts["clock"] += 1
         return "1970-01-01T00:02:00.100Z", 50
@@ -247,10 +319,13 @@ def test_full_measured_network_path(provision, tmp_path, scenario, identity_prof
                 "epoch_sha256": plan["pins"]["epoch_sha256"],
                 "status": "REVOKED" if revoked else "ACTIVE"}
     expected = 4 if scenario == "active" else 3
-    def captured(kind, cb):
+    def captured(kind, cb, caller):
         def request(challenge, nonce):
             artifact = cb(challenge, nonce)
             artifacts[kind].append((challenge, nonce, digest(artifact)))
+            if identity_profile == "agreed":
+                returned.append({"kind": kind, "challenge": challenge, "nonce": nonce,
+                                 "artifact_sha256": digest(artifact), "fixture_caller": caller})
             return artifact
         return request
     with ExitStack() as stack:
@@ -267,15 +342,15 @@ def test_full_measured_network_path(provision, tmp_path, scenario, identity_prof
         common = {"epoch_context": epoch, "trusted_witness_key": args["trusted_witness_key"]}
         custody = stack.enter_context(measured.open_bound_custody(
             raw, pin, repo, materials["custody"], server | common | {
-                "client_access": access, "request_clock_sample": captured("clock", clocks[0]),
-                "status_source": EpochStatusSource(status, captured("status", statuses[0])),
+                "client_access": access, "request_clock_sample": captured("clock", clocks[0], "custody"),
+                "status_source": EpochStatusSource(status, captured("status", statuses[0], "custody")),
             }))
         worker = Thread(target=custody.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         worker.start()
         try:
             config = args | common | {"port": custody.server_port, "ca_pem": ca,
-                "client_identity": approved, "request_clock_sample": captured("clock", clocks[1]),
-                "status_source": EpochStatusSource(status, captured("status", statuses[1]))}
+                "client_identity": approved, "request_clock_sample": captured("clock", clocks[1], "verifier"),
+                "status_source": EpochStatusSource(status, captured("status", statuses[1], "verifier"))}
             if scenario == "active":
                 report = measured.verify_bound_configuration(raw, pin, repo, materials["verifier"], config)
                 for field in ("bounded_snapshot_checks_ok", "signed_history_and_https_matched_twice",
@@ -301,6 +376,27 @@ def test_full_measured_network_path(provision, tmp_path, scenario, identity_prof
             assert len({v[index] for v in values}) == expected
         record_property(kind + "_artifact_count", expected)
     assert {path: digest(path.read_bytes()) for path in originals} == originals
+    if identity_profile == "agreed":
+        assert len(transcripts) == len(returned) == expected * 2
+        def identity(row):
+            return (row["kind"], row["challenge"], row["nonce"], row["artifact_sha256"])
+        keys = []
+        for row in transcripts:
+            obj = json.loads(row["request"])
+            keys.append(identity(obj | {"artifact_sha256": row["artifact_sha256"]}))
+        assert len(set(keys)) == len(keys)
+        assert set(keys) == {identity(row) for row in returned}
+        if source_bindings is not None:
+            assert _t3a_source_bindings(repo, expected_source) == source_bindings
+        evidence = {"format": "trustlog-t3a-synthetic-transcript/v1",
+                    "scenario": scenario, "plan": raw.decode("ascii"), "plan_sha256": pin,
+                    "manifest": manifest.decode("ascii"), "manifest_sha256": manifest_pin,
+                    "policies": {"clock": _policy_bytes(clock).decode("ascii"),
+                                 "status": _policy_bytes(status).decode("ascii")},
+                    "transcripts": transcripts, "returned": returned,
+                    "source_bindings": source_bindings,
+                    "execution_authority": False, "independent_administration_verified": False}
+        record_property("t3a_synthetic_transcript", preflight.canonical_plan(evidence).decode("ascii"))
     record_property("scenario", scenario)
     record_property("plan_sha256", pin)
     record_property("execution_authority", False)
