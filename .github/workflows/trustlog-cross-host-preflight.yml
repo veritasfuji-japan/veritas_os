@@ -98,10 +98,11 @@ jobs:
           set -euo pipefail
           python -c 'import yaml; from veritas_os.governance import external_clock_evidence; from veritas_os.audit import authenticated_epoch_observation, operational_snapshot_verification, custody_head_https_service'
       - name: Compile measured role input source and tests
-        run: python -m py_compile scripts/validation/trustlog_provider_identity_separation_v1.py veritas_os/tests/test_trustlog_measured_integrated_rehearsal.py scripts/validation/trustlog_measured_public_config_v1.py veritas_os/tests/test_trustlog_measured_public_config.py scripts/validation/trustlog_measured_role_inputs_v1.py veritas_os/tests/test_trustlog_measured_role_inputs.py
+        run: python -m py_compile scripts/validation/trustlog_rehearsal_provider_transport_v1.py scripts/validation/trustlog_rehearsal_provider_service_v1.py scripts/validation/trustlog_provider_identity_separation_v1.py veritas_os/tests/test_trustlog_measured_integrated_rehearsal.py scripts/validation/trustlog_measured_public_config_v1.py veritas_os/tests/test_trustlog_measured_public_config.py scripts/validation/trustlog_measured_role_inputs_v1.py veritas_os/tests/test_trustlog_measured_role_inputs.py
       - name: Cross-host preflight and prior-phase regressions
         env:
           VERITAS_RUNTIME_NAMESPACE: test
+          VERITAS_TRUSTLOG_REHEARSAL_SOURCE_COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
@@ -110,7 +111,7 @@ jobs:
           python - <<'PY'
           from xml.etree import ElementTree
           cases = list(ElementTree.parse("reports/cross-host-preflight-tests.xml").iter("testcase"))
-          expected = {"test_trustlog_measured_integrated_rehearsal": 10, "test_trustlog_measured_public_config": 35, "test_trustlog_measured_role_inputs": 20, "test_trustlog_measured_tls_identity": 23, "test_trustlog_rehearsal_provider_service": 44, "test_trustlog_rehearsal_provider_transport": 29, "test_trustlog_cross_host_local_measurement": 48, "test_trustlog_cross_host_preflight": 55, "test_trustlog_cross_process_rehearsal": 4, "test_verifier_transport_deadline": 16, "test_custody_transport_deadline": 22, "test_custody_mtls_access": 19, "test_bounded_clock_lifecycle": 17, "test_authenticated_revocation_enforcement": 21, "test_signed_epoch_status": 36, "test_epoch_bound_operational_snapshot": 21, "test_independent_pin_adoption": 21, "test_durable_epoch_store": 23, "test_trust_epoch_pins": 29, "test_custody_head_https_service": 21, "test_operational_snapshot_verification": 18, "test_signed_clock_observation": 27, "test_external_clock_evidence": 13, "test_durable_head_history": 24, "test_https_pinned_head_observer": 27, "test_composed_snapshot_verification": 20, "test_observed_ledger_linkage": 25, "test_freshness_bound_snapshot": 26, "test_pinned_ledger_linkage": 26, "test_trustlog_verification_scaling": 13}
+          expected = {"test_trustlog_measured_integrated_rehearsal": 82, "test_trustlog_measured_public_config": 35, "test_trustlog_measured_role_inputs": 20, "test_trustlog_measured_tls_identity": 23, "test_trustlog_rehearsal_provider_service": 44, "test_trustlog_rehearsal_provider_transport": 29, "test_trustlog_cross_host_local_measurement": 48, "test_trustlog_cross_host_preflight": 55, "test_trustlog_cross_process_rehearsal": 4, "test_verifier_transport_deadline": 16, "test_custody_transport_deadline": 22, "test_custody_mtls_access": 19, "test_bounded_clock_lifecycle": 17, "test_authenticated_revocation_enforcement": 21, "test_signed_epoch_status": 36, "test_epoch_bound_operational_snapshot": 21, "test_independent_pin_adoption": 21, "test_durable_epoch_store": 23, "test_trust_epoch_pins": 29, "test_custody_head_https_service": 21, "test_operational_snapshot_verification": 18, "test_signed_clock_observation": 27, "test_external_clock_evidence": 13, "test_durable_head_history": 24, "test_https_pinned_head_observer": 27, "test_composed_snapshot_verification": 20, "test_observed_ledger_linkage": 25, "test_freshness_bound_snapshot": 26, "test_pinned_ledger_linkage": 26, "test_trustlog_verification_scaling": 13}
           assert len(cases) == len({(c.get("classname"), c.get("name")) for c in cases}) == sum(expected.values())
           for name, count in expected.items():
               assert sum(name in c.get("classname", "") for c in cases) == count
@@ -118,6 +119,145 @@ jobs:
           PY
           git rev-parse HEAD > reports/source.commit
           sha256sum scripts/validation/trustlog_provider_identity_separation_v1.py veritas_os/tests/test_trustlog_measured_integrated_rehearsal.py scripts/validation/trustlog_measured_public_config_v1.py veritas_os/tests/test_trustlog_measured_public_config.py scripts/validation/trustlog_measured_role_inputs_v1.py veritas_os/tests/test_trustlog_measured_role_inputs.py scripts/validation/trustlog_measured_tls_identity_v1.py veritas_os/tests/test_trustlog_measured_tls_identity.py scripts/validation/trustlog_rehearsal_provider_service_v1.py veritas_os/tests/test_trustlog_rehearsal_provider_service.py scripts/validation/trustlog_rehearsal_provider_transport_v1.py veritas_os/tests/test_trustlog_rehearsal_provider_transport.py scripts/validation/trustlog_cross_host_local_measurement_v1.py veritas_os/tests/test_trustlog_cross_host_local_measurement.py scripts/validation/trustlog_cross_host_preflight_v1.py veritas_os/audit/{custody_transport_deadline,custody_tls_access,authenticated_epoch_observation,signed_epoch_status,operational_epoch_observation,independent_pin_adoption,durable_epoch_store,trust_epoch_pins,custody_head_https_service,operational_snapshot_verification,signed_clock_observation,durable_head_history,https_pinned_head_observer,composed_snapshot_verification,observed_ledger_linkage,freshness_bound_snapshot,pinned_ledger_linkage,trustlog_verify,artifact_linkage}.py veritas_os/governance/external_clock_evidence.py veritas_os/logging/encryption.py veritas_os/tests/{test_trustlog_cross_host_preflight,test_trustlog_cross_process_rehearsal,test_verifier_transport_deadline,test_custody_transport_deadline,test_custody_mtls_access,test_bounded_clock_lifecycle,test_authenticated_revocation_enforcement,test_signed_epoch_status,test_epoch_bound_operational_snapshot,test_independent_pin_adoption,test_durable_epoch_store,test_trust_epoch_pins,test_custody_head_https_service,test_operational_snapshot_verification,test_signed_clock_observation,test_external_clock_evidence,test_durable_head_history,test_https_pinned_head_observer,test_composed_snapshot_verification,test_observed_ledger_linkage,test_freshness_bound_snapshot,test_pinned_ledger_linkage,test_trustlog_verification_scaling}.py > reports/source.sha256
+      - name: Reverify retained v2 receipt transcripts against checkout
+        env:
+          VERITAS_RUNTIME_NAMESPACE: test
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from xml.etree import ElementTree
+          from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+          from scripts.validation import trustlog_cross_host_preflight_v1 as preflight
+          from scripts.validation import trustlog_cross_host_local_measurement_v1 as local
+          from scripts.validation import trustlog_provider_identity_separation_v1 as separation
+          from scripts.validation import trustlog_rehearsal_provider_transport_v1 as wire
+          from scripts.validation import trustlog_rehearsal_provider_service_v1 as service
+          from veritas_os.audit.signed_clock_observation import SignedClockPolicy, CLOCK_DOMAIN
+          from veritas_os.audit.signed_epoch_status import EpochStatusPolicy, STATUS_DOMAIN
+          from hashlib import sha256
+          def digest(raw):
+              return sha256(raw).hexdigest()
+          def decode(raw):
+              obj = json.loads(raw, object_pairs_hook=preflight._unique, parse_constant=preflight._constant)
+              assert preflight.canonical_plan(obj) == raw
+              return obj
+          cases = list(ElementTree.parse("reports/cross-host-preflight-tests.xml").iter("testcase"))
+          evidence = {}
+          caller_evidence = {}
+          repo = Path.cwd().resolve()
+          expected_source = os.environ["GITHUB_SHA"]
+          local._check_source(repo, expected_source)
+          for case in cases:
+              props = [(p.get("name"), p.get("value")) for p in case.findall("properties/property")
+                       if p.get("name") in ("t3a_synthetic_transcript", "t3b_synthetic_transcript")]
+              if not props:
+                  continue
+              assert len(props) == 1
+              caller_profile = props[0][0] == "t3b_synthetic_transcript"
+              target = caller_evidence if caller_profile else evidence
+              row = decode(props[0][1].encode("ascii"))
+              assert row["format"] == ("trustlog-t3b-synthetic-transcript/v1" if caller_profile
+                                       else "trustlog-t3a-synthetic-transcript/v1")
+              scenario = row["scenario"]
+              assert scenario in ("active", "second_custody_status_revoked")
+              assert scenario not in target
+              profile = "caller_separated" if caller_profile else "agreed"
+              assert case.get("name") == "test_full_measured_network_path[" + scenario + "-" + profile + "]"
+              plan_raw, manifest_raw = row["plan"].encode("ascii"), row["manifest"].encode("ascii")
+              pin, manifest_pin = row["plan_sha256"], row["manifest_sha256"]
+              preflight.validate_plan(plan_raw, pin)
+              plan = decode(plan_raw)
+              assert plan["source_commit"] == expected_source
+              validator = separation.validate_caller_manifest if caller_profile else separation.validate_manifest
+              roles = validator(plan_raw, pin, manifest_raw, manifest_pin)
+              assert row["execution_authority"] is row["independent_administration_verified"] is False
+              sources = row["source_bindings"]
+              assert type(sources) is dict and len(sources) == 14
+              for name, sha in sources.items():
+                  assert name in {line.split(maxsplit=1)[1] for line in Path("reports/source.sha256").read_text().splitlines()} or name == "veritas_os/tests/test_trustlog_measured_integrated_rehearsal.py"
+                  assert digest((repo / name).read_bytes()) == sha
+                  assert digest(local._git(repo, "show", expected_source + ":" + name)) == sha
+              policies = {}
+              for kind, cls, domain in (("clock", SignedClockPolicy, CLOCK_DOMAIN), ("status", EpochStatusPolicy, STATUS_DOMAIN)):
+                  raw = row["policies"][kind].encode("ascii")
+                  obj = decode(raw)
+                  assert obj.pop("domain") == domain
+                  obj["public_key"] = bytes.fromhex(obj["public_key"])
+                  policy = cls(**obj)
+                  assert digest(raw) == policy.identity() == plan["pins"][kind + "_policy_sha256"]
+                  assert digest(policy.public_key) == plan["key_sha256"][kind]
+                  policies[kind] = policy
+              expected = 4 if scenario == "active" else 3
+              assert len(row["transcripts"]) == len(row["returned"]) == expected * 2
+              observed = []
+              status_values = []
+              claimed_peers = []
+              claimed_requests = {}
+              for item in row["transcripts"]:
+                  req = item["request"].encode("ascii")
+                  response = item["response"].encode("ascii")
+                  obj = decode(req)
+                  kind = obj["kind"]
+                  policy = policies[kind]
+                  if caller_profile:
+                      peer = (obj["caller"], separation.caller_leaf(roles[kind], obj["caller"])["der_sha256"])
+                      service._parse_request(req, plan, pin, kind, policy, manifest_pin, peer)
+                      claimed_peers.append(list(peer))
+                      assert digest(req) not in claimed_requests
+                      claimed_requests[digest(req)] = peer
+                      matches = [x for x in row["returned"] if x["kind"] == kind and x["challenge"] == obj["challenge"]
+                                 and x["nonce"] == obj["nonce"] and x["artifact_sha256"] == item["artifact_sha256"]]
+                      assert len(matches) == 1 and matches[0]["fixture_caller"] == peer[0]
+                  else:
+                      service._parse_request(req, plan, pin, kind, policy, manifest_pin)
+                  artifact = wire._unwrap_agreed_response(response, req, manifest_pin, policy)
+                  assert digest(artifact) == item["artifact_sha256"]
+                  native = decode(artifact)
+                  payload = native["payload"]
+                  Ed25519PublicKey.from_public_bytes(policy.public_key).verify(
+                      bytes.fromhex(native["signature"]), preflight.canonical_plan(payload))
+                  assert payload["provider_id"] == policy.provider_id
+                  assert payload["challenge_id"] == obj["challenge"]
+                  assert payload["challenge_nonce_hash"] == digest(obj["nonce"].encode("ascii"))
+                  assert payload["domain"] == (CLOCK_DOMAIN if kind == "clock" else STATUS_DOMAIN)
+                  if kind == "status":
+                      status_values.append(payload["status"])
+                      assert payload["policy_sha256"] == policy.identity()
+                  observed.append((kind, obj["challenge"], obj["nonce"], digest(artifact)))
+              assert len(set(observed)) == len(observed)
+              assert len({x[1] for x in observed}) == len(observed)
+              assert len({x[2] for x in observed}) == len(observed)
+              assert sum(x[0] == "clock" for x in observed) == expected
+              assert sum(x[0] == "status" for x in observed) == expected
+              assert status_values == (["ACTIVE"] * 4 if scenario == "active" else ["ACTIVE", "ACTIVE", "REVOKED"])
+              assert set(observed) == {(x["kind"], x["challenge"], x["nonce"], x["artifact_sha256"]) for x in row["returned"]}
+              # Caller labels are fixture observations, not authenticated identities.
+              assert {x["fixture_caller"] for x in row["returned"]} == {"custody", "verifier"}
+              if caller_profile:
+                  assert sorted(claimed_peers) == sorted(row["authenticated_peers"])
+                  assert len({x[1] for x in claimed_peers}) == 4
+                  assert len(row["authenticated_requests"]) == len(claimed_requests)
+                  assert {x["request_sha256"]: (x["caller"], x["client_leaf_sha256"])
+                          for x in row["authenticated_requests"]} == claimed_requests
+              target[scenario] = row
+          assert set(evidence) == set(caller_evidence) == {"active", "second_custody_status_revoked"}
+          local._check_source(repo, expected_source)
+          result = {"format": "trustlog-t3a-synthetic-evidence/v1",
+                    "source_commit": expected_source, "scenarios": evidence,
+                    "receipt_count": 14, "receipt_signature_and_binding_rechecked": True,
+                    "native_signature_rechecked": True,
+                    "execution_authority": False, "independent_administration_verified": False,
+                    "cross_host_rehearsal_executed": False}
+          Path("reports/t3a-synthetic-transcripts.json").write_bytes(preflight.canonical_plan(result))
+          print("T3A exact synthetic receipt transcript recheck: 14/14")
+          caller_result = dict(result, format="trustlog-t3b-synthetic-evidence/v1",
+                               scenarios=caller_evidence)
+          Path("reports/t3b-synthetic-transcripts.json").write_bytes(preflight.canonical_plan(caller_result))
+          print("T3B exact caller-bound synthetic receipt transcript recheck: 14/14")
+          PY
       - uses: actions/upload-artifact@v4
         with:
           name: trustlog-cross-host-preflight-${{ github.sha }}
