@@ -103,7 +103,10 @@ def validate_manifest(plan_raw, plan_sha256, manifest_raw, expected_manifest_sha
     No authority seal. The runtime consumer must compare its own actual
     material against the returned role, including at certificate load.
     """
-    plan = preflight.validate_plan(plan_raw, plan_sha256)
+    # validate_plan returns a diagnostic report, not the validated plan.
+    # Parse the same immutable bytes only after the full pinned validation.
+    preflight.validate_plan(plan_raw, plan_sha256)
+    plan = json.loads(plan_raw)
     _require_manifest_pin(manifest_raw, expected_manifest_sha256)
     preflight._check_json_depth(manifest_raw)
     try:
