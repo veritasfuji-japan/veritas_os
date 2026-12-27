@@ -20,6 +20,7 @@ from time import monotonic
 from scripts.validation import trustlog_cross_host_preflight_v1 as preflight
 from scripts.validation import trustlog_cross_host_local_measurement_v1 as local
 from scripts.validation import trustlog_measured_tls_identity_v1 as measured_tls
+from scripts.validation import trustlog_provider_identity_separation_v1 as separation
 from veritas_os.audit.custody_transport_deadline import ConnectionDeadline
 from veritas_os.audit.signed_clock_observation import SignedClockPolicy
 from veritas_os.audit.signed_epoch_status import EpochStatusPolicy
@@ -99,11 +100,25 @@ def _endpoint_identity(endpoint, plan_sha256, cert_digest):
     })).hexdigest()
 
 
-def _require_endpoint(endpoint, plan_sha256, expected_endpoint_sha256):
+def _require_endpoint(endpoint, plan_sha256, expected_endpoint_sha256, manifest_role=None):
     if not preflight._digest(expected_endpoint_sha256):
         raise ProviderTransportError("provider_external_endpoint_pin_required")
+    if manifest_role is not None and (
+        endpoint.ca_sha256 != manifest_role["server_ca"]["pem_sha256"]
+        or endpoint.leaf_sha256 != manifest_role["server_leaf"]["der_sha256"]
+        or _endpoint_identity(endpoint, plan_sha256, manifest_role["client_leaf"]["pem_sha256"])
+        != expected_endpoint_sha256
+    ):
+        raise ProviderTransportError("provider_manifest_endpoint_mismatch")
     if endpoint_identity(endpoint, plan_sha256) != expected_endpoint_sha256:
         raise ProviderTransportError("provider_endpoint_pin_mismatch")
+    if manifest_role is not None:
+        try:
+            separation.require_pem_identity(endpoint.ca_pem.encode("ascii"), manifest_role["server_ca"])
+            _, captured = measured_tls._capture(endpoint.client_cert)
+            separation.require_pem_identity(captured, manifest_role["client_leaf"])
+        except (OSError, ValueError):
+            raise ProviderTransportError("provider_manifest_local_identity_mismatch") from None
 
 
 def _read_exact(connection, deadline, size):
@@ -122,9 +137,9 @@ def _frame(data):
     return len(data).to_bytes(4, "big") + data
 
 
-def _request(endpoint, data, plan_sha256, expected_endpoint_sha256):
+def _request(endpoint, data, plan_sha256, expected_endpoint_sha256, manifest_role=None):
     deadline = ConnectionDeadline(monotonic(), endpoint.timeout_ms / 1000)
-    _require_endpoint(endpoint, plan_sha256, expected_endpoint_sha256)
+    _require_endpoint(endpoint, plan_sha256, expected_endpoint_sha256, manifest_role)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.hostname_checks_common_name = False
@@ -132,12 +147,14 @@ def _request(endpoint, data, plan_sha256, expected_endpoint_sha256):
     # No ambient root, DNS lookup, proxy, public address or automatic retry.
     # Certificate/key provisioning is trusted local operator configuration.
     def require_captured(digest):
+        if manifest_role is not None and digest != manifest_role["client_leaf"]["pem_sha256"]:
+            raise ProviderTransportError("provider_manifest_client_certificate_mismatch")
         if _endpoint_identity(endpoint, plan_sha256, digest) != expected_endpoint_sha256:
             raise ProviderTransportError("provider_endpoint_pin_mismatch")
 
     measured_tls.load_measured_identity(
         context, endpoint.client_cert, endpoint.client_key, require_captured)
-    _require_endpoint(endpoint, plan_sha256, expected_endpoint_sha256)
+    _require_endpoint(endpoint, plan_sha256, expected_endpoint_sha256, manifest_role)
     deadline.remaining()
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as raw:
         deadline.arm(raw)
@@ -148,6 +165,11 @@ def _request(endpoint, data, plan_sha256, expected_endpoint_sha256):
             leaf = conn.getpeercert(binary_form=True)
             if not leaf or sha256(leaf).hexdigest() != endpoint.leaf_sha256:
                 raise ProviderTransportError("provider_peer_pin_mismatch")
+            if manifest_role is not None:
+                try:
+                    separation.require_peer_identity(leaf, manifest_role["server_leaf"])
+                except preflight.PlanError:
+                    raise ProviderTransportError("provider_manifest_peer_identity_mismatch") from None
             deadline.arm(conn)
             conn.sendall(_frame(data))
             deadline.remaining()
@@ -161,6 +183,25 @@ def _request(endpoint, data, plan_sha256, expected_endpoint_sha256):
 
 
 def bind_provider(plan_raw, expected_sha256, policy, endpoint, *, expected_endpoint_sha256):
+    """Legacy synthetic reference profile; does not claim manifest admission."""
+    return _bind_provider(plan_raw, expected_sha256, policy, endpoint,
+                          expected_endpoint_sha256=expected_endpoint_sha256)
+
+
+def bind_manifest_provider(plan_raw, expected_sha256, policy, endpoint, *,
+                           manifest_raw, expected_manifest_sha256, expected_endpoint_sha256):
+    """Manifest-bound synthetic profile; no fallback to the legacy entrypoint."""
+    roles = separation.validate_manifest(plan_raw, expected_sha256, manifest_raw,
+                                         expected_manifest_sha256)
+    if type(endpoint) is not Endpoint:
+        raise ProviderTransportError("provider_endpoint_invalid")
+    return _bind_provider(plan_raw, expected_sha256, policy, endpoint,
+                          expected_endpoint_sha256=expected_endpoint_sha256,
+                          manifest_role=roles[endpoint.kind])
+
+
+def _bind_provider(plan_raw, expected_sha256, policy, endpoint, *,
+                   expected_endpoint_sha256, manifest_role=None):
     """Bind actual immutable policy to frozen plan, return bounded callback.
 
     The separate externally retained endpoint digest binds provider TLS
@@ -181,7 +222,7 @@ def bind_provider(plan_raw, expected_sha256, policy, endpoint, *, expected_endpo
     ):
         raise ProviderTransportError("provider_policy_binding_mismatch")
 
-    _require_endpoint(endpoint, expected_sha256, expected_endpoint_sha256)
+    _require_endpoint(endpoint, expected_sha256, expected_endpoint_sha256, manifest_role)
     lock = Lock()
     used = set()
 
@@ -206,7 +247,7 @@ def bind_provider(plan_raw, expected_sha256, policy, endpoint, *, expected_endpo
         if len(data) > MAX_REQUEST:
             raise ProviderTransportError("provider_request_size_invalid")
         try:
-            return _request(endpoint, data, expected_sha256, expected_endpoint_sha256)
+            return _request(endpoint, data, expected_sha256, expected_endpoint_sha256, manifest_role)
         except (OSError, ValueError) as exc:
             if isinstance(exc, ProviderTransportError):
                 raise
