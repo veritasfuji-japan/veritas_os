@@ -73,3 +73,41 @@ actual TLS peer SPKI refusal cases. No observation callback or usable
 artifact is allowed for these peer failures. 21 added cases in total;
 754 expected tests (733 retained). Full cross-role socket substitution
 and same-key reissue tests remain T2. No new trust enrollment or guarantee.
+
+
+## T2 — actual TLS counterexamples and manifest agreement diagnostic (HOLD)
+
+Exact parent a982225025fb9d1200e21e1896bf9f17e992e130 (unmerged #2762); main bc77957c3afa224dd3cde4879538bcd418265122.
+Only tests, exact expected inventory and this document change relative to T1.
+
+- Two cross-role live-listener connections (clock to status and status to
+  clock): locally valid and pinned source configuration with the other
+  service's actual port. The live service must return REFUSED.
+- Four direct TLS peer negatives: wrong client CA/leaf and wrong signed
+  protocol request role for each service. The latter must complete TLS
+  before the wrong request is sent. For all six socket negatives the same
+  listener must subsequently send an authentic challenge-bound artifact
+  for a correct role, with exactly one observation total and results
+  REFUSED then ARTIFACT_SENT. No observation for the negative.
+- Two actual OpenSSL reissued certs using a different role's existing CSR
+  and key, with valid CA chains, unique DER identities and equal SPKI.
+  Require rejection by the existing manifest separation contract.
+- One explicit diagnostic: two valid separately pinned manifests agree on
+  the clock role but differ on the status role. Existing clock transport
+  does not send the complete manifest digest, so it is expected to accept
+  the clock request. This is a known limitation, not a security success.
+  The test records the actual discrepancy, both manifest hashes and
+  global_manifest_agreement_verified=False. Do not treat this case as
+  evidence of bilateral manifest agreement. Do not remove it merely to
+  make a future gate green; review its expected outcome when implementing
+  an explicit shared manifest agreement contract.
+
+Eight refusal cases and one limitation observation added; expected 763
+test cases (754 retained + 9). No new provider or production behavior,
+no root enrollment, no independent administration, no execution authority,
+no host attestation. Actual tests not yet executed for this revision.
+The existing protocol binds plan, role and policy but not the whole
+identity manifest across peers. T1/T2 remain Draft/HOLD; full manifest
+agreement and caller identity separation remain open. Do not merge based
+on a green diagnostic suite. CAGE historical review and dependency audits
+remain mandatory, unmodified and unresolved.

@@ -7,12 +7,13 @@ from dataclasses import asdict, replace
 from hashlib import sha256
 import json
 import sqlite3
+import socket
 import ssl
 import subprocess
 from threading import Thread
 
 import pytest
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
 from scripts.validation import trustlog_cross_host_preflight_v1 as preflight
 from scripts.validation import trustlog_measured_public_config_v1 as measured
@@ -536,3 +537,211 @@ def test_manifest_peer_spki_refused_over_actual_tls(provision, separated, tmp_pa
             assert not worker.is_alive()
     assert results == ["REFUSED"]
     assert observations == []
+
+
+# T2: bounded actual socket counterexamples with a positive control.
+def _t2_policy(provision, kind):
+    return provision[8:10] if kind == "clock" else provision[10:12]
+
+
+def _t2_service(provision, kind, material, *, connections):
+    raw, pin = provision[:2]
+    policy, signer = _t2_policy(provision, kind)
+    config = dict(expected_sha256=pin, policy=policy, access=material.access,
+                  cert_path=material.cert_path, port=0, timeout_ms=3000,
+                  max_observations=1, max_connections=connections)
+    return dict(plan_raw=raw, signer=signer, key_path=material.key_path,
+                expected_service_sha256=service.service_identity(**config), **config)
+
+
+def _t2_observe(provision, kind, observations):
+    plan = json.loads(provision[0])
+    def observe():
+        observations.append(kind)
+        if kind == "clock":
+            return "1970-01-01T00:02:00.100Z", 50
+        return {"deployment_id": plan["deployment_id"], "ledger_id": plan["ledger_id"],
+                "root_key_sha256": plan["key_sha256"]["root"],
+                "genesis_sha256": plan["pins"]["genesis_sha256"], "epoch": plan["epoch"],
+                "epoch_sha256": plan["pins"]["epoch_sha256"], "status": "ACTIVE"}
+    return observe
+
+
+def _t2_bind(provision, kind, material, port, manifest, manifest_pin):
+    raw, pin = provision[:2]
+    policy, _ = _t2_policy(provision, kind)
+    endpoint = replace(_endpoint_for(material, port=port), kind=kind)
+    return wire.bind_manifest_provider(raw, pin, policy, endpoint,
+        manifest_raw=manifest, expected_manifest_sha256=manifest_pin,
+        expected_endpoint_sha256=wire.endpoint_identity(endpoint, pin))
+
+
+def _t2_positive(request, provision, kind):
+    challenge, nonce = "t2-positive", "d" * 64
+    artifact = json.loads(request(challenge, nonce))
+    payload = artifact["payload"]
+    policy, _ = _t2_policy(provision, kind)
+    Ed25519PublicKey.from_public_bytes(policy.public_key).verify(
+        bytes.fromhex(artifact["signature"]), preflight.canonical_plan(payload))
+    assert payload["domain"] == (CLOCK_DOMAIN if kind == "clock" else STATUS_DOMAIN)
+    assert payload["provider_id"] == policy.provider_id
+    assert payload["challenge_id"] == challenge
+    assert payload["challenge_nonce_hash"] == digest(nonce.encode("ascii"))
+    return digest(preflight.canonical_plan(artifact))
+
+
+@contextmanager
+def _t2_listener(provision, kind, material, manifest, manifest_pin, directory,
+                 observations, results, *, connections):
+    directory.mkdir(mode=0o700)
+    with service.open_manifest_provider_service(
+            **_t2_service(provision, kind, material, connections=connections),
+            observe=_t2_observe(provision, kind, observations), session_directory=directory,
+            manifest_raw=manifest, expected_manifest_sha256=manifest_pin) as listener:
+        def worker():
+            for _ in range(connections):
+                results.append(listener.serve_one())
+        thread = Thread(target=worker, daemon=True)
+        thread.start()
+        try:
+            yield listener
+        finally:
+            thread.join(timeout=connections * 7)
+            assert not thread.is_alive()
+    assert len(list(directory.iterdir())) == 1
+
+
+@pytest.mark.parametrize("source", ["clock", "status"])
+def test_t2_cross_role_endpoint_actual_tls(provision, separated, tmp_path, source, record_property):
+    materials, manifest, manifest_pin = separated
+    target = "status" if source == "clock" else "clock"
+    observations, results = [], []
+    with _t2_listener(provision, target, materials[target], manifest, manifest_pin,
+            tmp_path / "cross-role", observations, results, connections=2) as listener:
+        # Keep the source role's complete valid TLS configuration and policy,
+        # but pin its port to the other role's live listener. Admission passes;
+        # the actual TLS connection must refuse, not merely a config comparison.
+        wrong = _t2_bind(provision, source, materials[source], listener.port, manifest, manifest_pin)
+        with pytest.raises(wire.ProviderTransportError):
+            wrong("t2-cross-role", "a" * 64)
+        right = _t2_bind(provision, target, materials[target], listener.port, manifest, manifest_pin)
+        record_property("positive_artifact_sha256", _t2_positive(right, provision, target))
+    assert results == ["REFUSED", "ARTIFACT_SENT"]
+    assert observations == [target]
+    record_property("cross_role", source + "_to_" + target)
+    record_property("manifest_sha256", manifest_pin)
+
+
+def _t2_raw_request(provision, kind):
+    raw, pin = provision[:2]
+    policy, _ = _t2_policy(provision, kind)
+    return preflight.canonical_plan({
+        "format": "trustlog-rehearsal-provider-request/v1", "kind": kind,
+        "session_id": json.loads(raw)["session_id"], "plan_sha256": pin,
+        "policy_sha256": policy.identity(), "challenge": "t2-raw", "nonce": "b" * 64,
+    })
+
+
+@pytest.mark.parametrize("target", ["clock", "status"])
+@pytest.mark.parametrize("fault", ["wrong_client", "wrong_request_role"])
+def test_t2_raw_tls_refuses_wrong_client_or_request(provision, separated, tmp_path,
+                                                 target, fault, record_property):
+    materials, manifest, manifest_pin = separated
+    other = "status" if target == "clock" else "clock"
+    actual = materials[target]
+    client = materials[other].client if fault == "wrong_client" else actual.client
+    request_kind = other if fault == "wrong_request_role" else target
+    observations, results = [], []
+    with _t2_listener(provision, target, actual, manifest, manifest_pin,
+            tmp_path / "raw-negative", observations, results, connections=2) as listener:
+        # Test-only peer deliberately bypasses the client entrypoint. The real
+        # service must enforce peer authentication and request role itself.
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.hostname_checks_common_name = False
+        context.load_verify_locations(cadata=actual.server_ca)
+        context.load_cert_chain(client.cert_path, client.key_path)
+        handshake = False
+        response = b""
+        with socket.create_connection(("127.0.0.1", listener.port), timeout=4) as sock:
+            try:
+                with context.wrap_socket(sock, server_hostname="localhost") as conn:
+                    handshake = True
+                    assert digest(conn.getpeercert(binary_form=True)) == actual.client.server_leaf_sha256
+                    conn.sendall(wire._frame(_t2_raw_request(provision, request_kind)))
+                    response = conn.recv(1)
+            except (ssl.SSLError, ConnectionResetError, BrokenPipeError):
+                # TLS 1.3 may report client-auth failure after local handshake.
+                pass
+        assert response == b""
+        if fault == "wrong_request_role":
+            assert handshake, "request-role negative must reach authenticated TLS"
+        right = _t2_bind(provision, target, actual, listener.port, manifest, manifest_pin)
+        record_property("positive_artifact_sha256", _t2_positive(right, provision, target))
+    assert results == ["REFUSED", "ARTIFACT_SENT"]
+    assert observations == [target]
+    record_property("fault", fault)
+    record_property("target_role", target)
+
+
+@pytest.mark.parametrize("side", ["server", "client"])
+def test_t2_real_reissued_certificate_same_spki_refused(provision, separated, tmp_path, side):
+    raw, pin = provision[:2]
+    materials, _, _ = separated
+    materials = dict(materials)
+    clock, status = materials["clock"], materials["status"]
+    # Reissue the status key's real CSR under the clock role CA. Prove the
+    # new cert chains to that CA, DER differs, and SPKI is genuinely reused.
+    origin = status.cert_path if side == "server" else status.client.cert_path
+    authority = clock.cert_path.parent if side == "server" else clock.client.cert_path.parent
+    csr = origin.parent / (side + ".csr")
+    issued = tmp_path / ("reissued-" + side + ".pem")
+    subprocess.run(["openssl", "x509", "-req", "-days", "1", "-in", str(csr),
+                    "-CA", str(authority / "ca.pem"), "-CAkey", str(authority / "ca.key"),
+                    "-set_serial", "123456789", "-out", str(issued),
+                    "-extfile", str(authority / "ext.cnf")], check=True, capture_output=True)
+    subprocess.run(["openssl", "verify", "-purpose", "sslserver" if side == "server" else "sslclient",
+                    "-CAfile", str(authority / "ca.pem"), str(issued)], check=True, capture_output=True)
+    before, after = separation._cert(origin.read_bytes()), separation._cert(issued.read_bytes())
+    assert before["der_sha256"] != after["der_sha256"]
+    assert before["pem_sha256"] != after["pem_sha256"]
+    assert before["spki_sha256"] == after["spki_sha256"]
+    if side == "server":
+        materials["clock"] = replace(clock, cert_path=issued, key_path=status.key_path,
+            client=replace(clock.client, server_leaf_sha256=after["der_sha256"]))
+    else:
+        materials["clock"] = replace(clock, client=replace(clock.client, cert_path=issued,
+            key_path=status.client.key_path),
+            access=replace(clock.access, allowed_client_sha256=(after["der_sha256"],)))
+    candidate = separation.manifest_bytes(pin, materials)
+    # All certificate digests remain unique; only the SPKI collision rejects.
+    roles = json.loads(candidate)["roles"]
+    assert len({v["der_sha256"] for fields in roles.values() for v in fields.values()}) == 12
+    with pytest.raises(preflight.PlanError, match="provider_identity_reused"):
+        separation.require_separation(raw, pin, candidate, digest(candidate), materials)
+
+
+def test_t2_diagnostic_nonlocal_manifest_disagreement_not_wire_bound(
+        provision, separated, tmp_path, record_property):
+    """Known limitation, NOT a safety pass: document cross-manifest acceptance."""
+    raw, pin = provision[:2]
+    materials, manifest, manifest_pin = separated
+    alternate = dict(materials)
+    alternate["status"] = _separate_material(tmp_path / "alternate-status")
+    changed = separation.manifest_bytes(pin, alternate)
+    changed_pin = digest(changed)
+    assert changed_pin != manifest_pin
+    old = separation.validate_manifest(raw, pin, manifest, manifest_pin)
+    new = separation.require_separation(raw, pin, changed, changed_pin, alternate)
+    assert old["clock"] == new["clock"] and old["status"] != new["status"]
+    observations, results = [], []
+    with _t2_listener(provision, "clock", materials["clock"], manifest, manifest_pin,
+            tmp_path / "manifest-disagreement", observations, results, connections=1) as listener:
+        request = _t2_bind(provision, "clock", materials["clock"], listener.port, changed, changed_pin)
+        record_property("observed_artifact_sha256", _t2_positive(request, provision, "clock"))
+    assert observations == ["clock"] and results == ["ARTIFACT_SENT"]
+    record_property("diagnostic", "DIFFERENT_NONLOCAL_MANIFEST_ACCEPTED")
+    record_property("client_manifest_sha256", changed_pin)
+    record_property("server_manifest_sha256", manifest_pin)
+    record_property("global_manifest_agreement_verified", False)
+    record_property("execution_authority", False)
