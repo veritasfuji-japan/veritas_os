@@ -148,8 +148,9 @@ def _build_handler(plan_raw, expected_sha256, policy, signer, observe, max_obser
             raise ProviderServiceError("provider_artifact_size_invalid")
         if manifest_sha256 is not None:
             receipt = wire.agreement_receipt(raw, manifest_sha256, artifact)
-            artifact = _bytes({"receipt": receipt, "signature": signer.sign(_bytes(receipt)).hex(),
-                               "artifact": artifact.decode("ascii")})
+            artifact = plan_contract.canonical_plan({
+                "receipt": receipt, "signature": signer.sign(plan_contract.canonical_plan(receipt)).hex(),
+                "artifact": artifact.decode("ascii")})
         deadline.remaining()
         if not 0 < len(artifact) <= wire.MAX_ARTIFACT:
             raise ProviderServiceError("provider_artifact_size_invalid")

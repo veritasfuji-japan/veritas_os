@@ -874,3 +874,64 @@ def test_t2b_signed_receipt_refusal(sample, fault):
         raw += b" "
     with pytest.raises(wire.ProviderTransportError, match="provider_manifest_receipt_invalid"):
         wire._unwrap_agreed_response(raw, request, manifest_pin, policy)
+
+
+@pytest.mark.parametrize("fault", ["missing_manifest", "legacy_format", "duplicate_manifest"])
+def test_t2b_invalid_request_does_not_consume_observation(provision, separated, fault):
+    raw, pin = provision[:2]
+    _, _, manifest_pin = separated
+    policy, signer = _t2_policy(provision, "clock")
+    observations = []
+    handle = service._build_handler(raw, pin, policy, signer,
+        _t2_observe(provision, "clock", observations), 1, manifest_pin)
+    obj = json.loads(_t2_raw_request(provision, "clock"))
+    obj.update(format=wire.AGREED_REQUEST, manifest_sha256=manifest_pin)
+    good = preflight.canonical_plan(obj)
+    bad_obj = dict(obj)
+    if fault == "missing_manifest":
+        del bad_obj["manifest_sha256"]
+    elif fault == "legacy_format":
+        bad_obj["format"] = "trustlog-rehearsal-provider-request/v1"
+    bad = preflight.canonical_plan(bad_obj)
+    if fault == "duplicate_manifest":
+        bad = good[:-1] + b',"manifest_sha256":"' + manifest_pin.encode("ascii") + b'"}'
+    with pytest.raises(service.ProviderServiceError, match="provider_request_"):
+        handle(bad, service.ConnectionDeadline(service.monotonic(), 2))
+    assert observations == []
+    # Same challenge/nonce must still work: invalid admission did not consume
+    # either the observation budget or its replay identity.
+    response = handle(good, service.ConnectionDeadline(service.monotonic(), 2))
+    native = wire._unwrap_agreed_response(response, good, manifest_pin, policy)
+    assert json.loads(native)["payload"]["challenge_id"] == obj["challenge"]
+    assert observations == ["clock"]
+
+
+def test_t2b_receipt_verification_is_inside_original_deadline(provision, separated, tmp_path, monkeypatch):
+    materials, manifest, manifest_pin = separated
+    observations, results, verified = [], [], []
+    original_deadline = wire.ConnectionDeadline
+    original_unwrap = wire._unwrap_agreed_response
+
+    class ExpiringAfterReceipt(original_deadline):
+        def remaining(self):
+            if verified:
+                raise TimeoutError("deterministic deadline boundary")
+            return super().remaining()
+
+    def verify(*args):
+        artifact = original_unwrap(*args)
+        verified.append(True)
+        return artifact
+
+    # Actual TLS and signature verification, deterministic expiry at the
+    # boundary after verification. Not a physical-clock accuracy test.
+    monkeypatch.setattr(wire, "ConnectionDeadline", ExpiringAfterReceipt)
+    monkeypatch.setattr(wire, "_unwrap_agreed_response", verify)
+    with _t2_listener(provision, "clock", materials["clock"], manifest, manifest_pin,
+            tmp_path / "deadline-receipt", observations, results, connections=1, agreed=True) as listener:
+        request = _t2_bind(provision, "clock", materials["clock"], listener.port, manifest, manifest_pin,
+                           agreed=True)
+        with pytest.raises(wire.ProviderTransportError, match="provider_transport_unavailable"):
+            request("receipt-deadline", "a" * 64)
+    assert verified == [True]
+    assert results == ["ARTIFACT_SENT"] and observations == ["clock"]

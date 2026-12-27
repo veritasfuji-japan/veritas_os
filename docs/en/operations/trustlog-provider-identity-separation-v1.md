@@ -147,3 +147,18 @@ client-to-v1 service refusal cases, and eight receipt validation negatives
 with positive exact-byte control. Expected 781 cases (765 + 16).
 No product or authorization modifications. Local execution and CI pending.
 No merge; CAGE and dependency audit requirements unchanged.
+
+
+### T2B follow-up: deadline and admission precision
+
+Verify the response receipt inside the original transport deadline; no
+new timing budget is started. Use the same wire canonicalization for
+receipt signing and envelope serialization on both ends, leaving native
+artifact serialization unchanged. Add three malformed admission controls
+(missing manifest, legacy format with manifest, duplicate manifest)
+followed by a valid request with the same challenge/nonce to demonstrate
+no observation/replay consumption before admission, plus a deterministic
+client deadline refusal after actual TLS and receipt verification. The
+latter can occur after the service has sent an artifact: no usable client
+result, not a claim of no observation or rollback. Expected 785 cases
+(765 retained + 20), superseding 781. HOLD.

@@ -142,7 +142,8 @@ def _frame(data):
     return len(data).to_bytes(4, "big") + data
 
 
-def _request(endpoint, data, plan_sha256, expected_endpoint_sha256, manifest_role=None):
+def _request(endpoint, data, plan_sha256, expected_endpoint_sha256, manifest_role=None,
+             response_validator=None):
     deadline = ConnectionDeadline(monotonic(), endpoint.timeout_ms / 1000)
     _require_endpoint(endpoint, plan_sha256, expected_endpoint_sha256, manifest_role)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -183,6 +184,9 @@ def _request(endpoint, data, plan_sha256, expected_endpoint_sha256, manifest_rol
                 raise ProviderTransportError("provider_frame_size_invalid")
             artifact = _read_exact(conn, deadline, size)
             deadline.remaining()
+            if response_validator is not None:
+                artifact = response_validator(artifact)
+                deadline.remaining()
             # One frame per connection. No claim about bytes sent after it.
             return artifact
 
@@ -302,10 +306,12 @@ def _bind_provider(plan_raw, expected_sha256, policy, endpoint, *,
         if len(data) > MAX_REQUEST:
             raise ProviderTransportError("provider_request_size_invalid")
         try:
-            artifact = _request(endpoint, data, expected_sha256, expected_endpoint_sha256, manifest_role)
-            if manifest_sha256 is not None:
-                artifact = _unwrap_agreed_response(artifact, data, manifest_sha256, policy)
-            return artifact
+            if manifest_sha256 is None:
+                return _request(endpoint, data, expected_sha256, expected_endpoint_sha256, manifest_role)
+            def verify_response(artifact):
+                return _unwrap_agreed_response(artifact, data, manifest_sha256, policy)
+            return _request(endpoint, data, expected_sha256, expected_endpoint_sha256,
+                            manifest_role, response_validator=verify_response)
         except (OSError, ValueError) as exc:
             if isinstance(exc, ProviderTransportError):
                 raise
