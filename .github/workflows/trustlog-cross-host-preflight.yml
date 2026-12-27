@@ -111,7 +111,7 @@ jobs:
           python - <<'PY'
           from xml.etree import ElementTree
           cases = list(ElementTree.parse("reports/cross-host-preflight-tests.xml").iter("testcase"))
-          expected = {"test_trustlog_measured_integrated_rehearsal": 78, "test_trustlog_measured_public_config": 35, "test_trustlog_measured_role_inputs": 20, "test_trustlog_measured_tls_identity": 23, "test_trustlog_rehearsal_provider_service": 44, "test_trustlog_rehearsal_provider_transport": 29, "test_trustlog_cross_host_local_measurement": 48, "test_trustlog_cross_host_preflight": 55, "test_trustlog_cross_process_rehearsal": 4, "test_verifier_transport_deadline": 16, "test_custody_transport_deadline": 22, "test_custody_mtls_access": 19, "test_bounded_clock_lifecycle": 17, "test_authenticated_revocation_enforcement": 21, "test_signed_epoch_status": 36, "test_epoch_bound_operational_snapshot": 21, "test_independent_pin_adoption": 21, "test_durable_epoch_store": 23, "test_trust_epoch_pins": 29, "test_custody_head_https_service": 21, "test_operational_snapshot_verification": 18, "test_signed_clock_observation": 27, "test_external_clock_evidence": 13, "test_durable_head_history": 24, "test_https_pinned_head_observer": 27, "test_composed_snapshot_verification": 20, "test_observed_ledger_linkage": 25, "test_freshness_bound_snapshot": 26, "test_pinned_ledger_linkage": 26, "test_trustlog_verification_scaling": 13}
+          expected = {"test_trustlog_measured_integrated_rehearsal": 82, "test_trustlog_measured_public_config": 35, "test_trustlog_measured_role_inputs": 20, "test_trustlog_measured_tls_identity": 23, "test_trustlog_rehearsal_provider_service": 44, "test_trustlog_rehearsal_provider_transport": 29, "test_trustlog_cross_host_local_measurement": 48, "test_trustlog_cross_host_preflight": 55, "test_trustlog_cross_process_rehearsal": 4, "test_verifier_transport_deadline": 16, "test_custody_transport_deadline": 22, "test_custody_mtls_access": 19, "test_bounded_clock_lifecycle": 17, "test_authenticated_revocation_enforcement": 21, "test_signed_epoch_status": 36, "test_epoch_bound_operational_snapshot": 21, "test_independent_pin_adoption": 21, "test_durable_epoch_store": 23, "test_trust_epoch_pins": 29, "test_custody_head_https_service": 21, "test_operational_snapshot_verification": 18, "test_signed_clock_observation": 27, "test_external_clock_evidence": 13, "test_durable_head_history": 24, "test_https_pinned_head_observer": 27, "test_composed_snapshot_verification": 20, "test_observed_ledger_linkage": 25, "test_freshness_bound_snapshot": 26, "test_pinned_ledger_linkage": 26, "test_trustlog_verification_scaling": 13}
           assert len(cases) == len({(c.get("classname"), c.get("name")) for c in cases}) == sum(expected.values())
           for name, count in expected.items():
               assert sum(name in c.get("classname", "") for c in cases) == count
@@ -195,6 +195,7 @@ jobs:
               observed = []
               status_values = []
               claimed_peers = []
+              claimed_requests = {}
               for item in row["transcripts"]:
                   req = item["request"].encode("ascii")
                   response = item["response"].encode("ascii")
@@ -205,6 +206,8 @@ jobs:
                       peer = (obj["caller"], separation.caller_leaf(roles[kind], obj["caller"])["der_sha256"])
                       service._parse_request(req, plan, pin, kind, policy, manifest_pin, peer)
                       claimed_peers.append(list(peer))
+                      assert digest(req) not in claimed_requests
+                      claimed_requests[digest(req)] = peer
                       matches = [x for x in row["returned"] if x["kind"] == kind and x["challenge"] == obj["challenge"]
                                  and x["nonce"] == obj["nonce"] and x["artifact_sha256"] == item["artifact_sha256"]]
                       assert len(matches) == 1 and matches[0]["fixture_caller"] == peer[0]
@@ -236,6 +239,9 @@ jobs:
               if caller_profile:
                   assert sorted(claimed_peers) == sorted(row["authenticated_peers"])
                   assert len({x[1] for x in claimed_peers}) == 4
+                  assert len(row["authenticated_requests"]) == len(claimed_requests)
+                  assert {x["request_sha256"]: (x["caller"], x["client_leaf_sha256"])
+                          for x in row["authenticated_requests"]} == claimed_requests
               target[scenario] = row
           assert set(evidence) == set(caller_evidence) == {"active", "second_custody_status_revoked"}
           local._check_source(repo, expected_source)

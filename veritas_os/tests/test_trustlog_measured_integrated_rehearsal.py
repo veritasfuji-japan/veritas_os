@@ -367,6 +367,19 @@ def test_full_measured_network_path(provision, tmp_path, scenario, identity_prof
                 authenticated.append(peer)
                 return peer
             monkeypatch.setattr(separation, "authenticate_caller", capture_peer)
+            authenticated_requests = []
+            original_parse = service._parse_request
+
+            def capture_request(raw_request, plan, pin, kind, policy,
+                                manifest_sha256=None, authenticated_peer=None):
+                parsed = original_parse(raw_request, plan, pin, kind, policy,
+                                        manifest_sha256, authenticated_peer)
+                assert authenticated_peer is not None
+                authenticated_requests.append({"request_sha256": digest(raw_request),
+                                               "caller": authenticated_peer[0],
+                                               "client_leaf_sha256": authenticated_peer[1]})
+                return parsed
+            monkeypatch.setattr(service, "_parse_request", capture_request)
     def clock_observe():
         counts["clock"] += 1
         return "1970-01-01T00:02:00.100Z", 50
@@ -469,7 +482,16 @@ def test_full_measured_network_path(provision, tmp_path, scenario, identity_prof
                            identity(obj | {"artifact_sha256": item["artifact_sha256"]})]
                 assert len(matches) == 1 and matches[0]["fixture_caller"] == obj["caller"]
             evidence["format"] = "trustlog-t3b-synthetic-transcript/v1"
+            assert len(authenticated_requests) == len(transcripts)
+            expected_requests = {digest(x["request"].encode("ascii")):
+                                 (json.loads(x["request"])["caller"],
+                                  json.loads(x["request"])["client_leaf_sha256"])
+                                 for x in transcripts}
+            assert len(expected_requests) == len(transcripts)
+            assert {x["request_sha256"]: (x["caller"], x["client_leaf_sha256"])
+                    for x in authenticated_requests} == expected_requests
             evidence["authenticated_peers"] = [list(peer) for peer in authenticated]
+            evidence["authenticated_requests"] = authenticated_requests
             record_property("t3b_synthetic_transcript", preflight.canonical_plan(evidence).decode("ascii"))
         else:
             record_property("t3a_synthetic_transcript", preflight.canonical_plan(evidence).decode("ascii"))
@@ -1135,7 +1157,8 @@ def test_t3b_repin_wrong_caller_refused(provision, caller_separated, kind, calle
 
 
 @pytest.mark.parametrize("kind", ["clock", "status"])
-@pytest.mark.parametrize("fault", ["custody_as_verifier", "verifier_as_custody", "legacy"])
+@pytest.mark.parametrize("fault", ["custody_as_verifier", "verifier_as_custody",
+                                    "caller_only", "leaf_only", "legacy"])
 def test_t3b_authenticated_caller_spoof_refused(provision, caller_separated, tmp_path, kind, fault, monkeypatch):
     materials, clients, manifest, manifest_pin = caller_separated
     material = materials[kind]
@@ -1165,8 +1188,10 @@ def test_t3b_authenticated_caller_spoof_refused(provision, caller_separated, tmp
             if fault == "legacy":
                 obj["format"] = wire.AGREED_REQUEST
             else:
-                obj.update(format=wire.CALLER_REQUEST, caller=other,
-                           client_leaf_sha256=separation._cert(clients[kind][other].cert_path.read_bytes())["der_sha256"])
+                claimed_caller = caller if fault == "leaf_only" else other
+                claimed_client = credential if fault == "caller_only" else clients[kind][other]
+                obj.update(format=wire.CALLER_REQUEST, caller=claimed_caller,
+                           client_leaf_sha256=separation._cert(claimed_client.cert_path.read_bytes())["der_sha256"])
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
             context.minimum_version = ssl.TLSVersion.TLSv1_2
             context.hostname_checks_common_name = False

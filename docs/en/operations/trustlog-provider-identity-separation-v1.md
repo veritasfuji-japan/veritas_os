@@ -229,3 +229,16 @@ additional receipt originals, four credential identities, test-observed
 authenticated peer correlation). Preserve existing T3A JSON and gate.
 No private material retained, no process or host separation yet.
 No production/authority or audit policy change. CI pending. HOLD.
+
+
+### T3B follow-up — independent field mutations and exact request correlation
+
+Add four actual TLS negatives (caller label only and leaf digest only,
+for both providers). The real parser must refuse each after mTLS; a
+correct request reusing the rejected challenge and nonce must succeed.
+Record the authenticated peer tuple at the successfully validated
+request parser, keyed by exact request SHA-256, and reconcile it with
+the signed receipt transcript and the returned artifact at the
+post-suite gate. This is a test-observed correlation, not external TLS
+attestation. 805 expected cases (785 retained + 20), superseding 801.
+No runtime code changes in this follow-up. HOLD.
