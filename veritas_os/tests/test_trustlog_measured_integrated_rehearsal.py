@@ -123,7 +123,7 @@ def provision(tmp_path, plan, profile, settings, epoch_case, identities, sample,
     # repositories for historical/ordinary regression contexts.
     expected_source = os.environ.get("VERITAS_TRUSTLOG_REHEARSAL_SOURCE_COMMIT")
     callspec = getattr(request.node, "callspec", None)
-    agreed = callspec is not None and callspec.params.get("identity_profile") == "agreed"
+    agreed = callspec is not None and callspec.params.get("identity_profile") in ("agreed", "caller_separated")
     if agreed and expected_source is not None:
         repo = Path(__file__).resolve().parents[2]
         assert preflight._COMMIT.fullmatch(expected_source)
@@ -195,7 +195,7 @@ def provision(tmp_path, plan, profile, settings, epoch_case, identities, sample,
 
 @contextmanager
 def _provider(raw, pin, policy, signer, observe, server, access, approved, ca, directory, count,
-              *, manifest_args=None, agreed=False):
+              *, manifest_args=None, agreed=False, caller_clients=None):
     directory.mkdir(mode=0o700)
     config = dict(expected_sha256=pin, policy=policy, access=access,
                   cert_path=server["cert_path"], port=0, timeout_ms=5000,
@@ -207,6 +207,10 @@ def _provider(raw, pin, policy, signer, observe, server, access, approved, ca, d
         assert manifest_args is not None
         opener = service.open_agreed_manifest_provider_service
         binder = wire.bind_agreed_manifest_provider
+    if caller_clients is not None:
+        assert manifest_args is not None
+        opener = service.open_caller_manifest_provider_service
+        binder = wire.bind_caller_manifest_provider
     manifest_kwargs = {} if manifest_args is None else manifest_args
     with opener(plan_raw=raw, signer=signer, observe=observe,
             key_path=server["tls_key_path"], expected_service_sha256=service_pin,
@@ -225,8 +229,17 @@ def _provider(raw, pin, policy, signer, observe, server, access, approved, ca, d
             endpoint_pin = wire.endpoint_identity(endpoint, pin)
             # Distinct per-role client budgets; common provider enforces
             # global challenge uniqueness and four-observation budget.
-            callbacks = [binder(raw, pin, policy, endpoint,
-                         expected_endpoint_sha256=endpoint_pin, **manifest_kwargs) for _ in range(2)]
+            if caller_clients is None:
+                callbacks = [binder(raw, pin, policy, endpoint,
+                             expected_endpoint_sha256=endpoint_pin, **manifest_kwargs) for _ in range(2)]
+            else:
+                callbacks = []
+                for caller in separation.CALLERS:
+                    client = caller_clients[caller]
+                    selected = replace(endpoint, client_cert=client.cert_path, client_key=client.key_path)
+                    callbacks.append(binder(raw, pin, policy, selected,
+                        expected_endpoint_sha256=wire.endpoint_identity(selected, pin),
+                        caller=caller, **manifest_kwargs))
             yield callbacks, results
         finally:
             thread.join(timeout=22)
@@ -270,7 +283,41 @@ def separated(provision, tmp_path):
     return materials, manifest, manifest_pin
 
 
-@pytest.mark.parametrize("identity_profile", ["shared_baseline", "separated", "agreed"])
+@pytest.fixture
+def caller_separated(provision, separated, tmp_path):
+    raw, pin = provision[:2]
+    materials, original, _ = separated
+    roles = json.loads(original)["roles"]
+    materials = dict(materials)
+    clients = {}
+    for kind in ("clock", "status"):
+        material = materials[kind]
+        authority = material.client.cert_path.parent
+        folder = tmp_path / (kind + "-verifier-client")
+        folder.mkdir(mode=0o700)
+        key, csr, cert = folder / "client.key", folder / "client.csr", folder / "client.pem"
+        subprocess.run(["openssl", "req", "-newkey", "rsa:2048", "-nodes",
+                        "-keyout", str(key), "-out", str(csr), "-subj", "/CN=Fixture Verifier"],
+                       check=True, capture_output=True)
+        subprocess.run(["openssl", "x509", "-req", "-days", "1", "-in", str(csr),
+                        "-CA", str(authority / "ca.pem"), "-CAkey", str(authority / "ca.key"),
+                        "-set_serial", "789123456", "-out", str(cert), "-extfile",
+                        str(authority / "ext.cnf")], check=True, capture_output=True)
+        subprocess.run(["openssl", "verify", "-purpose", "sslclient", "-CAfile",
+                        str(authority / "ca.pem"), str(cert)], check=True, capture_output=True)
+        verifier = replace(material.client, cert_path=cert, key_path=key)
+        roles[kind]["verifier_client_leaf"] = separation._cert(cert.read_bytes())
+        clients[kind] = {"custody": material.client, "verifier": verifier}
+        materials[kind] = replace(material, access=replace(material.access,
+            allowed_client_sha256=separation.caller_pins(roles[kind])))
+    manifest = preflight.canonical_plan({"format": separation.CALLER_FORMAT,
+                                        "plan_sha256": pin, "roles": roles})
+    manifest_pin = digest(manifest)
+    assert separation.validate_caller_manifest(raw, pin, manifest, manifest_pin) == roles
+    return materials, clients, manifest, manifest_pin
+
+
+@pytest.mark.parametrize("identity_profile", ["shared_baseline", "separated", "agreed", "caller_separated"])
 @pytest.mark.parametrize("scenario", ["active", "second_custody_status_revoked"])
 def test_full_measured_network_path(provision, tmp_path, scenario, identity_profile, request, record_property, monkeypatch):
     (raw, pin, repo, materials, originals, args, server, epoch, clock,
@@ -278,6 +325,11 @@ def test_full_measured_network_path(provision, tmp_path, scenario, identity_prof
     common_tls = separation.RoleTLS(ca, server["cert_path"], server["tls_key_path"], access, approved)
     role_tls = {role: common_tls for role in separation.ROLES}
     manifest_args = None
+    caller_clients = {}
+    if identity_profile == "caller_separated":
+        role_tls, caller_clients, manifest, manifest_pin = request.getfixturevalue("caller_separated")
+        manifest_args = {"manifest_raw": manifest, "expected_manifest_sha256": manifest_pin}
+        record_property("provider_identity_manifest_sha256", manifest_pin)
     if identity_profile in ("separated", "agreed"):
         role_tls, manifest, manifest_pin = request.getfixturevalue("separated")
         separation.require_separation(raw, pin, manifest, manifest_pin, role_tls)
@@ -290,7 +342,7 @@ def test_full_measured_network_path(provision, tmp_path, scenario, identity_prof
     artifacts = {"clock": [], "status": []}
     transcripts, returned = [], []
     source_bindings = None
-    if identity_profile == "agreed":
+    if identity_profile in ("agreed", "caller_separated"):
         expected_source = os.environ.get("VERITAS_TRUSTLOG_REHEARSAL_SOURCE_COMMIT")
         if expected_source is not None:
             assert plan["source_commit"] == expected_source
@@ -307,6 +359,14 @@ def test_full_measured_network_path(provision, tmp_path, scenario, identity_prof
             return native
 
         monkeypatch.setattr(wire, "_unwrap_agreed_response", capture_verified_response)
+        authenticated = []
+        if identity_profile == "caller_separated":
+            original_authenticate = separation.authenticate_caller
+            def capture_peer(raw_peer, role):
+                peer = original_authenticate(raw_peer, role)
+                authenticated.append(peer)
+                return peer
+            monkeypatch.setattr(separation, "authenticate_caller", capture_peer)
     def clock_observe():
         counts["clock"] += 1
         return "1970-01-01T00:02:00.100Z", 50
@@ -323,7 +383,7 @@ def test_full_measured_network_path(provision, tmp_path, scenario, identity_prof
         def request(challenge, nonce):
             artifact = cb(challenge, nonce)
             artifacts[kind].append((challenge, nonce, digest(artifact)))
-            if identity_profile == "agreed":
+            if identity_profile in ("agreed", "caller_separated"):
                 returned.append({"kind": kind, "challenge": challenge, "nonce": nonce,
                                  "artifact_sha256": digest(artifact), "fixture_caller": caller})
             return artifact
@@ -333,12 +393,14 @@ def test_full_measured_network_path(provision, tmp_path, scenario, identity_prof
             raw, pin, clock, clock_signer, clock_observe,
             {"cert_path": clock_tls.cert_path, "tls_key_path": clock_tls.key_path},
             clock_tls.access, clock_tls.client, clock_tls.server_ca,
-            tmp_path / "clock-sessions", expected, manifest_args=manifest_args, agreed=identity_profile == "agreed"))
+            tmp_path / "clock-sessions", expected, manifest_args=manifest_args,
+            agreed=identity_profile == "agreed", caller_clients=caller_clients.get("clock")))
         statuses, status_results = stack.enter_context(_provider(
             raw, pin, status, status_signer, status_observe,
             {"cert_path": status_tls.cert_path, "tls_key_path": status_tls.key_path},
             status_tls.access, status_tls.client, status_tls.server_ca,
-            tmp_path / "status-sessions", expected, manifest_args=manifest_args, agreed=identity_profile == "agreed"))
+            tmp_path / "status-sessions", expected, manifest_args=manifest_args,
+            agreed=identity_profile == "agreed", caller_clients=caller_clients.get("status")))
         common = {"epoch_context": epoch, "trusted_witness_key": args["trusted_witness_key"]}
         custody = stack.enter_context(measured.open_bound_custody(
             raw, pin, repo, materials["custody"], server | common | {
@@ -376,7 +438,7 @@ def test_full_measured_network_path(provision, tmp_path, scenario, identity_prof
             assert len({v[index] for v in values}) == expected
         record_property(kind + "_artifact_count", expected)
     assert {path: digest(path.read_bytes()) for path in originals} == originals
-    if identity_profile == "agreed":
+    if identity_profile in ("agreed", "caller_separated"):
         assert len(transcripts) == len(returned) == expected * 2
         def identity(row):
             return (row["kind"], row["challenge"], row["nonce"], row["artifact_sha256"])
@@ -396,7 +458,21 @@ def test_full_measured_network_path(provision, tmp_path, scenario, identity_prof
                     "transcripts": transcripts, "returned": returned,
                     "source_bindings": source_bindings,
                     "execution_authority": False, "independent_administration_verified": False}
-        record_property("t3a_synthetic_transcript", preflight.canonical_plan(evidence).decode("ascii"))
+        if identity_profile == "caller_separated":
+            claims = [(json.loads(x["request"])["caller"], json.loads(x["request"])["client_leaf_sha256"])
+                      for x in transcripts]
+            assert len(authenticated) == len(claims) == expected * 2
+            assert sorted(authenticated) == sorted(claims)
+            for item in transcripts:
+                obj = json.loads(item["request"])
+                matches = [x for x in returned if identity(x) ==
+                           identity(obj | {"artifact_sha256": item["artifact_sha256"]})]
+                assert len(matches) == 1 and matches[0]["fixture_caller"] == obj["caller"]
+            evidence["format"] = "trustlog-t3b-synthetic-transcript/v1"
+            evidence["authenticated_peers"] = [list(peer) for peer in authenticated]
+            record_property("t3b_synthetic_transcript", preflight.canonical_plan(evidence).decode("ascii"))
+        else:
+            record_property("t3a_synthetic_transcript", preflight.canonical_plan(evidence).decode("ascii"))
     record_property("scenario", scenario)
     record_property("plan_sha256", pin)
     record_property("execution_authority", False)
@@ -1031,3 +1107,112 @@ def test_t2b_receipt_verification_is_inside_original_deadline(provision, separat
             request("receipt-deadline", "a" * 64)
     assert verified == [True]
     assert results == ["ARTIFACT_SENT"] and observations == ["clock"]
+
+
+def _t3b_endpoint(kind, material, client, port):
+    return replace(_endpoint_for(material, port=port), kind=kind,
+                   client_cert=client.cert_path, client_key=client.key_path)
+
+
+def _t3b_bind(provision, kind, material, client, caller, manifest, manifest_pin, port):
+    raw, pin = provision[:2]
+    policy, _ = _t2_policy(provision, kind)
+    endpoint = _t3b_endpoint(kind, material, client, port)
+    return wire.bind_caller_manifest_provider(raw, pin, policy, endpoint, caller=caller,
+        manifest_raw=manifest, expected_manifest_sha256=manifest_pin,
+        expected_endpoint_sha256=wire.endpoint_identity(endpoint, pin))
+
+
+@pytest.mark.parametrize("kind", ["clock", "status"])
+@pytest.mark.parametrize("caller", separation.CALLERS)
+def test_t3b_repin_wrong_caller_refused(provision, caller_separated, kind, caller, monkeypatch):
+    materials, clients, manifest, manifest_pin = caller_separated
+    other = "verifier" if caller == "custody" else "custody"
+    monkeypatch.setattr(wire.socket, "socket", lambda *a, **k: pytest.fail("network reached"))
+    with pytest.raises(wire.ProviderTransportError, match="provider_manifest_endpoint_mismatch"):
+        _t3b_bind(provision, kind, materials[kind], clients[kind][other], caller,
+                  manifest, manifest_pin, 1)
+
+
+@pytest.mark.parametrize("kind", ["clock", "status"])
+@pytest.mark.parametrize("fault", ["custody_as_verifier", "verifier_as_custody", "legacy"])
+def test_t3b_authenticated_caller_spoof_refused(provision, caller_separated, tmp_path, kind, fault, monkeypatch):
+    materials, clients, manifest, manifest_pin = caller_separated
+    material = materials[kind]
+    caller = "verifier" if fault == "verifier_as_custody" else "custody"
+    other = "verifier" if caller == "custody" else "custody"
+    credential = clients[kind][caller]
+    directory = tmp_path / "caller-spoof"
+    directory.mkdir(mode=0o700)
+    observations, results, parsed = [], [], []
+    original_parse = service._parse_request
+    def capture_parse(raw, plan, pin, role, policy, manifest_sha256=None, authenticated_peer=None):
+        parsed.append(authenticated_peer)
+        return original_parse(raw, plan, pin, role, policy, manifest_sha256, authenticated_peer)
+    monkeypatch.setattr(service, "_parse_request", capture_parse)
+    with service.open_caller_manifest_provider_service(
+            **_t2_service(provision, kind, material, connections=2),
+            observe=_t2_observe(provision, kind, observations), session_directory=directory,
+            manifest_raw=manifest, expected_manifest_sha256=manifest_pin) as listener:
+        def worker():
+            for _ in range(2):
+                results.append(listener.serve_one())
+        thread = Thread(target=worker, daemon=True)
+        thread.start()
+        try:
+            obj = json.loads(_t2_raw_request(provision, kind))
+            obj.update(challenge="t2-positive", nonce="d" * 64, manifest_sha256=manifest_pin)
+            if fault == "legacy":
+                obj["format"] = wire.AGREED_REQUEST
+            else:
+                obj.update(format=wire.CALLER_REQUEST, caller=other,
+                           client_leaf_sha256=separation._cert(clients[kind][other].cert_path.read_bytes())["der_sha256"])
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            context.hostname_checks_common_name = False
+            context.load_verify_locations(cadata=material.server_ca)
+            context.load_cert_chain(credential.cert_path, credential.key_path)
+            with socket.create_connection(("127.0.0.1", listener.port), timeout=4) as sock:
+                with context.wrap_socket(sock, server_hostname="localhost") as conn:
+                    conn.sendall(wire._frame(preflight.canonical_plan(obj)))
+                    assert conn.recv(1) == b""
+            right = _t3b_bind(provision, kind, material, credential, caller,
+                              manifest, manifest_pin, listener.port)
+            # Reuse rejected challenge and nonce on the correct caller.
+            _t2_positive(right, provision, kind)
+        finally:
+            thread.join(timeout=14)
+            assert not thread.is_alive()
+    peer = (caller, separation._cert(credential.cert_path.read_bytes())["der_sha256"])
+    assert parsed == [peer, peer]
+    assert results == ["REFUSED", "ARTIFACT_SENT"]
+    assert observations == [kind]
+
+
+@pytest.mark.parametrize("field", ["der_sha256", "spki_sha256"])
+def test_t3b_manifest_duplicate_identity_refused(provision, caller_separated, field):
+    raw, pin = provision[:2]
+    _, _, manifest, _ = caller_separated
+    obj = json.loads(manifest)
+    obj["roles"]["status"]["verifier_client_leaf"][field] = obj["roles"]["clock"]["client_leaf"][field]
+    changed = preflight.canonical_plan(obj)
+    with pytest.raises(preflight.PlanError, match="provider_identity_reused"):
+        separation.validate_caller_manifest(raw, pin, changed, digest(changed))
+
+
+@pytest.mark.parametrize("kind", ["clock", "status"])
+def test_t3b_service_refuses_incomplete_allowlist(provision, caller_separated, tmp_path, kind, monkeypatch):
+    materials, _, manifest, manifest_pin = caller_separated
+    material = materials[kind]
+    material = replace(material, access=replace(material.access,
+                       allowed_client_sha256=material.access.allowed_client_sha256[:1]))
+    directory = tmp_path / "incomplete-allowlist"
+    directory.mkdir(mode=0o700)
+    monkeypatch.setattr(service.socket, "socket", lambda *a, **k: pytest.fail("network reached"))
+    with pytest.raises(service.ProviderServiceError, match="provider_manifest_service_mismatch"):
+        with service.open_caller_manifest_provider_service(
+                **_t2_service(provision, kind, material, connections=1),
+                observe=lambda: pytest.fail("observed"), session_directory=directory,
+                manifest_raw=manifest, expected_manifest_sha256=manifest_pin):
+            pytest.fail("service admitted")
+    assert list(directory.iterdir()) == []

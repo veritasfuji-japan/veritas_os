@@ -44,7 +44,7 @@ def _unique(items):
     return result
 
 
-def _parse_request(raw, plan, pin, kind, policy, manifest_sha256=None):
+def _parse_request(raw, plan, pin, kind, policy, manifest_sha256=None, authenticated_peer=None):
     if type(raw) is not bytes or not 0 < len(raw) <= wire.MAX_REQUEST:
         raise ProviderServiceError("provider_request_size_invalid")
     try:
@@ -53,6 +53,8 @@ def _parse_request(raw, plan, pin, kind, policy, manifest_sha256=None):
                   "policy_sha256", "challenge", "nonce"}
         if manifest_sha256 is not None:
             fields.add("manifest_sha256")
+        if authenticated_peer is not None:
+            fields.update(("caller", "client_leaf_sha256"))
         if type(obj) is not dict or set(obj) != fields or any(type(v) is not str for v in obj.values()):
             raise ProviderServiceError("provider_request_shape_invalid")
         if plan_contract.canonical_plan(obj) != raw:
@@ -62,8 +64,11 @@ def _parse_request(raw, plan, pin, kind, policy, manifest_sha256=None):
             raise
         raise ProviderServiceError("provider_request_invalid") from None
     if (
-        obj["format"] != (wire.AGREED_REQUEST if manifest_sha256 is not None
-                          else "trustlog-rehearsal-provider-request/v1")
+        obj["format"] != (wire.CALLER_REQUEST if authenticated_peer is not None else
+                          wire.AGREED_REQUEST if manifest_sha256 is not None else
+                          "trustlog-rehearsal-provider-request/v1")
+        or (authenticated_peer is not None and
+            (obj["caller"], obj["client_leaf_sha256"]) != authenticated_peer)
         or (manifest_sha256 is not None and obj["manifest_sha256"] != manifest_sha256)
         or obj["kind"] != kind or obj["session_id"] != plan["session_id"]
         or obj["plan_sha256"] != pin or obj["policy_sha256"] != policy.identity()
@@ -75,7 +80,7 @@ def _parse_request(raw, plan, pin, kind, policy, manifest_sha256=None):
 
 
 def _build_handler(plan_raw, expected_sha256, policy, signer, observe, max_observations,
-                   manifest_sha256=None):
+                   manifest_sha256=None, caller_bound=False):
     plan_contract.validate_plan(plan_raw, expected_sha256)
     plan = json.loads(plan_raw)
     kind = "clock" if type(policy) is SignedClockPolicy else "status"
@@ -92,11 +97,19 @@ def _build_handler(plan_raw, expected_sha256, policy, signer, observe, max_obser
     lock = Lock()
     used = set()
 
-    def handle(raw, deadline):
-        # Keep the historical v1 parser path intact for reference controls.
-        obj = (_parse_request(raw, plan, expected_sha256, kind, policy)
-               if manifest_sha256 is None else
-               _parse_request(raw, plan, expected_sha256, kind, policy, manifest_sha256))
+    def handle(raw, deadline, authenticated_peer=None):
+        if caller_bound:
+            if authenticated_peer is None:
+                raise ProviderServiceError("provider_authenticated_caller_required")
+            obj = _parse_request(raw, plan, expected_sha256, kind, policy,
+                                 manifest_sha256, authenticated_peer)
+        else:
+            if authenticated_peer is not None:
+                raise ProviderServiceError("provider_unexpected_caller")
+            # Keep historical parser paths intact for reference controls.
+            obj = (_parse_request(raw, plan, expected_sha256, kind, policy)
+                   if manifest_sha256 is None else
+                   _parse_request(raw, plan, expected_sha256, kind, policy, manifest_sha256))
         deadline.remaining()
         c, n = obj["challenge"], obj["nonce"]
         with lock:
@@ -162,7 +175,8 @@ def _build_handler(plan_raw, expected_sha256, policy, signer, observe, max_obser
 class ProviderService:
     """Serial, finite connection budget; operator owns serving lifecycle."""
 
-    def __init__(self, listener, context, access, handle, timeout_ms, max_connections, manifest_role=None):
+    def __init__(self, listener, context, access, handle, timeout_ms, max_connections,
+                 manifest_role=None, caller_bound=False):
         self._listener = listener
         self._context = context
         self._access = access
@@ -170,6 +184,7 @@ class ProviderService:
         self._timeout_ms = timeout_ms
         self._max_connections = max_connections
         self._manifest_role = manifest_role
+        self._caller_bound = caller_bound
         self._connections = 0
         self._lock = Lock()
 
@@ -195,7 +210,11 @@ class ProviderService:
                     with self._context.wrap_socket(raw, server_side=True) as conn:
                         deadline.remaining()
                         self._access.require_peer(conn)
-                        if self._manifest_role is not None:
+                        authenticated_peer = None
+                        if self._caller_bound:
+                            authenticated_peer = separation.authenticate_caller(
+                                conn.getpeercert(binary_form=True), self._manifest_role)
+                        elif self._manifest_role is not None:
                             separation.require_peer_identity(
                                 conn.getpeercert(binary_form=True), self._manifest_role["client_leaf"])
                         deadline.remaining()
@@ -203,7 +222,8 @@ class ProviderService:
                         if not 0 < length <= wire.MAX_REQUEST:
                             raise ProviderServiceError("provider_request_size_invalid")
                         request = wire._read_exact(conn, deadline, length)
-                        artifact = self._handle(request, deadline)
+                        artifact = (self._handle(request, deadline, authenticated_peer)
+                                    if self._caller_bound else self._handle(request, deadline))
                         deadline.arm(conn)
                         sending = True
                         conn.sendall(wire._frame(artifact))
@@ -340,13 +360,35 @@ def open_agreed_manifest_provider_service(
         manifest_role=roles[kind], manifest_sha256=expected_manifest_sha256)
 
 
+def open_caller_manifest_provider_service(
+    *, plan_raw, expected_sha256, policy, signer, observe,
+    access, cert_path, key_path, port=0, timeout_ms=2000,
+    max_observations=4, max_connections=16,
+    expected_service_sha256, session_directory,
+    manifest_raw, expected_manifest_sha256,
+):
+    """Explicit v3 service; derive caller from authenticated certificate."""
+    roles = separation.validate_caller_manifest(plan_raw, expected_sha256, manifest_raw,
+                                                expected_manifest_sha256)
+    if type(policy) not in (SignedClockPolicy, EpochStatusPolicy):
+        raise ProviderServiceError("provider_service_binding_mismatch")
+    kind = "clock" if type(policy) is SignedClockPolicy else "status"
+    return _open_provider_service(
+        plan_raw=plan_raw, expected_sha256=expected_sha256, policy=policy,
+        signer=signer, observe=observe, access=access, cert_path=cert_path,
+        key_path=key_path, port=port, timeout_ms=timeout_ms,
+        max_observations=max_observations, max_connections=max_connections,
+        expected_service_sha256=expected_service_sha256, session_directory=session_directory,
+        manifest_role=roles[kind], manifest_sha256=expected_manifest_sha256, caller_bound=True)
+
+
 @contextmanager
 def _open_provider_service(
     *, plan_raw, expected_sha256, policy, signer, observe,
     access, cert_path, key_path, port=0, timeout_ms=2000,
     max_observations=4, max_connections=16,
     expected_service_sha256, session_directory,
-    manifest_role=None, manifest_sha256=None,
+    manifest_role=None, manifest_sha256=None, caller_bound=False,
 ):
     """Open an explicitly provisioned synthetic service on IPv4 loopback.
 
@@ -370,12 +412,14 @@ def _open_provider_service(
     ):
         raise ProviderServiceError("provider_service_configuration_invalid")
     handle = _build_handler(
-        plan_raw, expected_sha256, policy, signer, observe, max_observations, manifest_sha256)
+        plan_raw, expected_sha256, policy, signer, observe, max_observations, manifest_sha256,
+        caller_bound=caller_bound)
     def require_config():
         if manifest_role is not None and (
             sha256(access.client_ca_pem.encode("ascii")).hexdigest()
             != manifest_role["client_ca"]["pem_sha256"]
-            or access.allowed_client_sha256 != (manifest_role["client_leaf"]["der_sha256"],)
+            or access.allowed_client_sha256 != (separation.caller_pins(manifest_role) if caller_bound
+                                                else (manifest_role["client_leaf"]["der_sha256"],))
             or _service_identity(expected_sha256=expected_sha256, policy=policy,
                 access=access, cert_digest=manifest_role["server_leaf"]["pem_sha256"],
                 port=port, timeout_ms=timeout_ms, max_observations=max_observations,
@@ -417,4 +461,5 @@ def _open_provider_service(
         listener.bind(("127.0.0.1", port))
         listener.listen(4)
         listener.settimeout(timeout_ms / 1000)
-        yield ProviderService(listener, context, access, handle, timeout_ms, max_connections, manifest_role)
+        yield ProviderService(listener, context, access, handle, timeout_ms, max_connections,
+                              manifest_role, caller_bound)

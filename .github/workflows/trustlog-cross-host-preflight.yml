@@ -111,7 +111,7 @@ jobs:
           python - <<'PY'
           from xml.etree import ElementTree
           cases = list(ElementTree.parse("reports/cross-host-preflight-tests.xml").iter("testcase"))
-          expected = {"test_trustlog_measured_integrated_rehearsal": 62, "test_trustlog_measured_public_config": 35, "test_trustlog_measured_role_inputs": 20, "test_trustlog_measured_tls_identity": 23, "test_trustlog_rehearsal_provider_service": 44, "test_trustlog_rehearsal_provider_transport": 29, "test_trustlog_cross_host_local_measurement": 48, "test_trustlog_cross_host_preflight": 55, "test_trustlog_cross_process_rehearsal": 4, "test_verifier_transport_deadline": 16, "test_custody_transport_deadline": 22, "test_custody_mtls_access": 19, "test_bounded_clock_lifecycle": 17, "test_authenticated_revocation_enforcement": 21, "test_signed_epoch_status": 36, "test_epoch_bound_operational_snapshot": 21, "test_independent_pin_adoption": 21, "test_durable_epoch_store": 23, "test_trust_epoch_pins": 29, "test_custody_head_https_service": 21, "test_operational_snapshot_verification": 18, "test_signed_clock_observation": 27, "test_external_clock_evidence": 13, "test_durable_head_history": 24, "test_https_pinned_head_observer": 27, "test_composed_snapshot_verification": 20, "test_observed_ledger_linkage": 25, "test_freshness_bound_snapshot": 26, "test_pinned_ledger_linkage": 26, "test_trustlog_verification_scaling": 13}
+          expected = {"test_trustlog_measured_integrated_rehearsal": 78, "test_trustlog_measured_public_config": 35, "test_trustlog_measured_role_inputs": 20, "test_trustlog_measured_tls_identity": 23, "test_trustlog_rehearsal_provider_service": 44, "test_trustlog_rehearsal_provider_transport": 29, "test_trustlog_cross_host_local_measurement": 48, "test_trustlog_cross_host_preflight": 55, "test_trustlog_cross_process_rehearsal": 4, "test_verifier_transport_deadline": 16, "test_custody_transport_deadline": 22, "test_custody_mtls_access": 19, "test_bounded_clock_lifecycle": 17, "test_authenticated_revocation_enforcement": 21, "test_signed_epoch_status": 36, "test_epoch_bound_operational_snapshot": 21, "test_independent_pin_adoption": 21, "test_durable_epoch_store": 23, "test_trust_epoch_pins": 29, "test_custody_head_https_service": 21, "test_operational_snapshot_verification": 18, "test_signed_clock_observation": 27, "test_external_clock_evidence": 13, "test_durable_head_history": 24, "test_https_pinned_head_observer": 27, "test_composed_snapshot_verification": 20, "test_observed_ledger_linkage": 25, "test_freshness_bound_snapshot": 26, "test_pinned_ledger_linkage": 26, "test_trustlog_verification_scaling": 13}
           assert len(cases) == len({(c.get("classname"), c.get("name")) for c in cases}) == sum(expected.values())
           for name, count in expected.items():
               assert sum(name in c.get("classname", "") for c in cases) == count
@@ -146,27 +146,33 @@ jobs:
               return obj
           cases = list(ElementTree.parse("reports/cross-host-preflight-tests.xml").iter("testcase"))
           evidence = {}
+          caller_evidence = {}
           repo = Path.cwd().resolve()
           expected_source = os.environ["GITHUB_SHA"]
           local._check_source(repo, expected_source)
           for case in cases:
-              props = [p.get("value") for p in case.findall("properties/property")
-                       if p.get("name") == "t3a_synthetic_transcript"]
+              props = [(p.get("name"), p.get("value")) for p in case.findall("properties/property")
+                       if p.get("name") in ("t3a_synthetic_transcript", "t3b_synthetic_transcript")]
               if not props:
                   continue
               assert len(props) == 1
-              row = decode(props[0].encode("ascii"))
-              assert row["format"] == "trustlog-t3a-synthetic-transcript/v1"
+              caller_profile = props[0][0] == "t3b_synthetic_transcript"
+              target = caller_evidence if caller_profile else evidence
+              row = decode(props[0][1].encode("ascii"))
+              assert row["format"] == ("trustlog-t3b-synthetic-transcript/v1" if caller_profile
+                                       else "trustlog-t3a-synthetic-transcript/v1")
               scenario = row["scenario"]
               assert scenario in ("active", "second_custody_status_revoked")
-              assert scenario not in evidence
-              assert case.get("name") == "test_full_measured_network_path[" + scenario + "-agreed]"
+              assert scenario not in target
+              profile = "caller_separated" if caller_profile else "agreed"
+              assert case.get("name") == "test_full_measured_network_path[" + scenario + "-" + profile + "]"
               plan_raw, manifest_raw = row["plan"].encode("ascii"), row["manifest"].encode("ascii")
               pin, manifest_pin = row["plan_sha256"], row["manifest_sha256"]
               preflight.validate_plan(plan_raw, pin)
               plan = decode(plan_raw)
               assert plan["source_commit"] == expected_source
-              separation.validate_manifest(plan_raw, pin, manifest_raw, manifest_pin)
+              validator = separation.validate_caller_manifest if caller_profile else separation.validate_manifest
+              roles = validator(plan_raw, pin, manifest_raw, manifest_pin)
               assert row["execution_authority"] is row["independent_administration_verified"] is False
               sources = row["source_bindings"]
               assert type(sources) is dict and len(sources) == 14
@@ -188,13 +194,22 @@ jobs:
               assert len(row["transcripts"]) == len(row["returned"]) == expected * 2
               observed = []
               status_values = []
+              claimed_peers = []
               for item in row["transcripts"]:
                   req = item["request"].encode("ascii")
                   response = item["response"].encode("ascii")
                   obj = decode(req)
                   kind = obj["kind"]
                   policy = policies[kind]
-                  service._parse_request(req, plan, pin, kind, policy, manifest_pin)
+                  if caller_profile:
+                      peer = (obj["caller"], separation.caller_leaf(roles[kind], obj["caller"])["der_sha256"])
+                      service._parse_request(req, plan, pin, kind, policy, manifest_pin, peer)
+                      claimed_peers.append(list(peer))
+                      matches = [x for x in row["returned"] if x["kind"] == kind and x["challenge"] == obj["challenge"]
+                                 and x["nonce"] == obj["nonce"] and x["artifact_sha256"] == item["artifact_sha256"]]
+                      assert len(matches) == 1 and matches[0]["fixture_caller"] == peer[0]
+                  else:
+                      service._parse_request(req, plan, pin, kind, policy, manifest_pin)
                   artifact = wire._unwrap_agreed_response(response, req, manifest_pin, policy)
                   assert digest(artifact) == item["artifact_sha256"]
                   native = decode(artifact)
@@ -218,8 +233,11 @@ jobs:
               assert set(observed) == {(x["kind"], x["challenge"], x["nonce"], x["artifact_sha256"]) for x in row["returned"]}
               # Caller labels are fixture observations, not authenticated identities.
               assert {x["fixture_caller"] for x in row["returned"]} == {"custody", "verifier"}
-              evidence[scenario] = row
-          assert set(evidence) == {"active", "second_custody_status_revoked"}
+              if caller_profile:
+                  assert sorted(claimed_peers) == sorted(row["authenticated_peers"])
+                  assert len({x[1] for x in claimed_peers}) == 4
+              target[scenario] = row
+          assert set(evidence) == set(caller_evidence) == {"active", "second_custody_status_revoked"}
           local._check_source(repo, expected_source)
           result = {"format": "trustlog-t3a-synthetic-evidence/v1",
                     "source_commit": expected_source, "scenarios": evidence,
@@ -229,6 +247,10 @@ jobs:
                     "cross_host_rehearsal_executed": False}
           Path("reports/t3a-synthetic-transcripts.json").write_bytes(preflight.canonical_plan(result))
           print("T3A exact synthetic receipt transcript recheck: 14/14")
+          caller_result = dict(result, format="trustlog-t3b-synthetic-evidence/v1",
+                               scenarios=caller_evidence)
+          Path("reports/t3b-synthetic-transcripts.json").write_bytes(preflight.canonical_plan(caller_result))
+          print("T3B exact caller-bound synthetic receipt transcript recheck: 14/14")
           PY
       - uses: actions/upload-artifact@v4
         with:

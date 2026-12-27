@@ -18,6 +18,34 @@ from veritas_os.audit.custody_tls_access import CustodyClientAccess, CustodyClie
 
 ROLES = ("custody", "clock", "status")
 FIELDS = ("server_ca", "server_leaf", "client_ca", "client_leaf")
+CALLERS = ("custody", "verifier")
+CALLER_FORMAT = "trustlog-provider-identity-separation/v2"
+
+
+def caller_leaf(role, caller):
+    if type(caller) is not str or caller not in CALLERS:
+        raise preflight.PlanError("provider_manifest_caller_invalid")
+    return role["client_leaf" if caller == "custody" else "verifier_client_leaf"]
+
+
+def caller_role(role, caller):
+    return {**{name: role[name] for name in FIELDS}, "client_leaf": caller_leaf(role, caller)}
+
+
+def caller_pins(role):
+    return tuple(caller_leaf(role, caller)["der_sha256"] for caller in CALLERS)
+
+
+def authenticate_caller(raw, role):
+    if type(raw) is not bytes or not 0 < len(raw) <= 65536:
+        raise preflight.PlanError("provider_manifest_caller_invalid")
+    digest = sha256(raw).hexdigest()
+    for caller in CALLERS:
+        expected = caller_leaf(role, caller)
+        if digest == expected["der_sha256"]:
+            require_peer_identity(raw, expected)
+            return caller, digest
+    raise preflight.PlanError("provider_manifest_caller_invalid")
 
 
 @dataclass(frozen=True)
@@ -103,6 +131,17 @@ def validate_manifest(plan_raw, plan_sha256, manifest_raw, expected_manifest_sha
     No authority seal. The runtime consumer must compare its own actual
     material against the returned role, including at certificate load.
     """
+    return _validate_manifest(plan_raw, plan_sha256, manifest_raw, expected_manifest_sha256,
+                              caller_profile=False)
+
+
+def validate_caller_manifest(plan_raw, plan_sha256, manifest_raw, expected_manifest_sha256):
+    """Explicit v2 identity manifest: custody/verifier leaves per provider."""
+    return _validate_manifest(plan_raw, plan_sha256, manifest_raw, expected_manifest_sha256,
+                              caller_profile=True)
+
+
+def _validate_manifest(plan_raw, plan_sha256, manifest_raw, expected_manifest_sha256, *, caller_profile):
     # validate_plan returns a diagnostic report, not the validated plan.
     # Parse the same immutable bytes only after the full pinned validation.
     preflight.validate_plan(plan_raw, plan_sha256)
@@ -113,7 +152,8 @@ def validate_manifest(plan_raw, plan_sha256, manifest_raw, expected_manifest_sha
         document = json.loads(manifest_raw, object_pairs_hook=preflight._unique,
                               parse_constant=preflight._constant)
         if (not preflight._shape(document, ("format", "plan_sha256", "roles"))
-                or document["format"] != "trustlog-provider-identity-separation/v1"
+                or document["format"] != (CALLER_FORMAT if caller_profile
+                                          else "trustlog-provider-identity-separation/v1")
                 or document["plan_sha256"] != plan_sha256
                 or preflight.canonical_plan(document) != manifest_raw):
             raise ValueError("manifest")
@@ -121,7 +161,8 @@ def validate_manifest(plan_raw, plan_sha256, manifest_raw, expected_manifest_sha
         if not preflight._shape(roles, ROLES):
             raise ValueError("roles")
         for role in ROLES:
-            if not preflight._shape(roles[role], FIELDS):
+            fields = FIELDS + ("verifier_client_leaf",) if caller_profile and role != "custody" else FIELDS
+            if not preflight._shape(roles[role], fields):
                 raise ValueError("fields")
             for identity in roles[role].values():
                 if (not preflight._shape(identity, ("der_sha256", "spki_sha256", "pem_sha256"))
@@ -132,7 +173,7 @@ def validate_manifest(plan_raw, plan_sha256, manifest_raw, expected_manifest_sha
     # Separate public keys as well as certificates; reissuing a certificate
     # with an existing key does not create a separate TLS identity.
     for field in ("der_sha256", "spki_sha256"):
-        values = [roles[role][name][field] for role in ROLES for name in FIELDS]
+        values = [identity[field] for role in ROLES for identity in roles[role].values()]
         if len(set(values)) != len(values):
             raise preflight.PlanError("provider_identity_reused")
     custody = roles["custody"]

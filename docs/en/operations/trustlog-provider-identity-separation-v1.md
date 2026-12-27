@@ -198,3 +198,34 @@ post-suite evidence gate; no count inflation. Actual execution pending.
 Separate caller credentials, four-role process composition, fixed 12
 scenarios and separate hosts remain open. No merge; CAGE and dependency
 audits unchanged.
+
+
+## T3B — explicit caller separation (HOLD)
+
+Exact parent #2765 8192ba16ec55cde86766591b4f21bedf161b42ea. Preserve all earlier reference profiles and
+evidence gates. Explicit manifest v2 has fourteen distinct DER and SPKI
+identities: custody unchanged, each of clock/status adds a verifier client
+leaf alongside the custody client leaf. Same provider-specific client CA
+is deliberately retained; four separate leaf keys across the two callers
+and providers. Server allowlist must exactly equal the manifest pair.
+The v3 request binds caller and leaf DER digest. The service derives
+caller and leaf from the actual TLS-authenticated certificate and verifies
+its SPKI before reading/processing the request; the parser requires exact
+agreement before observation or challenge consumption. Receipt continues
+to bind the exact request, including these identities. Native artifacts,
+signatures, deadline, sizes and budgets unchanged. No v2 fallback.
+Caller assertion is an authenticated credential mapping, not proof of
+process identity or independent administration; same OS user still owns
+all synthetic keys. The receipt records the provider's assertion under
+the existing signer, not an independently attested TLS transcript.
+
+Two added full operational scenarios and fourteen negative controls:
+four local wrong-caller repins, four live spoof cases and two live v2
+requests against v3 (each followed by valid same-challenge control),
+two duplicate identity fields and two incomplete server allowlists.
+Retain all 785 cases; 801 expected. Extend actual-checkout capture and
+mandatory post-suite recheck to two caller-separated scenarios (14
+additional receipt originals, four credential identities, test-observed
+authenticated peer correlation). Preserve existing T3A JSON and gate.
+No private material retained, no process or host separation yet.
+No production/authority or audit policy change. CI pending. HOLD.

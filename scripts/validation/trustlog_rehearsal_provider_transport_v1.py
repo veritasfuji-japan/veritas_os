@@ -31,6 +31,7 @@ from veritas_os.audit.signed_epoch_status import EpochStatusPolicy
 MAX_ARTIFACT = 4096
 MAX_REQUEST = 1024
 AGREED_REQUEST = "trustlog-rehearsal-provider-request/v2"
+CALLER_REQUEST = "trustlog-rehearsal-provider-request/v3"
 AGREEMENT_RECEIPT = "trustlog-rehearsal-provider-manifest-receipt/v1"
 _LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _CHALLENGE = re.compile(r"[A-Za-z0-9._:/-]{1,128}")
@@ -256,8 +257,23 @@ def bind_agreed_manifest_provider(plan_raw, expected_sha256, policy, endpoint, *
                           manifest_sha256=expected_manifest_sha256)
 
 
+def bind_caller_manifest_provider(plan_raw, expected_sha256, policy, endpoint, *,
+                                  manifest_raw, expected_manifest_sha256,
+                                  expected_endpoint_sha256, caller):
+    """Explicit v3 profile; selected caller credential is fixed by manifest."""
+    roles = separation.validate_caller_manifest(plan_raw, expected_sha256, manifest_raw,
+                                                expected_manifest_sha256)
+    if type(endpoint) is not Endpoint:
+        raise ProviderTransportError("provider_endpoint_invalid")
+    return _bind_provider(plan_raw, expected_sha256, policy, endpoint,
+                          expected_endpoint_sha256=expected_endpoint_sha256,
+                          manifest_role=separation.caller_role(roles[endpoint.kind], caller),
+                          manifest_sha256=expected_manifest_sha256, caller=caller)
+
+
 def _bind_provider(plan_raw, expected_sha256, policy, endpoint, *,
-                   expected_endpoint_sha256, manifest_role=None, manifest_sha256=None):
+                   expected_endpoint_sha256, manifest_role=None, manifest_sha256=None,
+                   caller=None):
     """Bind actual immutable policy to frozen plan, return bounded callback.
 
     The separate externally retained endpoint digest binds provider TLS
@@ -302,6 +318,9 @@ def _bind_provider(plan_raw, expected_sha256, policy, endpoint, *,
         }
         if manifest_sha256 is not None:
             message.update(format=AGREED_REQUEST, manifest_sha256=manifest_sha256)
+        if caller is not None:
+            message.update(format=CALLER_REQUEST, caller=caller,
+                           client_leaf_sha256=manifest_role["client_leaf"]["der_sha256"])
         data = preflight.canonical_plan(message)
         if len(data) > MAX_REQUEST:
             raise ProviderTransportError("provider_request_size_invalid")
