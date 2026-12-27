@@ -58,3 +58,18 @@ contracts and 1 client certificate mutation after binding. Existing
 positive and revoked cases run with the strict profile. 746 expected
 tests (733 retained + 13). Real cross-role socket counterexamples and
 same-SPKI reissue counterexample remain T2. CI evidence is pending.
+
+
+### T1 follow-up: identity metadata consistency
+
+Recompute DER/PEM/SPKI identities for locally held CA and leaf certificates
+on each side, and DER/SPKI for the actual TLS peer before sending or
+processing application data. The captured PEM digest check remains
+mandatory at load. A self-inconsistent manifest is not proof of role
+separation merely because all its digest strings are distinct. Add four
+local SPKI counterexamples, two deterministic captured-certificate
+substitutions at the load callback (not an OS race experiment), and two
+actual TLS peer SPKI refusal cases. No observation callback or usable
+artifact is allowed for these peer failures. 21 added cases in total;
+754 expected tests (733 retained). Full cross-role socket substitution
+and same-key reissue tests remain T2. No new trust enrollment or guarantee.

@@ -429,3 +429,110 @@ def test_manifest_client_mutation_after_bind(provision, separated, monkeypatch):
     monkeypatch.setattr(wire.socket, "socket", lambda *a, **k: pytest.fail("network reached"))
     with pytest.raises(wire.ProviderTransportError, match="provider_endpoint_pin_mismatch"):
         request("changed-client", "a" * 64)
+
+
+def _clock_service_config(provision, material):
+    raw, pin = provision[:2]
+    policy, signer = provision[8:10]
+    config = dict(expected_sha256=pin, policy=policy, access=material.access,
+                  cert_path=material.cert_path, port=0, timeout_ms=2000,
+                  max_observations=1, max_connections=1)
+    return dict(plan_raw=raw, signer=signer, key_path=material.key_path,
+                expected_service_sha256=service.service_identity(**config), **config)
+
+
+def _inconsistent_spki(manifest, field):
+    document = json.loads(manifest)
+    document["roles"]["clock"][field]["spki_sha256"] = "e" * 64
+    changed = preflight.canonical_plan(document)
+    return changed, digest(changed)
+
+
+@pytest.mark.parametrize("field", ["server_ca", "client_leaf", "client_ca", "server_leaf"])
+def test_manifest_local_spki_metadata_must_match_certificate(provision, separated, tmp_path, field, monkeypatch):
+    raw, pin = provision[:2]
+    materials, manifest, _ = separated
+    clock = materials["clock"]
+    manifest, manifest_pin = _inconsistent_spki(manifest, field)
+    monkeypatch.setattr(wire.socket, "socket", lambda *a, **k: pytest.fail("network reached"))
+    if field in ("server_ca", "client_leaf"):
+        endpoint = _endpoint_for(clock)
+        with pytest.raises(wire.ProviderTransportError, match="provider_manifest_local_identity_mismatch"):
+            wire.bind_manifest_provider(raw, pin, provision[8], endpoint,
+                manifest_raw=manifest, expected_manifest_sha256=manifest_pin,
+                expected_endpoint_sha256=wire.endpoint_identity(endpoint, pin))
+    else:
+        directory = tmp_path / "invalid-local-spki"
+        directory.mkdir(mode=0o700)
+        with pytest.raises(service.ProviderServiceError, match="provider_manifest_local_identity_mismatch"):
+            with service.open_manifest_provider_service(**_clock_service_config(provision, clock),
+                    observe=lambda: pytest.fail("observed"), session_directory=directory,
+                    manifest_raw=manifest, expected_manifest_sha256=manifest_pin):
+                pytest.fail("service admitted")
+        assert list(directory.iterdir()) == []
+
+
+@pytest.mark.parametrize("side", ["client", "server"])
+def test_manifest_captured_certificate_substitution_refused(provision, separated, tmp_path, side, monkeypatch):
+    raw, pin = provision[:2]
+    materials, manifest, manifest_pin = separated
+    clock, status = materials["clock"], materials["status"]
+    # Inject a different captured certificate at the existing loader seam.
+    # This is a deterministic callback negative, not an OS race experiment.
+    other = status.client.cert_path if side == "client" else status.cert_path
+    def substituted_loader(context, cert_path, key_path, require_certificate_digest):
+        require_certificate_digest(digest(other.read_bytes()))
+        pytest.fail("substitution admitted")
+    monkeypatch.setattr(wire.measured_tls, "load_measured_identity", substituted_loader)
+    monkeypatch.setattr(wire.socket, "socket", lambda *a, **k: pytest.fail("network reached"))
+    if side == "client":
+        endpoint = _endpoint_for(clock)
+        request = wire.bind_manifest_provider(raw, pin, provision[8], endpoint,
+            manifest_raw=manifest, expected_manifest_sha256=manifest_pin,
+            expected_endpoint_sha256=wire.endpoint_identity(endpoint, pin))
+        with pytest.raises(wire.ProviderTransportError, match="provider_manifest_client_certificate_mismatch"):
+            request("substituted-capture", "b" * 64)
+    else:
+        directory = tmp_path / "invalid-captured-server"
+        directory.mkdir(mode=0o700)
+        with pytest.raises(service.ProviderServiceError, match="provider_manifest_server_certificate_mismatch"):
+            with service.open_manifest_provider_service(**_clock_service_config(provision, clock),
+                    observe=lambda: pytest.fail("observed"), session_directory=directory,
+                    manifest_raw=manifest, expected_manifest_sha256=manifest_pin):
+                pytest.fail("service admitted")
+        assert list(directory.iterdir()) == []
+
+
+@pytest.mark.parametrize("peer", ["server_leaf", "client_leaf"])
+def test_manifest_peer_spki_refused_over_actual_tls(provision, separated, tmp_path, peer):
+    raw, pin = provision[:2]
+    materials, manifest, manifest_pin = separated
+    clock = materials["clock"]
+    changed, changed_pin = _inconsistent_spki(manifest, peer)
+    # Deliberately inconsistent provisioned public metadata at only one
+    # endpoint. Each independently expected manifest is fixed before use.
+    client_manifest, client_pin = (changed, changed_pin) if peer == "server_leaf" else (manifest, manifest_pin)
+    server_manifest, server_pin = (changed, changed_pin) if peer == "client_leaf" else (manifest, manifest_pin)
+    directory = tmp_path / "peer-spki"
+    directory.mkdir(mode=0o700)
+    observations = []
+    results = []
+    with service.open_manifest_provider_service(**_clock_service_config(provision, clock),
+            observe=lambda: observations.append("unexpected"),
+            session_directory=directory, manifest_raw=server_manifest,
+            expected_manifest_sha256=server_pin) as listener:
+        endpoint = _endpoint_for(clock, port=listener.port)
+        request = wire.bind_manifest_provider(raw, pin, provision[8], endpoint,
+            manifest_raw=client_manifest, expected_manifest_sha256=client_pin,
+            expected_endpoint_sha256=wire.endpoint_identity(endpoint, pin))
+        worker = Thread(target=lambda: results.append(listener.serve_one()), daemon=True)
+        worker.start()
+        try:
+            pattern = "provider_manifest_peer_identity_mismatch" if peer == "server_leaf" else "provider_"
+            with pytest.raises(wire.ProviderTransportError, match=pattern):
+                request("peer-spki", "c" * 64)
+        finally:
+            worker.join(timeout=5)
+            assert not worker.is_alive()
+    assert results == ["REFUSED"]
+    assert observations == []

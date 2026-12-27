@@ -37,6 +37,29 @@ def _cert(raw):
             "pem_sha256": sha256(raw).hexdigest()}
 
 
+def require_pem_identity(raw, expected):
+    """Recompute all public identities from one bounded actual PEM certificate."""
+    if (type(raw) is not bytes or not 0 < len(raw) <= 65536
+            or _cert(raw) != expected):
+        raise preflight.PlanError("provider_manifest_pem_identity_mismatch")
+
+
+def require_peer_identity(raw, expected):
+    """Verify DER and SPKI on the peer's actual certificate before application data."""
+    try:
+        if type(raw) is not bytes or not 0 < len(raw) <= 65536:
+            raise ValueError("certificate")
+        certificate = x509.load_der_x509_certificate(raw)
+        if certificate.public_bytes(Encoding.DER) != raw:
+            raise ValueError("encoding")
+        spki = certificate.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+        if (sha256(raw).hexdigest() != expected["der_sha256"]
+                or sha256(spki).hexdigest() != expected["spki_sha256"]):
+            raise ValueError("identity")
+    except (ValueError, TypeError):
+        raise preflight.PlanError("provider_manifest_peer_identity_mismatch") from None
+
+
 def role_identity(material):
     if (type(material) is not RoleTLS or type(material.access) is not CustodyClientAccess
             or type(material.client) is not CustodyClientIdentity):

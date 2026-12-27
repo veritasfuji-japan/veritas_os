@@ -112,6 +112,13 @@ def _require_endpoint(endpoint, plan_sha256, expected_endpoint_sha256, manifest_
         raise ProviderTransportError("provider_manifest_endpoint_mismatch")
     if endpoint_identity(endpoint, plan_sha256) != expected_endpoint_sha256:
         raise ProviderTransportError("provider_endpoint_pin_mismatch")
+    if manifest_role is not None:
+        try:
+            separation.require_pem_identity(endpoint.ca_pem.encode("ascii"), manifest_role["server_ca"])
+            _, captured = measured_tls._capture(endpoint.client_cert)
+            separation.require_pem_identity(captured, manifest_role["client_leaf"])
+        except (OSError, ValueError):
+            raise ProviderTransportError("provider_manifest_local_identity_mismatch") from None
 
 
 def _read_exact(connection, deadline, size):
@@ -158,6 +165,11 @@ def _request(endpoint, data, plan_sha256, expected_endpoint_sha256, manifest_rol
             leaf = conn.getpeercert(binary_form=True)
             if not leaf or sha256(leaf).hexdigest() != endpoint.leaf_sha256:
                 raise ProviderTransportError("provider_peer_pin_mismatch")
+            if manifest_role is not None:
+                try:
+                    separation.require_peer_identity(leaf, manifest_role["server_leaf"])
+                except preflight.PlanError:
+                    raise ProviderTransportError("provider_manifest_peer_identity_mismatch") from None
             deadline.arm(conn)
             conn.sendall(_frame(data))
             deadline.remaining()
