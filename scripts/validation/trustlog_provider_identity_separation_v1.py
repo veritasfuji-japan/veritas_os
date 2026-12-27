@@ -37,6 +37,29 @@ def _cert(raw):
             "pem_sha256": sha256(raw).hexdigest()}
 
 
+def require_pem_identity(raw, expected):
+    """Recompute all public identities from one bounded actual PEM certificate."""
+    if (type(raw) is not bytes or not 0 < len(raw) <= 65536
+            or _cert(raw) != expected):
+        raise preflight.PlanError("provider_manifest_pem_identity_mismatch")
+
+
+def require_peer_identity(raw, expected):
+    """Verify DER and SPKI on the peer's actual certificate before application data."""
+    try:
+        if type(raw) is not bytes or not 0 < len(raw) <= 65536:
+            raise ValueError("certificate")
+        certificate = x509.load_der_x509_certificate(raw)
+        if certificate.public_bytes(Encoding.DER) != raw:
+            raise ValueError("encoding")
+        spki = certificate.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+        if (sha256(raw).hexdigest() != expected["der_sha256"]
+                or sha256(spki).hexdigest() != expected["spki_sha256"]):
+            raise ValueError("identity")
+    except (ValueError, TypeError):
+        raise preflight.PlanError("provider_manifest_peer_identity_mismatch") from None
+
+
 def role_identity(material):
     if (type(material) is not RoleTLS or type(material.access) is not CustodyClientAccess
             or type(material.client) is not CustodyClientIdentity):
@@ -67,17 +90,45 @@ def manifest_bytes(plan_sha256, materials):
     })
 
 
-def require_separation(plan_raw, plan_sha256, manifest_raw, expected_manifest_sha256, materials):
-    """Refuse reuse or substitution before binding any provider callbacks."""
-    preflight.validate_plan(plan_raw, plan_sha256)
+def _require_manifest_pin(manifest_raw, expected_manifest_sha256):
     if (not preflight._digest(expected_manifest_sha256)
             or type(manifest_raw) is not bytes or not 0 < len(manifest_raw) <= 16384
             or sha256(manifest_raw).hexdigest() != expected_manifest_sha256):
         raise preflight.PlanError("provider_identity_manifest_pin_mismatch")
-    actual = manifest_bytes(plan_sha256, materials)
-    if actual != manifest_raw:
-        raise preflight.PlanError("provider_identity_manifest_material_mismatch")
-    roles = json.loads(actual)["roles"]
+
+
+def validate_manifest(plan_raw, plan_sha256, manifest_raw, expected_manifest_sha256):
+    """Validate the retained public manifest without access to other roles' files.
+
+    No authority seal. The runtime consumer must compare its own actual
+    material against the returned role, including at certificate load.
+    """
+    # validate_plan returns a diagnostic report, not the validated plan.
+    # Parse the same immutable bytes only after the full pinned validation.
+    preflight.validate_plan(plan_raw, plan_sha256)
+    plan = json.loads(plan_raw)
+    _require_manifest_pin(manifest_raw, expected_manifest_sha256)
+    preflight._check_json_depth(manifest_raw)
+    try:
+        document = json.loads(manifest_raw, object_pairs_hook=preflight._unique,
+                              parse_constant=preflight._constant)
+        if (not preflight._shape(document, ("format", "plan_sha256", "roles"))
+                or document["format"] != "trustlog-provider-identity-separation/v1"
+                or document["plan_sha256"] != plan_sha256
+                or preflight.canonical_plan(document) != manifest_raw):
+            raise ValueError("manifest")
+        roles = document["roles"]
+        if not preflight._shape(roles, ROLES):
+            raise ValueError("roles")
+        for role in ROLES:
+            if not preflight._shape(roles[role], FIELDS):
+                raise ValueError("fields")
+            for identity in roles[role].values():
+                if (not preflight._shape(identity, ("der_sha256", "spki_sha256", "pem_sha256"))
+                        or not all(preflight._digest(value) for value in identity.values())):
+                    raise ValueError("digest")
+    except (UnicodeError, ValueError, RecursionError):
+        raise preflight.PlanError("provider_identity_manifest_invalid") from None
     # Separate public keys as well as certificates; reissuing a certificate
     # with an existing key does not create a separate TLS identity.
     for field in ("der_sha256", "spki_sha256"):
@@ -85,10 +136,20 @@ def require_separation(plan_raw, plan_sha256, manifest_raw, expected_manifest_sh
         if len(set(values)) != len(values):
             raise preflight.PlanError("provider_identity_reused")
     custody = roles["custody"]
-    pins = json.loads(plan_raw)["pins"]
+    pins = plan["pins"]
     for name in FIELDS:
         field = "pem_sha256" if name.endswith("_ca") else "der_sha256"
         if custody[name][field] != pins[name + "_sha256"]:
             raise preflight.PlanError("provider_identity_custody_plan_mismatch")
     # Return public identities only, no callbacks or authority seal.
     return roles
+
+
+def require_separation(plan_raw, plan_sha256, manifest_raw, expected_manifest_sha256, materials):
+    """Refuse reuse or substitution before binding any provider callbacks."""
+    preflight.validate_plan(plan_raw, plan_sha256)
+    _require_manifest_pin(manifest_raw, expected_manifest_sha256)
+    actual = manifest_bytes(plan_sha256, materials)
+    if actual != manifest_raw:
+        raise preflight.PlanError("provider_identity_manifest_material_mismatch")
+    return validate_manifest(plan_raw, plan_sha256, manifest_raw, expected_manifest_sha256)

@@ -21,6 +21,7 @@ from scripts.validation import trustlog_cross_host_preflight_v1 as plan_contract
 from scripts.validation import trustlog_cross_host_local_measurement_v1 as local
 from scripts.validation import trustlog_rehearsal_provider_transport_v1 as wire
 from scripts.validation import trustlog_measured_tls_identity_v1 as measured_tls
+from scripts.validation import trustlog_provider_identity_separation_v1 as separation
 from veritas_os.audit.custody_tls_access import CustodyClientAccess
 from veritas_os.audit.custody_transport_deadline import ConnectionDeadline
 from veritas_os.audit.freshness_bound_snapshot import _bytes
@@ -43,15 +44,16 @@ def _unique(items):
     return result
 
 
-def _parse_request(raw, plan, pin, kind, policy):
+def _parse_request(raw, plan, pin, kind, policy, manifest_sha256=None):
     if type(raw) is not bytes or not 0 < len(raw) <= wire.MAX_REQUEST:
         raise ProviderServiceError("provider_request_size_invalid")
     try:
         obj = json.loads(raw.decode("ascii"), object_pairs_hook=_unique)
-        if type(obj) is not dict or set(obj) != {
-            "format", "kind", "session_id", "plan_sha256",
-            "policy_sha256", "challenge", "nonce",
-        } or any(type(v) is not str for v in obj.values()):
+        fields = {"format", "kind", "session_id", "plan_sha256",
+                  "policy_sha256", "challenge", "nonce"}
+        if manifest_sha256 is not None:
+            fields.add("manifest_sha256")
+        if type(obj) is not dict or set(obj) != fields or any(type(v) is not str for v in obj.values()):
             raise ProviderServiceError("provider_request_shape_invalid")
         if plan_contract.canonical_plan(obj) != raw:
             raise ProviderServiceError("provider_request_noncanonical")
@@ -60,7 +62,9 @@ def _parse_request(raw, plan, pin, kind, policy):
             raise
         raise ProviderServiceError("provider_request_invalid") from None
     if (
-        obj["format"] != "trustlog-rehearsal-provider-request/v1"
+        obj["format"] != (wire.AGREED_REQUEST if manifest_sha256 is not None
+                          else "trustlog-rehearsal-provider-request/v1")
+        or (manifest_sha256 is not None and obj["manifest_sha256"] != manifest_sha256)
         or obj["kind"] != kind or obj["session_id"] != plan["session_id"]
         or obj["plan_sha256"] != pin or obj["policy_sha256"] != policy.identity()
         or not wire._CHALLENGE.fullmatch(obj["challenge"])
@@ -70,7 +74,8 @@ def _parse_request(raw, plan, pin, kind, policy):
     return obj
 
 
-def _build_handler(plan_raw, expected_sha256, policy, signer, observe, max_observations):
+def _build_handler(plan_raw, expected_sha256, policy, signer, observe, max_observations,
+                   manifest_sha256=None):
     plan_contract.validate_plan(plan_raw, expected_sha256)
     plan = json.loads(plan_raw)
     kind = "clock" if type(policy) is SignedClockPolicy else "status"
@@ -88,7 +93,10 @@ def _build_handler(plan_raw, expected_sha256, policy, signer, observe, max_obser
     used = set()
 
     def handle(raw, deadline):
-        obj = _parse_request(raw, plan, expected_sha256, kind, policy)
+        # Keep the historical v1 parser path intact for reference controls.
+        obj = (_parse_request(raw, plan, expected_sha256, kind, policy)
+               if manifest_sha256 is None else
+               _parse_request(raw, plan, expected_sha256, kind, policy, manifest_sha256))
         deadline.remaining()
         c, n = obj["challenge"], obj["nonce"]
         with lock:
@@ -134,11 +142,19 @@ def _build_handler(plan_raw, expected_sha256, policy, signer, observe, max_obser
             ):
                 raise ProviderServiceError("provider_status_observation_invalid")
             payload.update(state, domain=STATUS_DOMAIN, policy_sha256=policy.identity())
-        raw = _bytes({"payload": payload, "signature": signer.sign(_bytes(payload)).hex()})
+        artifact = _bytes({"payload": payload, "signature": signer.sign(_bytes(payload)).hex()})
         deadline.remaining()
-        if not 0 < len(raw) <= wire.MAX_ARTIFACT:
+        if not 0 < len(artifact) <= wire.MAX_ARTIFACT:
             raise ProviderServiceError("provider_artifact_size_invalid")
-        return raw
+        if manifest_sha256 is not None:
+            receipt = wire.agreement_receipt(raw, manifest_sha256, artifact)
+            artifact = plan_contract.canonical_plan({
+                "receipt": receipt, "signature": signer.sign(plan_contract.canonical_plan(receipt)).hex(),
+                "artifact": artifact.decode("ascii")})
+        deadline.remaining()
+        if not 0 < len(artifact) <= wire.MAX_ARTIFACT:
+            raise ProviderServiceError("provider_artifact_size_invalid")
+        return artifact
 
     return handle
 
@@ -146,13 +162,14 @@ def _build_handler(plan_raw, expected_sha256, policy, signer, observe, max_obser
 class ProviderService:
     """Serial, finite connection budget; operator owns serving lifecycle."""
 
-    def __init__(self, listener, context, access, handle, timeout_ms, max_connections):
+    def __init__(self, listener, context, access, handle, timeout_ms, max_connections, manifest_role=None):
         self._listener = listener
         self._context = context
         self._access = access
         self._handle = handle
         self._timeout_ms = timeout_ms
         self._max_connections = max_connections
+        self._manifest_role = manifest_role
         self._connections = 0
         self._lock = Lock()
 
@@ -178,6 +195,9 @@ class ProviderService:
                     with self._context.wrap_socket(raw, server_side=True) as conn:
                         deadline.remaining()
                         self._access.require_peer(conn)
+                        if self._manifest_role is not None:
+                            separation.require_peer_identity(
+                                conn.getpeercert(binary_form=True), self._manifest_role["client_leaf"])
                         deadline.remaining()
                         length = int.from_bytes(wire._read_exact(conn, deadline, 4), "big")
                         if not 0 < length <= wire.MAX_REQUEST:
@@ -261,12 +281,72 @@ def _claim_session(directory, plan, kind, pin, config_pin):
         raise ProviderServiceError("provider_session_claim_unavailable") from None
 
 
-@contextmanager
 def open_provider_service(
     *, plan_raw, expected_sha256, policy, signer, observe,
     access, cert_path, key_path, port=0, timeout_ms=2000,
     max_observations=4, max_connections=16,
     expected_service_sha256, session_directory,
+):
+    """Legacy synthetic reference profile; no manifest admission claim."""
+    return _open_provider_service(
+        plan_raw=plan_raw, expected_sha256=expected_sha256, policy=policy,
+        signer=signer, observe=observe, access=access, cert_path=cert_path,
+        key_path=key_path, port=port, timeout_ms=timeout_ms,
+        max_observations=max_observations, max_connections=max_connections,
+        expected_service_sha256=expected_service_sha256, session_directory=session_directory)
+
+
+def open_manifest_provider_service(
+    *, plan_raw, expected_sha256, policy, signer, observe,
+    access, cert_path, key_path, port=0, timeout_ms=2000,
+    max_observations=4, max_connections=16,
+    expected_service_sha256, session_directory,
+    manifest_raw, expected_manifest_sha256,
+):
+    """Manifest-bound synthetic service; validate before any session claim."""
+    roles = separation.validate_manifest(plan_raw, expected_sha256, manifest_raw,
+                                         expected_manifest_sha256)
+    if type(policy) not in (SignedClockPolicy, EpochStatusPolicy):
+        raise ProviderServiceError("provider_service_binding_mismatch")
+    kind = "clock" if type(policy) is SignedClockPolicy else "status"
+    return _open_provider_service(
+        plan_raw=plan_raw, expected_sha256=expected_sha256, policy=policy,
+        signer=signer, observe=observe, access=access, cert_path=cert_path,
+        key_path=key_path, port=port, timeout_ms=timeout_ms,
+        max_observations=max_observations, max_connections=max_connections,
+        expected_service_sha256=expected_service_sha256, session_directory=session_directory,
+        manifest_role=roles[kind])
+
+
+def open_agreed_manifest_provider_service(
+    *, plan_raw, expected_sha256, policy, signer, observe,
+    access, cert_path, key_path, port=0, timeout_ms=2000,
+    max_observations=4, max_connections=16,
+    expected_service_sha256, session_directory,
+    manifest_raw, expected_manifest_sha256,
+):
+    """Explicit bilateral v2 service, with its own independently supplied manifest pin."""
+    roles = separation.validate_manifest(plan_raw, expected_sha256, manifest_raw,
+                                         expected_manifest_sha256)
+    if type(policy) not in (SignedClockPolicy, EpochStatusPolicy):
+        raise ProviderServiceError("provider_service_binding_mismatch")
+    kind = "clock" if type(policy) is SignedClockPolicy else "status"
+    return _open_provider_service(
+        plan_raw=plan_raw, expected_sha256=expected_sha256, policy=policy,
+        signer=signer, observe=observe, access=access, cert_path=cert_path,
+        key_path=key_path, port=port, timeout_ms=timeout_ms,
+        max_observations=max_observations, max_connections=max_connections,
+        expected_service_sha256=expected_service_sha256, session_directory=session_directory,
+        manifest_role=roles[kind], manifest_sha256=expected_manifest_sha256)
+
+
+@contextmanager
+def _open_provider_service(
+    *, plan_raw, expected_sha256, policy, signer, observe,
+    access, cert_path, key_path, port=0, timeout_ms=2000,
+    max_observations=4, max_connections=16,
+    expected_service_sha256, session_directory,
+    manifest_role=None, manifest_sha256=None,
 ):
     """Open an explicitly provisioned synthetic service on IPv4 loopback.
 
@@ -290,17 +370,37 @@ def open_provider_service(
     ):
         raise ProviderServiceError("provider_service_configuration_invalid")
     handle = _build_handler(
-        plan_raw, expected_sha256, policy, signer, observe, max_observations)
+        plan_raw, expected_sha256, policy, signer, observe, max_observations, manifest_sha256)
     def require_config():
+        if manifest_role is not None and (
+            sha256(access.client_ca_pem.encode("ascii")).hexdigest()
+            != manifest_role["client_ca"]["pem_sha256"]
+            or access.allowed_client_sha256 != (manifest_role["client_leaf"]["der_sha256"],)
+            or _service_identity(expected_sha256=expected_sha256, policy=policy,
+                access=access, cert_digest=manifest_role["server_leaf"]["pem_sha256"],
+                port=port, timeout_ms=timeout_ms, max_observations=max_observations,
+                max_connections=max_connections) != expected_service_sha256
+        ):
+            raise ProviderServiceError("provider_manifest_service_mismatch")
         actual = service_identity(expected_sha256=expected_sha256, policy=policy,
             access=access, cert_path=cert_path, port=port, timeout_ms=timeout_ms,
             max_observations=max_observations, max_connections=max_connections)
         if actual != expected_service_sha256:
             raise ProviderServiceError("provider_service_pin_mismatch")
+        if manifest_role is not None:
+            try:
+                separation.require_pem_identity(access.client_ca_pem.encode("ascii"),
+                                                manifest_role["client_ca"])
+                _, captured = measured_tls._capture(cert_path)
+                separation.require_pem_identity(captured, manifest_role["server_leaf"])
+            except (OSError, ValueError):
+                raise ProviderServiceError("provider_manifest_local_identity_mismatch") from None
     require_config()
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     def require_captured(digest):
+        if manifest_role is not None and digest != manifest_role["server_leaf"]["pem_sha256"]:
+            raise ProviderServiceError("provider_manifest_server_certificate_mismatch")
         actual = _service_identity(expected_sha256=expected_sha256, policy=policy,
             access=access, cert_digest=digest, port=port, timeout_ms=timeout_ms,
             max_observations=max_observations, max_connections=max_connections)
@@ -317,4 +417,4 @@ def open_provider_service(
         listener.bind(("127.0.0.1", port))
         listener.listen(4)
         listener.settimeout(timeout_ms / 1000)
-        yield ProviderService(listener, context, access, handle, timeout_ms, max_connections)
+        yield ProviderService(listener, context, access, handle, timeout_ms, max_connections, manifest_role)
