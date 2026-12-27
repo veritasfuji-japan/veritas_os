@@ -83,9 +83,12 @@ Only tests, exact expected inventory and this document change relative to T1.
 - Two cross-role live-listener connections (clock to status and status to
   clock): locally valid and pinned source configuration with the other
   service's actual port. The live service must return REFUSED.
-- Four direct TLS peer negatives: wrong client CA/leaf and wrong signed
-  protocol request role for each service. The latter must complete TLS
-  before the wrong request is sent. For all six socket negatives the same
+- Six direct TLS peer negatives: wrong client CA/leaf, a valid but unlisted
+  client leaf signed by the target CA, and wrong protocol request role for
+  each service. Parser and peer gate spies delegate unchanged to the real
+  validators; the wrong-role case must reach the parser. The unlisted case
+  must pass TLS but reach and fail the exact peer leaf gate. For all eight
+  socket negatives the same
   listener must subsequently send an authentic challenge-bound artifact
   for a correct role, with exactly one observation total and results
   REFUSED then ARTIFACT_SENT. No observation for the negative.
@@ -102,8 +105,8 @@ Only tests, exact expected inventory and this document change relative to T1.
   make a future gate green; review its expected outcome when implementing
   an explicit shared manifest agreement contract.
 
-Eight refusal cases and one limitation observation added; expected 763
-test cases (754 retained + 9). No new provider or production behavior,
+Ten refusal cases and one limitation observation added; expected 765
+test cases (754 retained + 11). No new provider or production behavior,
 no root enrollment, no independent administration, no execution authority,
 no host attestation. Actual tests not yet executed for this revision.
 The existing protocol binds plan, role and policy but not the whole

@@ -643,15 +643,36 @@ def _t2_raw_request(provision, kind):
 
 
 @pytest.mark.parametrize("target", ["clock", "status"])
-@pytest.mark.parametrize("fault", ["wrong_client", "wrong_request_role"])
+@pytest.mark.parametrize("fault", ["wrong_client", "unlisted_same_ca", "wrong_request_role"])
 def test_t2_raw_tls_refuses_wrong_client_or_request(provision, separated, tmp_path,
-                                                 target, fault, record_property):
+                                                 target, fault, record_property, monkeypatch):
     materials, manifest, manifest_pin = separated
     other = "status" if target == "clock" else "clock"
     actual = materials[target]
     client = materials[other].client if fault == "wrong_client" else actual.client
+    if fault == "unlisted_same_ca":
+        foreign = materials[other].client
+        issued = _t2_reissue(foreign.cert_path, actual.client.cert_path.parent,
+                             tmp_path / "unlisted-client.pem", "client")
+        assert separation._cert(issued.read_bytes())["der_sha256"] not in actual.access.allowed_client_sha256
+        client = replace(actual.client, cert_path=issued, key_path=foreign.key_path)
     request_kind = other if fault == "wrong_request_role" else target
-    observations, results = [], []
+    observations, results, parsed, authenticated_leaves = [], [], [], []
+    original_parse = service._parse_request
+    original_peer = CustodyClientAccess.require_peer
+
+    def record_parse(raw, plan, pin, kind, policy):
+        # Observe the actual application parser, without changing its verdict.
+        parsed.append(raw)
+        return original_parse(raw, plan, pin, kind, policy)
+
+    def record_peer(access, connection):
+        # The real OpenSSL-authenticated peer reaches the exact leaf gate.
+        authenticated_leaves.append(digest(connection.getpeercert(binary_form=True)))
+        return original_peer(access, connection)
+
+    monkeypatch.setattr(service, "_parse_request", record_parse)
+    monkeypatch.setattr(CustodyClientAccess, "require_peer", record_peer)
     with _t2_listener(provision, target, actual, manifest, manifest_pin,
             tmp_path / "raw-negative", observations, results, connections=2) as listener:
         # Test-only peer deliberately bypasses the client entrypoint. The real
@@ -662,26 +683,55 @@ def test_t2_raw_tls_refuses_wrong_client_or_request(provision, separated, tmp_pa
         context.load_verify_locations(cadata=actual.server_ca)
         context.load_cert_chain(client.cert_path, client.key_path)
         handshake = False
+        sent = False
         response = b""
+        negative_raw = _t2_raw_request(provision, request_kind)
         with socket.create_connection(("127.0.0.1", listener.port), timeout=4) as sock:
             try:
                 with context.wrap_socket(sock, server_hostname="localhost") as conn:
                     handshake = True
                     assert digest(conn.getpeercert(binary_form=True)) == actual.client.server_leaf_sha256
-                    conn.sendall(wire._frame(_t2_raw_request(provision, request_kind)))
+                    conn.sendall(wire._frame(negative_raw))
+                    sent = True
                     response = conn.recv(1)
             except (ssl.SSLError, ConnectionResetError, BrokenPipeError):
                 # TLS 1.3 may report client-auth failure after local handshake.
                 pass
         assert response == b""
+        if fault in ("wrong_request_role", "unlisted_same_ca"):
+            assert handshake, "negative must reach authenticated TLS"
         if fault == "wrong_request_role":
-            assert handshake, "request-role negative must reach authenticated TLS"
+            assert sent, "wrong request must actually be sent"
         right = _t2_bind(provision, target, actual, listener.port, manifest, manifest_pin)
         record_property("positive_artifact_sha256", _t2_positive(right, provision, target))
     assert results == ["REFUSED", "ARTIFACT_SENT"]
     assert observations == [target]
+    allowed = actual.access.allowed_client_sha256[0]
+    if fault == "wrong_client":
+        assert authenticated_leaves == [allowed]
+        assert len(parsed) == 1
+    elif fault == "unlisted_same_ca":
+        assert authenticated_leaves == [separation._cert(client.cert_path.read_bytes())["der_sha256"], allowed]
+        assert len(parsed) == 1
+    else:
+        assert authenticated_leaves == [allowed, allowed]
+        assert len(parsed) == 2 and parsed[0] == negative_raw
+    assert json.loads(parsed[-1])["challenge"] == "t2-positive"
     record_property("fault", fault)
     record_property("target_role", target)
+    record_property("peer_leaf_gate_calls", len(authenticated_leaves))
+    record_property("request_parser_calls", len(parsed))
+
+
+def _t2_reissue(origin, authority, issued, side):
+    csr = origin.parent / (side + ".csr")
+    subprocess.run(["openssl", "x509", "-req", "-days", "1", "-in", str(csr),
+                    "-CA", str(authority / "ca.pem"), "-CAkey", str(authority / "ca.key"),
+                    "-set_serial", "123456789", "-out", str(issued),
+                    "-extfile", str(authority / "ext.cnf")], check=True, capture_output=True)
+    subprocess.run(["openssl", "verify", "-purpose", "sslserver" if side == "server" else "sslclient",
+                    "-CAfile", str(authority / "ca.pem"), str(issued)], check=True, capture_output=True)
+    return issued
 
 
 @pytest.mark.parametrize("side", ["server", "client"])
@@ -694,14 +744,7 @@ def test_t2_real_reissued_certificate_same_spki_refused(provision, separated, tm
     # new cert chains to that CA, DER differs, and SPKI is genuinely reused.
     origin = status.cert_path if side == "server" else status.client.cert_path
     authority = clock.cert_path.parent if side == "server" else clock.client.cert_path.parent
-    csr = origin.parent / (side + ".csr")
-    issued = tmp_path / ("reissued-" + side + ".pem")
-    subprocess.run(["openssl", "x509", "-req", "-days", "1", "-in", str(csr),
-                    "-CA", str(authority / "ca.pem"), "-CAkey", str(authority / "ca.key"),
-                    "-set_serial", "123456789", "-out", str(issued),
-                    "-extfile", str(authority / "ext.cnf")], check=True, capture_output=True)
-    subprocess.run(["openssl", "verify", "-purpose", "sslserver" if side == "server" else "sslclient",
-                    "-CAfile", str(authority / "ca.pem"), str(issued)], check=True, capture_output=True)
+    issued = _t2_reissue(origin, authority, tmp_path / ("reissued-" + side + ".pem"), side)
     before, after = separation._cert(origin.read_bytes()), separation._cert(issued.read_bytes())
     assert before["der_sha256"] != after["der_sha256"]
     assert before["pem_sha256"] != after["pem_sha256"]
