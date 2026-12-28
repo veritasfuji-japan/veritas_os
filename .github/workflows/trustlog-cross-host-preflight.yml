@@ -3,6 +3,7 @@ on:
   pull_request:
     branches: [main]
     paths:
+      - 'scripts/validation/trustlog_t3d_evidence_index_v1.py'
       - 'scripts/validation/trustlog_cross_host_preflight_v1.py'
       - 'scripts/validation/trustlog_measured_role_inputs_v1.py'
       - 'scripts/validation/trustlog_measured_public_config_v1.py'
@@ -626,6 +627,10 @@ jobs:
           Path("reports/t3d5-synthetic-transcripts.json").write_bytes(preflight.canonical_plan(recovery_result))
           print("T3D5 fresh session recovery rechecked: 1/1, old restart refusals: 2/2, received receipts: 13/13, generated unaccepted: 1/1")
           PY
+      - name: Consolidate fixed twelve-scenario evidence index
+        run: |
+          set -euo pipefail
+          python -m scripts.validation.trustlog_t3d_evidence_index_v1 --reports reports --source "$GITHUB_SHA"
       - uses: actions/upload-artifact@v4
         with:
           name: trustlog-cross-host-preflight-${{ github.sha }}

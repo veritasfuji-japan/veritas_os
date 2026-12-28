@@ -466,3 +466,33 @@ T3D6 consolidated matrix and independent original-byte review still
 open. Same host/user, local retained marker not rollback-proof or
 external immutable custody, not an actual crash or separate host.
 Local runtime/CI pending; existing product/audit conditions unchanged.
+
+
+## T3D6 — fixed scenario evidence index (HOLD)
+
+The exact #2772 parent passed 817 tests; artifact 18056372274,
+SHA-256 0e6ab4830539104327ef32c6424ff34a6947e0b397ed19931b556de8cda9de88.
+Freeze the sorted canonical test identity roster digest and the 60
+source path inventory digest from that original, not just counts.
+After all existing cryptographic and scenario gates succeed, a new
+stdlib index step correlates all 18 JUnit transcript properties with
+eight reports, normalizes the sole fixed scenario alias
+second_custody_status_revoked -> second_status_revoked, and requires
+exact 12/12 coverage with 2 ACCEPT / 10 REFUSE. Keep 28 reference
+receipts separate from 54 four-process received receipts; 3 generated
+unaccepted, 2 failed unsigned requests, 87 unique requests, 54 child
+exit records. Require exact per-group receipt counts and bind report
+bytes and scenario rows by SHA-256. Compare all 60 inventory file bytes
+against Git plus this index script, workflow and pyproject (63).
+Six structural negative controls use copies only. The new index is
+not a second independent cryptographic verifier; it runs after and
+depends on the existing mandatory signature/semantic gates. It does
+not authorize merge, cross-host execution or external effects.
+T4 handoff: pin candidate and tested merge separately, retain exact
+artifact and index, independently repeat original-byte verification,
+provision separate Mac/Linux VM role credentials and input exports,
+explicitly agree network topology, fixed conditions and execution scope
+before running. No claim of independent administration, runtime
+attestation, live revocation/UTC, external immutable storage or
+production readiness. All prior holds remain. 817 identities retained;
+no new product code or runtime test cases. CI pending.
