@@ -3,11 +3,13 @@ on:
   pull_request:
     branches: [main]
     paths:
+      - 'scripts/validation/trustlog_t3d_evidence_index_v1.py'
       - 'scripts/validation/trustlog_cross_host_preflight_v1.py'
       - 'scripts/validation/trustlog_measured_role_inputs_v1.py'
       - 'scripts/validation/trustlog_measured_public_config_v1.py'
       - 'veritas_os/tests/test_trustlog_measured_public_config.py'
       - 'veritas_os/tests/test_trustlog_measured_integrated_rehearsal.py'
+      - 'veritas_os/tests/test_trustlog_four_process_rehearsal.py'
       - 'scripts/validation/trustlog_provider_identity_separation_v1.py'
       - 'veritas_os/tests/test_trustlog_measured_role_inputs.py'
       - 'scripts/validation/trustlog_rehearsal_provider_transport_v1.py'
@@ -98,26 +100,537 @@ jobs:
           set -euo pipefail
           python -c 'import yaml; from veritas_os.governance import external_clock_evidence; from veritas_os.audit import authenticated_epoch_observation, operational_snapshot_verification, custody_head_https_service'
       - name: Compile measured role input source and tests
-        run: python -m py_compile scripts/validation/trustlog_provider_identity_separation_v1.py veritas_os/tests/test_trustlog_measured_integrated_rehearsal.py scripts/validation/trustlog_measured_public_config_v1.py veritas_os/tests/test_trustlog_measured_public_config.py scripts/validation/trustlog_measured_role_inputs_v1.py veritas_os/tests/test_trustlog_measured_role_inputs.py
+        run: python -m py_compile veritas_os/tests/test_trustlog_four_process_rehearsal.py scripts/validation/trustlog_rehearsal_provider_transport_v1.py scripts/validation/trustlog_rehearsal_provider_service_v1.py scripts/validation/trustlog_provider_identity_separation_v1.py veritas_os/tests/test_trustlog_measured_integrated_rehearsal.py scripts/validation/trustlog_measured_public_config_v1.py veritas_os/tests/test_trustlog_measured_public_config.py scripts/validation/trustlog_measured_role_inputs_v1.py veritas_os/tests/test_trustlog_measured_role_inputs.py
       - name: Cross-host preflight and prior-phase regressions
         env:
           VERITAS_RUNTIME_NAMESPACE: test
+          VERITAS_TRUSTLOG_REHEARSAL_SOURCE_COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           mkdir -p reports
-          python -m pytest --noconftest -q -o junit_family=xunit1 veritas_os/tests/test_trustlog_measured_integrated_rehearsal.py veritas_os/tests/test_trustlog_measured_public_config.py veritas_os/tests/test_trustlog_measured_role_inputs.py veritas_os/tests/test_trustlog_measured_tls_identity.py veritas_os/tests/test_trustlog_rehearsal_provider_service.py veritas_os/tests/test_trustlog_rehearsal_provider_transport.py veritas_os/tests/test_trustlog_cross_host_local_measurement.py veritas_os/tests/test_trustlog_cross_host_preflight.py veritas_os/tests/test_trustlog_cross_process_rehearsal.py veritas_os/tests/test_verifier_transport_deadline.py veritas_os/tests/test_custody_transport_deadline.py veritas_os/tests/test_custody_mtls_access.py veritas_os/tests/test_bounded_clock_lifecycle.py veritas_os/tests/test_authenticated_revocation_enforcement.py veritas_os/tests/test_signed_epoch_status.py veritas_os/tests/test_epoch_bound_operational_snapshot.py veritas_os/tests/test_independent_pin_adoption.py veritas_os/tests/test_durable_epoch_store.py veritas_os/tests/test_trust_epoch_pins.py veritas_os/tests/test_custody_head_https_service.py veritas_os/tests/test_operational_snapshot_verification.py veritas_os/tests/test_signed_clock_observation.py veritas_os/tests/test_external_clock_evidence.py veritas_os/tests/test_durable_head_history.py veritas_os/tests/test_https_pinned_head_observer.py veritas_os/tests/test_composed_snapshot_verification.py veritas_os/tests/test_observed_ledger_linkage.py veritas_os/tests/test_freshness_bound_snapshot.py veritas_os/tests/test_pinned_ledger_linkage.py veritas_os/tests/test_trustlog_verification_scaling.py --junitxml=reports/cross-host-preflight-tests.xml 2>&1 | tee reports/pytest.log
+          python -m pytest --noconftest -q -o junit_family=xunit1 veritas_os/tests/test_trustlog_four_process_rehearsal.py veritas_os/tests/test_trustlog_measured_integrated_rehearsal.py veritas_os/tests/test_trustlog_measured_public_config.py veritas_os/tests/test_trustlog_measured_role_inputs.py veritas_os/tests/test_trustlog_measured_tls_identity.py veritas_os/tests/test_trustlog_rehearsal_provider_service.py veritas_os/tests/test_trustlog_rehearsal_provider_transport.py veritas_os/tests/test_trustlog_cross_host_local_measurement.py veritas_os/tests/test_trustlog_cross_host_preflight.py veritas_os/tests/test_trustlog_cross_process_rehearsal.py veritas_os/tests/test_verifier_transport_deadline.py veritas_os/tests/test_custody_transport_deadline.py veritas_os/tests/test_custody_mtls_access.py veritas_os/tests/test_bounded_clock_lifecycle.py veritas_os/tests/test_authenticated_revocation_enforcement.py veritas_os/tests/test_signed_epoch_status.py veritas_os/tests/test_epoch_bound_operational_snapshot.py veritas_os/tests/test_independent_pin_adoption.py veritas_os/tests/test_durable_epoch_store.py veritas_os/tests/test_trust_epoch_pins.py veritas_os/tests/test_custody_head_https_service.py veritas_os/tests/test_operational_snapshot_verification.py veritas_os/tests/test_signed_clock_observation.py veritas_os/tests/test_external_clock_evidence.py veritas_os/tests/test_durable_head_history.py veritas_os/tests/test_https_pinned_head_observer.py veritas_os/tests/test_composed_snapshot_verification.py veritas_os/tests/test_observed_ledger_linkage.py veritas_os/tests/test_freshness_bound_snapshot.py veritas_os/tests/test_pinned_ledger_linkage.py veritas_os/tests/test_trustlog_verification_scaling.py --junitxml=reports/cross-host-preflight-tests.xml 2>&1 | tee reports/pytest.log
           python - <<'PY'
           from xml.etree import ElementTree
           cases = list(ElementTree.parse("reports/cross-host-preflight-tests.xml").iter("testcase"))
-          expected = {"test_trustlog_measured_integrated_rehearsal": 10, "test_trustlog_measured_public_config": 35, "test_trustlog_measured_role_inputs": 20, "test_trustlog_measured_tls_identity": 23, "test_trustlog_rehearsal_provider_service": 44, "test_trustlog_rehearsal_provider_transport": 29, "test_trustlog_cross_host_local_measurement": 48, "test_trustlog_cross_host_preflight": 55, "test_trustlog_cross_process_rehearsal": 4, "test_verifier_transport_deadline": 16, "test_custody_transport_deadline": 22, "test_custody_mtls_access": 19, "test_bounded_clock_lifecycle": 17, "test_authenticated_revocation_enforcement": 21, "test_signed_epoch_status": 36, "test_epoch_bound_operational_snapshot": 21, "test_independent_pin_adoption": 21, "test_durable_epoch_store": 23, "test_trust_epoch_pins": 29, "test_custody_head_https_service": 21, "test_operational_snapshot_verification": 18, "test_signed_clock_observation": 27, "test_external_clock_evidence": 13, "test_durable_head_history": 24, "test_https_pinned_head_observer": 27, "test_composed_snapshot_verification": 20, "test_observed_ledger_linkage": 25, "test_freshness_bound_snapshot": 26, "test_pinned_ledger_linkage": 26, "test_trustlog_verification_scaling": 13}
+          expected = {"test_trustlog_four_process_rehearsal": 12, "test_trustlog_measured_integrated_rehearsal": 82, "test_trustlog_measured_public_config": 35, "test_trustlog_measured_role_inputs": 20, "test_trustlog_measured_tls_identity": 23, "test_trustlog_rehearsal_provider_service": 44, "test_trustlog_rehearsal_provider_transport": 29, "test_trustlog_cross_host_local_measurement": 48, "test_trustlog_cross_host_preflight": 55, "test_trustlog_cross_process_rehearsal": 4, "test_verifier_transport_deadline": 16, "test_custody_transport_deadline": 22, "test_custody_mtls_access": 19, "test_bounded_clock_lifecycle": 17, "test_authenticated_revocation_enforcement": 21, "test_signed_epoch_status": 36, "test_epoch_bound_operational_snapshot": 21, "test_independent_pin_adoption": 21, "test_durable_epoch_store": 23, "test_trust_epoch_pins": 29, "test_custody_head_https_service": 21, "test_operational_snapshot_verification": 18, "test_signed_clock_observation": 27, "test_external_clock_evidence": 13, "test_durable_head_history": 24, "test_https_pinned_head_observer": 27, "test_composed_snapshot_verification": 20, "test_observed_ledger_linkage": 25, "test_freshness_bound_snapshot": 26, "test_pinned_ledger_linkage": 26, "test_trustlog_verification_scaling": 13}
           assert len(cases) == len({(c.get("classname"), c.get("name")) for c in cases}) == sum(expected.values())
           for name, count in expected.items():
               assert sum(name in c.get("classname", "") for c in cases) == count
           assert all(c.find(t) is None for c in cases for t in ("failure", "error", "skipped"))
           PY
           git rev-parse HEAD > reports/source.commit
-          sha256sum scripts/validation/trustlog_provider_identity_separation_v1.py veritas_os/tests/test_trustlog_measured_integrated_rehearsal.py scripts/validation/trustlog_measured_public_config_v1.py veritas_os/tests/test_trustlog_measured_public_config.py scripts/validation/trustlog_measured_role_inputs_v1.py veritas_os/tests/test_trustlog_measured_role_inputs.py scripts/validation/trustlog_measured_tls_identity_v1.py veritas_os/tests/test_trustlog_measured_tls_identity.py scripts/validation/trustlog_rehearsal_provider_service_v1.py veritas_os/tests/test_trustlog_rehearsal_provider_service.py scripts/validation/trustlog_rehearsal_provider_transport_v1.py veritas_os/tests/test_trustlog_rehearsal_provider_transport.py scripts/validation/trustlog_cross_host_local_measurement_v1.py veritas_os/tests/test_trustlog_cross_host_local_measurement.py scripts/validation/trustlog_cross_host_preflight_v1.py veritas_os/audit/{custody_transport_deadline,custody_tls_access,authenticated_epoch_observation,signed_epoch_status,operational_epoch_observation,independent_pin_adoption,durable_epoch_store,trust_epoch_pins,custody_head_https_service,operational_snapshot_verification,signed_clock_observation,durable_head_history,https_pinned_head_observer,composed_snapshot_verification,observed_ledger_linkage,freshness_bound_snapshot,pinned_ledger_linkage,trustlog_verify,artifact_linkage}.py veritas_os/governance/external_clock_evidence.py veritas_os/logging/encryption.py veritas_os/tests/{test_trustlog_cross_host_preflight,test_trustlog_cross_process_rehearsal,test_verifier_transport_deadline,test_custody_transport_deadline,test_custody_mtls_access,test_bounded_clock_lifecycle,test_authenticated_revocation_enforcement,test_signed_epoch_status,test_epoch_bound_operational_snapshot,test_independent_pin_adoption,test_durable_epoch_store,test_trust_epoch_pins,test_custody_head_https_service,test_operational_snapshot_verification,test_signed_clock_observation,test_external_clock_evidence,test_durable_head_history,test_https_pinned_head_observer,test_composed_snapshot_verification,test_observed_ledger_linkage,test_freshness_bound_snapshot,test_pinned_ledger_linkage,test_trustlog_verification_scaling}.py > reports/source.sha256
+          sha256sum veritas_os/tests/test_trustlog_four_process_rehearsal.py scripts/validation/trustlog_provider_identity_separation_v1.py veritas_os/tests/test_trustlog_measured_integrated_rehearsal.py scripts/validation/trustlog_measured_public_config_v1.py veritas_os/tests/test_trustlog_measured_public_config.py scripts/validation/trustlog_measured_role_inputs_v1.py veritas_os/tests/test_trustlog_measured_role_inputs.py scripts/validation/trustlog_measured_tls_identity_v1.py veritas_os/tests/test_trustlog_measured_tls_identity.py scripts/validation/trustlog_rehearsal_provider_service_v1.py veritas_os/tests/test_trustlog_rehearsal_provider_service.py scripts/validation/trustlog_rehearsal_provider_transport_v1.py veritas_os/tests/test_trustlog_rehearsal_provider_transport.py scripts/validation/trustlog_cross_host_local_measurement_v1.py veritas_os/tests/test_trustlog_cross_host_local_measurement.py scripts/validation/trustlog_cross_host_preflight_v1.py veritas_os/audit/{custody_transport_deadline,custody_tls_access,authenticated_epoch_observation,signed_epoch_status,operational_epoch_observation,independent_pin_adoption,durable_epoch_store,trust_epoch_pins,custody_head_https_service,operational_snapshot_verification,signed_clock_observation,durable_head_history,https_pinned_head_observer,composed_snapshot_verification,observed_ledger_linkage,freshness_bound_snapshot,pinned_ledger_linkage,trustlog_verify,artifact_linkage}.py veritas_os/governance/external_clock_evidence.py veritas_os/logging/encryption.py veritas_os/tests/{test_trustlog_cross_host_preflight,test_trustlog_cross_process_rehearsal,test_verifier_transport_deadline,test_custody_transport_deadline,test_custody_mtls_access,test_bounded_clock_lifecycle,test_authenticated_revocation_enforcement,test_signed_epoch_status,test_epoch_bound_operational_snapshot,test_independent_pin_adoption,test_durable_epoch_store,test_trust_epoch_pins,test_custody_head_https_service,test_operational_snapshot_verification,test_signed_clock_observation,test_external_clock_evidence,test_durable_head_history,test_https_pinned_head_observer,test_composed_snapshot_verification,test_observed_ledger_linkage,test_freshness_bound_snapshot,test_pinned_ledger_linkage,test_trustlog_verification_scaling}.py > reports/source.sha256
+      - name: Reverify retained v2 receipt transcripts against checkout
+        env:
+          VERITAS_RUNTIME_NAMESPACE: test
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from xml.etree import ElementTree
+          from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+          from scripts.validation import trustlog_cross_host_preflight_v1 as preflight
+          from scripts.validation import trustlog_cross_host_local_measurement_v1 as local
+          from scripts.validation import trustlog_provider_identity_separation_v1 as separation
+          from scripts.validation import trustlog_rehearsal_provider_transport_v1 as wire
+          from scripts.validation import trustlog_rehearsal_provider_service_v1 as service
+          from veritas_os.audit.signed_clock_observation import SignedClockPolicy, CLOCK_DOMAIN
+          from veritas_os.audit.signed_epoch_status import EpochStatusPolicy, STATUS_DOMAIN
+          from hashlib import sha256
+          def digest(raw):
+              return sha256(raw).hexdigest()
+          def decode(raw):
+              obj = json.loads(raw, object_pairs_hook=preflight._unique, parse_constant=preflight._constant)
+              assert preflight.canonical_plan(obj) == raw
+              return obj
+          cases = list(ElementTree.parse("reports/cross-host-preflight-tests.xml").iter("testcase"))
+          evidence = {}
+          caller_evidence = {}
+          process_evidence = {}
+          unavailable_evidence = {}
+          identity_evidence = {}
+          history_evidence = {}
+          transport_evidence = {}
+          recovery_evidence = {}
+          recovery_phases = {}
+          repo = Path.cwd().resolve()
+          expected_source = os.environ["GITHUB_SHA"]
+          local._check_source(repo, expected_source)
+          work = []
+          for case in cases:
+              props = [(p.get("name"), p.get("value")) for p in case.findall("properties/property")
+                       if p.get("name") in ("t3a_synthetic_transcript", "t3b_synthetic_transcript", "t3c_synthetic_transcript",
+                                            "t3d1_synthetic_transcript", "t3d2_synthetic_transcript", "t3d3_synthetic_transcript",
+                                            "t3d4_synthetic_transcript", "t3d5_synthetic_transcript")]
+              if not props:
+                  continue
+              assert len(props) == 1
+              if props[0][0] == "t3d5_synthetic_transcript":
+                  assert not recovery_evidence
+                  assert case.get("name") == "test_four_process_fresh_session_after_recovery[process_separated]"
+                  outer = decode(props[0][1].encode("ascii"))
+                  assert outer["format"] == "trustlog-t3d5-synthetic-transcript/v1"
+                  assert outer["scenario"] == "fresh_session_after_recovery"
+                  recovery_evidence[outer["scenario"]] = outer
+                  for phase, name in (("failed", "t3d4_synthetic_transcript"), ("fresh", "t3c_synthetic_transcript")):
+                      work.append((case, [(name, preflight.canonical_plan(outer[phase]).decode("ascii"))], phase))
+              else:
+                  work.append((case, props, None))
+          for case, props, recovery_phase in work:
+              unavailable_profile = props[0][0] == "t3d1_synthetic_transcript"
+              identity_profile = props[0][0] == "t3d2_synthetic_transcript"
+              history_profile = props[0][0] == "t3d3_synthetic_transcript"
+              transport_profile = props[0][0] == "t3d4_synthetic_transcript"
+              process_profile = transport_profile or history_profile or identity_profile or unavailable_profile or props[0][0] == "t3c_synthetic_transcript"
+              caller_profile = props[0][0] != "t3a_synthetic_transcript"
+              target = (transport_evidence if transport_profile else history_evidence if history_profile else identity_evidence if identity_profile else unavailable_evidence if unavailable_profile else process_evidence if process_profile
+                        else caller_evidence if caller_profile else evidence)
+              if recovery_phase is not None:
+                  target = recovery_phases
+              row = decode(props[0][1].encode("ascii"))
+              assert row["format"] == ("trustlog-t3d4-synthetic-transcript/v1" if transport_profile else
+                                       "trustlog-t3d3-synthetic-transcript/v1" if history_profile else
+                                       "trustlog-t3d2-synthetic-transcript/v1" if identity_profile else
+                                       "trustlog-t3d1-synthetic-transcript/v1" if unavailable_profile else
+                                       "trustlog-t3c-synthetic-transcript/v1" if process_profile else
+                                       "trustlog-t3b-synthetic-transcript/v1" if caller_profile else
+                                       "trustlog-t3a-synthetic-transcript/v1")
+              scenario = row["scenario"]
+              assert scenario in (("transport_interruption", "slow_response") if transport_profile else
+                                  ("custody_history_rollback", "epoch_history_divergence") if history_profile else
+                                  ("replayed_status", "wrong_server_pin", "unlisted_client") if identity_profile else
+                                  ("clock_provider_unavailable", "status_provider_unavailable")
+                                  if unavailable_profile else ("active", "second_custody_status_revoked"))
+              assert scenario not in target
+              expected = ({"clock": 3, "status": 2} if history_profile or transport_profile else
+                          {"clock": int(scenario == "status_provider_unavailable"), "status": 0}
+                          if unavailable_profile else dict.fromkeys(("clock", "status"),
+                              3 if scenario == "replayed_status" else 0 if identity_profile else 4 if scenario == "active" else 3))
+              profile = "process_separated" if process_profile else "caller_separated" if caller_profile else "agreed"
+              function = "test_four_process_measured_rehearsal" if process_profile else "test_full_measured_network_path"
+              if recovery_phase is None:
+                  assert case.get("name") == function + "[" + scenario + "-" + profile + "]"
+              else:
+                  assert scenario == ("transport_interruption" if recovery_phase == "failed" else "active")
+                  assert process_profile and caller_profile
+              plan_raw, manifest_raw = row["plan"].encode("ascii"), row["manifest"].encode("ascii")
+              pin, manifest_pin = row["plan_sha256"], row["manifest_sha256"]
+              preflight.validate_plan(plan_raw, pin)
+              plan = decode(plan_raw)
+              assert plan["source_commit"] == expected_source
+              validator = separation.validate_caller_manifest if caller_profile else separation.validate_manifest
+              roles = validator(plan_raw, pin, manifest_raw, manifest_pin)
+              assert row["execution_authority"] is row["independent_administration_verified"] is False
+              sources = row["source_bindings"]
+              assert type(sources) is dict and len(sources) == (15 if process_profile else 14)
+              if process_profile:
+                  processes = row["processes"]
+                  assert set(processes) == {"clock", "status", "custody", "verifier"}
+                  assert len({x["pid"] for x in processes.values()}) == 4
+                  assert row["parent_pid"] not in {x["pid"] for x in processes.values()}
+                  assert all(type(x["pid"]) is int and x["pid"] > 0 and x["exit_code"] == 0
+                             and x["source_bindings"] == sources for x in processes.values())
+                  assert len(set(row["ports"].values())) == 3
+                  assert row["same_host_same_user_fixture"] is row["input_hashes_unchanged"] is True
+                  assert row["verdict"] == ("ACCEPT" if scenario == "active" else "REFUSE")
+                  if transport_profile:
+                      assert row["provider_results"]["clock"] == ["ARTIFACT_SENT"] * 3
+                      assert len(row["provider_results"]["status"]) == 3
+                      assert row["provider_results"]["status"][:2] == ["ARTIFACT_SENT"] * 2
+                      assert row["provider_results"]["status"][2] in ("ARTIFACT_SENT", "DELIVERY_UNKNOWN")
+                  else:
+                      assert row["provider_results"] == {kind: ["ARTIFACT_SENT"] * count
+                                                          for kind, count in expected.items()}
+              for name, sha in sources.items():
+                  assert name in {line.split(maxsplit=1)[1] for line in Path("reports/source.sha256").read_text().splitlines()} or name == "veritas_os/tests/test_trustlog_measured_integrated_rehearsal.py"
+                  assert digest((repo / name).read_bytes()) == sha
+                  assert digest(local._git(repo, "show", expected_source + ":" + name)) == sha
+              policies = {}
+              for kind, cls, domain in (("clock", SignedClockPolicy, CLOCK_DOMAIN), ("status", EpochStatusPolicy, STATUS_DOMAIN)):
+                  raw = row["policies"][kind].encode("ascii")
+                  obj = decode(raw)
+                  assert obj.pop("domain") == domain
+                  obj["public_key"] = bytes.fromhex(obj["public_key"])
+                  policy = cls(**obj)
+                  assert digest(raw) == policy.identity() == plan["pins"][kind + "_policy_sha256"]
+                  assert digest(policy.public_key) == plan["key_sha256"][kind]
+                  policies[kind] = policy
+              assert len(row["transcripts"]) == len(row["returned"]) == sum(expected.values())
+              observed = []
+              status_values = []
+              claimed_peers = []
+              claimed_requests = {}
+              for item in row["transcripts"]:
+                  req = item["request"].encode("ascii")
+                  response = item["response"].encode("ascii")
+                  obj = decode(req)
+                  kind = obj["kind"]
+                  policy = policies[kind]
+                  if caller_profile:
+                      peer = (obj["caller"], separation.caller_leaf(roles[kind], obj["caller"])["der_sha256"])
+                      service._parse_request(req, plan, pin, kind, policy, manifest_pin, peer)
+                      claimed_peers.append(list(peer))
+                      assert digest(req) not in claimed_requests
+                      claimed_requests[digest(req)] = peer
+                      matches = [x for x in row["returned"] if x["kind"] == kind and x["challenge"] == obj["challenge"]
+                                 and x["nonce"] == obj["nonce"] and x["artifact_sha256"] == item["artifact_sha256"]]
+                      assert len(matches) == 1 and matches[0]["fixture_caller"] == peer[0]
+                  else:
+                      service._parse_request(req, plan, pin, kind, policy, manifest_pin)
+                  artifact = wire._unwrap_agreed_response(response, req, manifest_pin, policy)
+                  assert digest(artifact) == item["artifact_sha256"]
+                  native = decode(artifact)
+                  payload = native["payload"]
+                  Ed25519PublicKey.from_public_bytes(policy.public_key).verify(
+                      bytes.fromhex(native["signature"]), preflight.canonical_plan(payload))
+                  assert payload["provider_id"] == policy.provider_id
+                  assert payload["challenge_id"] == obj["challenge"]
+                  assert payload["challenge_nonce_hash"] == digest(obj["nonce"].encode("ascii"))
+                  assert payload["domain"] == (CLOCK_DOMAIN if kind == "clock" else STATUS_DOMAIN)
+                  if kind == "status":
+                      status_values.append(payload["status"])
+                      assert payload["policy_sha256"] == policy.identity()
+                  observed.append((kind, obj["challenge"], obj["nonce"], digest(artifact)))
+              assert len(set(observed)) == len(observed)
+              assert len({x[1] for x in observed}) == len(observed)
+              assert len({x[2] for x in observed}) == len(observed)
+              assert all(sum(x[0] == kind for x in observed) == count for kind, count in expected.items())
+              assert status_values == (["ACTIVE"] * expected["status"] if identity_profile or history_profile or transport_profile else
+                                       [] if unavailable_profile else ["ACTIVE"] * 4 if scenario == "active"
+                                       else ["ACTIVE", "ACTIVE", "REVOKED"])
+              assert set(observed) == {(x["kind"], x["challenge"], x["nonce"], x["artifact_sha256"]) for x in row["returned"]}
+              # Caller labels are fixture observations, not authenticated identities.
+              assert {x["fixture_caller"] for x in row["returned"]} == (
+                  ({"custody"} if expected["clock"] else set()) if unavailable_profile else
+                  set() if identity_profile and scenario != "replayed_status" else {"custody", "verifier"})
+              if caller_profile:
+                  assert sorted(claimed_peers) == sorted(row["authenticated_peers"])
+                  assert len({x[1] for x in claimed_peers}) == (expected["clock"] if unavailable_profile else
+                      0 if identity_profile and scenario != "replayed_status" else 4)
+                  assert len(row["authenticated_requests"]) == len(claimed_requests)
+                  assert {x["request_sha256"]: (x["caller"], x["client_leaf_sha256"])
+                          for x in row["authenticated_requests"]} == claimed_requests
+              if unavailable_profile:
+                  unavailable = "clock" if scenario == "clock_provider_unavailable" else "status"
+                  assert preflight.SCENARIOS[scenario] == row["verdict"] == "REFUSE"
+                  assert row["stopped_before_verifier"] == unavailable
+                  assert row["unaffected_provider_listening_at_start"] is True
+                  assert row["verifier_returned_artifacts"] == 0
+                  faults, attempts = row["transport_faults"], row["attempts"]
+                  assert len(faults) == 1
+                  fault = faults[0]
+                  assert (fault["kind"], fault["caller"], fault["port"], fault["error"]) == (
+                      unavailable, "custody", row["ports"][unavailable], "ConnectionRefusedError")
+                  req = fault["request"].encode("ascii")
+                  obj = decode(req)
+                  peer = ("custody", separation.caller_leaf(roles[unavailable], "custody")["der_sha256"])
+                  service._parse_request(req, plan, pin, unavailable, policies[unavailable], manifest_pin, peer)
+                  assert digest(req) == fault["request_sha256"] and digest(req) not in claimed_requests
+                  assert (obj["challenge"], obj["nonce"]) == (fault["challenge"], fault["nonce"])
+                  assert (fault["challenge"], fault["nonce"]) == (attempts[-1]["challenge"], attempts[-1]["nonce"])
+                  expected_attempts = [("clock", "ARTIFACT_RETURNED")] if unavailable == "status" else []
+                  expected_attempts.append((unavailable, "TRANSPORT_UNAVAILABLE"))
+                  assert [(x["kind"], x["outcome"]) for x in attempts] == expected_attempts
+                  assert all(x["caller"] == "custody" and x["elapsed_ns"] >= 0 for x in attempts)
+                  assert 0 <= fault["elapsed_ns"] <= attempts[-1]["elapsed_ns"]
+                  assert len({x["challenge"] for x in attempts}) == len(attempts)
+                  assert len({x["nonce"] for x in attempts}) == len(attempts)
+                  assert {(x["kind"], x["challenge"], x["nonce"]) for x in attempts[:-1]} == {
+                      (x["kind"], x["challenge"], x["nonce"]) for x in row["returned"]}
+              if identity_profile:
+                  import ssl
+                  from cryptography import x509
+                  from cryptography.hazmat.primitives import serialization
+                  assert row["verdict"] == preflight.SCENARIOS[scenario] == "REFUSE"
+                  if scenario == "replayed_status":
+                      injected, rejected = row["replay_faults"]
+                      custody_status = [x for x in row["returned"] if x["kind"] == "status" and x["fixture_caller"] == "custody"]
+                      assert len(custody_status) == 2
+                      assert injected == {"replayed_sha256": custody_status[0]["artifact_sha256"],
+                                          "fresh_transport_sha256": custody_status[1]["artifact_sha256"],
+                                          "challenge": custody_status[1]["challenge"], "nonce": custody_status[1]["nonce"]}
+                      assert rejected == {"artifact_sha256": injected["replayed_sha256"],
+                                         "challenge": injected["challenge"], "nonce": injected["nonce"],
+                                         "error": "epoch_status_binding_mismatch"}
+                      assert custody_status[0]["challenge"] != injected["challenge"]
+                      assert custody_status[0]["nonce"] != injected["nonce"]
+                      assert row["fault_public"] == {}
+                  else:
+                      assert row["custody_http_heads_read"] == 0
+                      assert len(row["identity_faults"]) == 1
+                      fault = row["identity_faults"][0]
+                      certs = row["fault_public"]
+                      old = ssl.PEM_cert_to_DER_cert(certs["original_pem"])
+                      new = ssl.PEM_cert_to_DER_cert(certs["alternate_pem"])
+                      assert old != new and bytes.fromhex(fault["peer_der"]) == new
+                      assert digest(new) == fault["peer_sha256"]
+                      issuer = x509.load_pem_x509_certificate(certs["ca_pem"].encode("ascii"))
+                      for raw_cert in (old, new):
+                          x509.load_der_x509_certificate(raw_cert).verify_directly_issued_by(issuer)
+                      if scenario == "wrong_server_pin":
+                          assert fault["check"] == "server_pin" and fault["error"] == "custody_server_pin_mismatch"
+                          assert digest(old) == fault["expected_sha256"] == plan["pins"]["server_leaf_sha256"]
+                          assert digest(certs["ca_pem"].encode("ascii")) == plan["pins"]["server_ca_sha256"]
+                          def spki(raw_cert):
+                              return x509.load_der_x509_certificate(raw_cert).public_key().public_bytes(
+                                  serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+                          assert spki(old) == spki(new)
+                      else:
+                          assert fault["check"] == "client_allowlist" and fault["error"] == "custody_client_not_allowed"
+                          assert fault["allowed_sha256"] == [digest(old)] == [plan["pins"]["client_leaf_sha256"]]
+                          assert digest(certs["ca_pem"].encode("ascii")) == plan["pins"]["client_ca_sha256"]
+                          assert digest(new) not in fault["allowed_sha256"]
+              if history_profile:
+                  from dataclasses import asdict, replace
+                  from veritas_os.audit import durable_head_history as history
+                  from veritas_os.audit.trust_epoch_pins import TrustEpochAnchor, _validate_pinned_epoch_history, TrustEpochError
+                  assert row["verdict"] == preflight.SCENARIOS[scenario] == "REFUSE"
+                  first, second = row["history_events"]
+                  assert (first["call"], first["result"], second["call"], second["result"]) == (1, "ACCEPT", 2, "REFUSE")
+                  public = row["fault_public"]
+                  input_name = "custody_history" if scenario == "custody_history_rollback" else "custody_epoch_retained"
+                  assert first["measured_sha256"] == second["measured_sha256"] == plan["input_sha256"][input_name]
+                  assert first["selected_sha256"] == first["measured_sha256"]
+                  assert second["selected_sha256"] == public["alternate_sha256"] != first["selected_sha256"]
+                  assert [(x["kind"], x["fixture_caller"]) for x in row["returned"]] == [
+                      ("clock", "custody"), ("status", "custody"), ("clock", "custody"),
+                      ("clock", "verifier"), ("status", "verifier")]
+                  if scenario == "custody_history_rollback":
+                      key = bytes.fromhex(public["custody_public_key"])
+                      assert digest(key) == plan["key_sha256"]["custody"]
+                      scope = history.CustodyScope(plan["deployment_id"], plan["ledger_id"], key)
+                      def chain(rows):
+                          pin_value, payload = history.GENESIS, None
+                          for item in rows:
+                              pin_value, payload = history._validate_successor(item["receipt"].encode("ascii"),
+                                  item["transition"].encode("ascii"), scope=scope,
+                                  previous=pin_value, previous_payload=payload)
+                          return asdict(pin_value)
+                      current, alternate = public["current_rows"], public["alternate_rows"]
+                      assert len(current) == 2 and alternate == current[:1]
+                      fixed = {"sequence": plan["sequence"], "receipt_sha256": plan["pins"]["receipt_sha256"],
+                               "transition_sha256": plan["pins"]["transition_sha256"]}
+                      assert chain(current) == public["current_pin"] == fixed
+                      assert chain(alternate) == public["alternate_pin"] != fixed
+                      assert first["check"] == second["check"] == "custody_history"
+                      assert first["expected_pin"] == second["expected_pin"] == fixed
+                      assert first["receipt_sha256"] == fixed["receipt_sha256"]
+                      assert second["error"] == "current_pin_mismatch"
+                  else:
+                      key = bytes.fromhex(public["root_public_key"])
+                      assert digest(key) == plan["key_sha256"]["root"]
+                      anchor = TrustEpochAnchor(plan["deployment_id"], plan["ledger_id"], key,
+                          plan["pins"]["genesis_sha256"], plan["epoch"], plan["pins"]["epoch_sha256"])
+                      current = tuple(x.encode("ascii") for x in public["current_records"])
+                      alternate = tuple(x.encode("ascii") for x in public["alternate_records"])
+                      assert len(current) == len(alternate) == 2 and current[0] == alternate[0]
+                      assert current[-1] != alternate[-1]
+                      _validate_pinned_epoch_history(current, anchor)
+                      _validate_pinned_epoch_history(alternate, replace(anchor, expected_sha256=digest(alternate[-1])))
+                      try:
+                          _validate_pinned_epoch_history(alternate, anchor)
+                      except TrustEpochError as exc:
+                          assert str(exc) == second["error"] == "trust_epoch_current_pin_mismatch"
+                      else:
+                          raise AssertionError("alternate admitted under fixed anchor")
+                      assert first["check"] == second["check"] == "epoch_history"
+                      assert first["source_sha256"] == second["source_sha256"] == plan["input_sha256"]["custody_epoch_source"]
+                      assert first["expected_epoch"] == second["expected_epoch"] == plan["epoch"] == 2
+                      assert first["expected_sha256"] == second["expected_sha256"] == anchor.expected_sha256
+                      assert first["records_sha256"] == [digest(x) for x in current]
+                      assert first["status_artifact_sha256"] == next(x["artifact_sha256"] for x in row["returned"]
+                          if x["kind"] == "status" and x["fixture_caller"] == "custody")
+              if transport_profile:
+                  assert row["verdict"] == preflight.SCENARIOS[scenario] == "REFUSE"
+                  assert row["failed_response_accepted"] is False
+                  generated, admission, fault = row["generated_fault"], row["fault_admission"], row["transport_fault"]
+                  req, response = generated["request"].encode("ascii"), generated["response"].encode("ascii")
+                  obj = decode(req)
+                  peer = ("custody", separation.caller_leaf(roles["status"], "custody")["der_sha256"])
+                  service._parse_request(req, plan, pin, "status", policies["status"], manifest_pin, peer)
+                  assert admission == {"request_sha256": digest(req), "caller": peer[0], "client_leaf_sha256": peer[1]}
+                  assert fault["request"].encode("ascii") == req and fault["request_sha256"] == digest(req)
+                  assert digest(req) not in claimed_requests
+                  assert (fault["kind"], fault["caller"], fault["port"], fault["timeout_ms"]) == (
+                      "status", "custody", row["ports"]["status"], 1500)
+                  assert (fault["challenge"], fault["nonce"]) == (obj["challenge"], obj["nonce"])
+                  assert digest(response) == generated["response_sha256"]
+                  native = wire._unwrap_agreed_response(response, req, manifest_pin, policies["status"])
+                  payload = decode(native)["payload"]
+                  Ed25519PublicKey.from_public_bytes(policies["status"].public_key).verify(
+                      bytes.fromhex(decode(native)["signature"]), preflight.canonical_plan(payload))
+                  assert payload["domain"] == STATUS_DOMAIN and payload["status"] == "ACTIVE"
+                  assert payload["provider_id"] == policies["status"].provider_id
+                  assert payload["policy_sha256"] == policies["status"].identity()
+                  assert payload["challenge_id"] == obj["challenge"]
+                  assert payload["challenge_nonce_hash"] == digest(obj["nonce"].encode("ascii"))
+                  assert obj["challenge"] not in {x[1] for x in observed} and obj["nonce"] not in {x[2] for x in observed}
+                  assert digest(native) not in {x[3] for x in observed}
+                  frame = bytes.fromhex(generated["frame_to_send_hex"])
+                  assert int.from_bytes(frame[:4], "big") == generated["declared_size"] == len(response)
+                  attempts = row["custody_attempts"]
+                  assert len(attempts) == 4
+                  assert [(x["kind"], x["outcome"]) for x in attempts[:3]] == [
+                      ("clock", "ARTIFACT_RETURNED"), ("status", "ARTIFACT_RETURNED"), ("clock", "ARTIFACT_RETURNED")]
+                  assert all(x["caller"] == "custody" for x in attempts)
+                  assert [(x["kind"], x["challenge"], x["nonce"]) for x in attempts[:3]] == [
+                      (x["kind"], x["challenge"], x["nonce"]) for x in row["returned"] if x["fixture_caller"] == "custody"]
+                  assert (attempts[-1]["kind"], attempts[-1]["challenge"], attempts[-1]["nonce"]) == (
+                      "status", obj["challenge"], obj["nonce"])
+                  assert 0 <= fault["elapsed_ns"] <= attempts[-1]["elapsed_ns"]
+                  if scenario == "transport_interruption":
+                      assert frame == len(response).to_bytes(4, "big") + response[:32]
+                      assert fault["error"] == "ProviderTransportError" and fault["reason"] == "provider_frame_incomplete"
+                      assert fault["reads"] == [
+                          {"requested_bytes": 4, "received_hex": frame[:4].hex(), "outcome": "COMPLETE"},
+                          {"requested_bytes": len(response), "received_hex": response[:32].hex(),
+                           "outcome": "ProviderTransportError"}]
+                      assert attempts[-1]["outcome"] == "FRAME_INCOMPLETE"
+                  else:
+                      assert frame == len(response).to_bytes(4, "big") + response
+                      assert generated["delay_ns"] >= 2_000_000_000
+                      assert fault["error"] == "TimeoutError" and fault["reason"] == "socket_or_absolute_deadline_timeout"
+                      assert fault["elapsed_ns"] >= 1_490_000_000
+                      assert fault["reads"] == [{"requested_bytes": 4, "received_hex": "", "outcome": "TimeoutError"}]
+                      assert attempts[-1]["outcome"] == "TRANSPORT_UNAVAILABLE"
+              target[scenario] = row
+          assert set(evidence) == set(caller_evidence) == set(process_evidence) == {"active", "second_custody_status_revoked"}
+          assert set(unavailable_evidence) == {"clock_provider_unavailable", "status_provider_unavailable"}
+          assert set(identity_evidence) == {"replayed_status", "wrong_server_pin", "unlisted_client"}
+          assert set(history_evidence) == {"custody_history_rollback", "epoch_history_divergence"}
+          assert set(transport_evidence) == {"transport_interruption", "slow_response"}
+          assert set(recovery_evidence) == {"fresh_session_after_recovery"}
+          assert set(recovery_phases) == {"transport_interruption", "active"}
+          recovery = recovery_evidence["fresh_session_after_recovery"]
+          failed, fresh = recovery["failed"], recovery["fresh"]
+          assert recovery_phases == {"transport_interruption": failed, "active": fresh}
+          assert failed["verdict"] == "REFUSE" and fresh["verdict"] == preflight.SCENARIOS["fresh_session_after_recovery"] == "ACCEPT"
+          assert recovery["execution_authority"] is recovery["independent_administration_verified"] is False
+          assert recovery["same_host_same_user_fixture"] is True
+          old_plan, new_plan = decode(failed["plan"].encode("ascii")), decode(fresh["plan"].encode("ascii"))
+          assert old_plan["session_id"] != new_plan["session_id"]
+          assert dict(old_plan, session_id=new_plan["session_id"]) == new_plan
+          old_manifest, new_manifest = decode(failed["manifest"].encode("ascii")), decode(fresh["manifest"].encode("ascii"))
+          assert dict(old_manifest, plan_sha256=fresh["plan_sha256"]) == new_manifest
+          assert failed["plan_sha256"] != fresh["plan_sha256"] and failed["manifest_sha256"] != fresh["manifest_sha256"]
+          assert failed["policies"] == fresh["policies"] and failed["source_bindings"] == fresh["source_bindings"]
+          assert failed["parent_pid"] == fresh["parent_pid"]
+          assert set(recovery["restart_refusals"]) == set(recovery["old_markers"]) == set(recovery["new_markers"]) == {"clock", "status"}
+          for kind in ("clock", "status"):
+              old, new = recovery["old_markers"][kind], recovery["new_markers"][kind]
+              assert len(old) == 1 and len(new) == 2 and all(new[name] == value for name, value in old.items())
+              for phase, row, plan, manifest in (("failed", failed, old_plan, old_manifest),
+                                                ("fresh", fresh, new_plan, new_manifest)):
+                  role = manifest["roles"][kind]
+                  service_config = {"format": "trustlog-rehearsal-provider-service-config/v1",
+                      "plan_sha256": row["plan_sha256"], "kind": kind,
+                      "policy_sha256": plan["pins"][kind + "_policy_sha256"],
+                      "signer_key_sha256": plan["key_sha256"][kind],
+                      "server_certificate_pem_sha256": role["server_leaf"]["pem_sha256"],
+                      "client_ca_sha256": role["client_ca"]["pem_sha256"],
+                      "allowed_client_sha256": sorted(separation.caller_pins(role)),
+                      "loopback_port": 0, "timeout_ms": 5000, "max_observations": 4, "max_connections": 4}
+                  name = digest(preflight.canonical_plan({"session_id": plan["session_id"], "kind": kind})) + ".used"
+                  marker = {"format": "trustlog-rehearsal-provider-session-used/v1",
+                      "session_id": plan["session_id"], "kind": kind, "plan_sha256": row["plan_sha256"],
+                      "service_sha256": digest(preflight.canonical_plan(service_config))}
+                  assert decode((old if phase == "failed" else new)[name].encode("ascii")) == marker
+              restart = recovery["restart_refusals"][kind]
+              assert restart["role"] == kind and restart["kind"] == "finished"
+              assert type(restart["pid"]) is int and restart["pid"] > 0 and restart["pid"] != failed["parent_pid"]
+              assert restart["exit_code"] == 0 and restart["source_bindings"] == failed["source_bindings"]
+              assert restart["error"] == "provider_session_already_used"
+              assert restart["markers_before"] == restart["markers_after"] == old
+              assert restart["listener_yielded"] is False and restart["observations"] == 0
+              assert restart["authenticated_requests"] == []
+          old_reqs = [decode(x["request"].encode("ascii")) for x in failed["transcripts"]]
+          old_reqs.append(decode(failed["generated_fault"]["request"].encode("ascii")))
+          new_reqs = [decode(x["request"].encode("ascii")) for x in fresh["transcripts"]]
+          assert len(old_reqs) == 6 and len(new_reqs) == 8
+          for name in ("challenge", "nonce"):
+              assert len({x[name] for x in old_reqs + new_reqs}) == 14
+          old_response = failed["generated_fault"]["response"].encode("ascii")
+          old_request = failed["generated_fault"]["request"].encode("ascii")
+          assert not ({x["artifact_sha256"] for x in failed["returned"]} |
+                      {digest(decode(old_response)["artifact"].encode("ascii"))}) & {x["artifact_sha256"] for x in fresh["returned"]}
+          current = [x for x in fresh["transcripts"] if decode(x["request"].encode("ascii"))["kind"] == "status"
+                     and decode(x["request"].encode("ascii"))["caller"] == "custody"][-1]
+          current_request = current["request"].encode("ascii")
+          policy_obj = decode(fresh["policies"]["status"].encode("ascii"))
+          assert policy_obj.pop("domain") == STATUS_DOMAIN
+          policy_obj["public_key"] = bytes.fromhex(policy_obj["public_key"])
+          status_policy = EpochStatusPolicy(**policy_obj)
+          peer = ("custody", separation.caller_leaf(new_manifest["roles"]["status"], "custody")["der_sha256"])
+          try:
+              service._parse_request(old_request, new_plan, fresh["plan_sha256"], "status", status_policy,
+                                     fresh["manifest_sha256"], peer)
+          except service.ProviderServiceError as exc:
+              assert str(exc) == "provider_request_binding_mismatch"
+          else:
+              raise AssertionError("old request accepted in new session")
+          try:
+              wire._unwrap_agreed_response(old_response, current_request, fresh["manifest_sha256"], status_policy)
+          except wire.ProviderTransportError as exc:
+              assert str(exc) == "provider_manifest_receipt_invalid"
+          else:
+              raise AssertionError("old receipt accepted in new session")
+          assert recovery["cross_session_controls"] == {"old_request_sha256": digest(old_request),
+              "old_response_sha256": digest(old_response), "fresh_request_sha256": digest(current_request),
+              "request_error": "provider_request_binding_mismatch", "receipt_error": "provider_manifest_receipt_invalid",
+              "local_contract_checks_only": True}
+          local._check_source(repo, expected_source)
+          result = {"format": "trustlog-t3a-synthetic-evidence/v1",
+                    "source_commit": expected_source, "scenarios": evidence,
+                    "receipt_count": 14, "receipt_signature_and_binding_rechecked": True,
+                    "native_signature_rechecked": True,
+                    "execution_authority": False, "independent_administration_verified": False,
+                    "cross_host_rehearsal_executed": False}
+          Path("reports/t3a-synthetic-transcripts.json").write_bytes(preflight.canonical_plan(result))
+          print("T3A exact synthetic receipt transcript recheck: 14/14")
+          caller_result = dict(result, format="trustlog-t3b-synthetic-evidence/v1",
+                               scenarios=caller_evidence)
+          Path("reports/t3b-synthetic-transcripts.json").write_bytes(preflight.canonical_plan(caller_result))
+          print("T3B exact caller-bound synthetic receipt transcript recheck: 14/14")
+          process_result = dict(result, format="trustlog-t3c-synthetic-evidence/v1", scenarios=process_evidence)
+          Path("reports/t3c-synthetic-transcripts.json").write_bytes(preflight.canonical_plan(process_result))
+          print("T3C four-process synthetic receipt transcript recheck: 14/14")
+          unavailable_result = dict(result, format="trustlog-t3d1-synthetic-evidence/v1",
+                                    scenarios=unavailable_evidence, receipt_count=1,
+                                    observed_connection_refusals=2, covered_fixed_scenarios=2,
+                                    full_fixed_scenario_matrix_verified=False)
+          Path("reports/t3d1-synthetic-transcripts.json").write_bytes(preflight.canonical_plan(unavailable_result))
+          print("T3D1 provider-unavailable cases rechecked: 2/2, retained receipts: 1/1")
+          identity_result = dict(result, format="trustlog-t3d2-synthetic-evidence/v1",
+                                 scenarios=identity_evidence, receipt_count=6,
+                                 covered_fixed_scenarios=3, full_fixed_scenario_matrix_verified=False)
+          Path("reports/t3d2-synthetic-transcripts.json").write_bytes(preflight.canonical_plan(identity_result))
+          print("T3D2 replay and TLS cases rechecked: 3/3, retained receipts: 6/6")
+          history_result = dict(result, format="trustlog-t3d3-synthetic-evidence/v1",
+                                scenarios=history_evidence, receipt_count=10,
+                                covered_fixed_scenarios=2, full_fixed_scenario_matrix_verified=False)
+          Path("reports/t3d3-synthetic-transcripts.json").write_bytes(preflight.canonical_plan(history_result))
+          print("T3D3 history cases rechecked: 2/2, retained receipts: 10/10")
+          transport_result = dict(result, format="trustlog-t3d4-synthetic-evidence/v1",
+                                  scenarios=transport_evidence, receipt_count=10,
+                                  provider_generated_unaccepted_receipts=2,
+                                  covered_fixed_scenarios=2, full_fixed_scenario_matrix_verified=False)
+          Path("reports/t3d4-synthetic-transcripts.json").write_bytes(preflight.canonical_plan(transport_result))
+          print("T3D4 transport cases rechecked: 2/2, retained received receipts: 10/10, generated unaccepted: 2/2")
+          recovery_result = dict(result, format="trustlog-t3d5-synthetic-evidence/v1",
+                                 scenarios=recovery_evidence, receipt_count=13,
+                                 provider_generated_unaccepted_receipts=1,
+                                 covered_fixed_scenarios=1, full_fixed_scenario_matrix_verified=False,
+                                 old_provider_restart_refusals=2)
+          Path("reports/t3d5-synthetic-transcripts.json").write_bytes(preflight.canonical_plan(recovery_result))
+          print("T3D5 fresh session recovery rechecked: 1/1, old restart refusals: 2/2, received receipts: 13/13, generated unaccepted: 1/1")
+          PY
+      - name: Consolidate fixed twelve-scenario evidence index
+        run: |
+          set -euo pipefail
+          python -m scripts.validation.trustlog_t3d_evidence_index_v1 --reports reports --source "$GITHUB_SHA"
       - uses: actions/upload-artifact@v4
         with:
           name: trustlog-cross-host-preflight-${{ github.sha }}
