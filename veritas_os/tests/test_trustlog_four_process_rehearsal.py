@@ -14,7 +14,7 @@ from queue import Queue
 import subprocess
 import sys
 from threading import Thread
-from time import monotonic_ns
+from time import monotonic_ns, sleep
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -53,6 +53,7 @@ _UNAVAILABLE = {"clock_provider_unavailable": "clock", "status_provider_unavaila
 _TLS_FAULTS = {"wrong_server_pin", "unlisted_client"}
 _IDENTITY_FAULTS = _TLS_FAULTS | {"replayed_status"}
 _HISTORY_FAULTS = {"custody_history_rollback", "epoch_history_divergence"}
+_TRANSPORT_FAULTS = {"transport_interruption", "slow_response"}
 
 
 def _expected_counts(scenario):
@@ -64,7 +65,7 @@ def _expected_counts(scenario):
         return {"clock": 0, "status": 0}
     if scenario == "replayed_status":
         return {"clock": 3, "status": 3}
-    if scenario in _HISTORY_FAULTS:
+    if scenario in _HISTORY_FAULTS or scenario in _TRANSPORT_FAULTS:
         return {"clock": 3, "status": 2}
     assert scenario in ("active", "second_custody_status_revoked")
     return dict.fromkeys(("clock", "status"), 4 if scenario == "active" else 3)
@@ -146,6 +147,8 @@ def _worker(role, cfg):
         policy = _policy(cfg["policies"][role], SignedClockPolicy if role == "clock" else EpochStatusPolicy)
         signer = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(cfg["signer"]))
         calls, admitted, results = [], [], []
+        generated_faults, admitted_raw = [], []
+        original_frame = wire._frame
         original_parse = service._parse_request
         def capture(request, plan, pin, kind, policy, manifest_sha256=None, authenticated_peer=None):
             parsed = original_parse(request, plan, pin, kind, policy,
@@ -153,8 +156,34 @@ def _worker(role, cfg):
             assert authenticated_peer is not None
             admitted.append({"request_sha256": digest(request), "caller": authenticated_peer[0],
                              "client_leaf_sha256": authenticated_peer[1]})
+            admitted_raw.append(request)
             return parsed
+
+        def fault_frame(artifact):
+            frame = original_frame(artifact)
+            if len(admitted_raw) != 3:
+                return frame
+            # Only the second custody status observation, after the actual
+            # service admitted the caller and generated both signatures.
+            request = admitted_raw[-1]
+            assert json.loads(request)["caller"] == "custody"
+            assert len(calls) == 3 and len(artifact) > 32
+            assert json.loads(artifact)["receipt"]["request_sha256"] == digest(request)
+            started = monotonic_ns()
+            if cfg["scenario"] == "transport_interruption":
+                output = frame[:4 + 32]  # preserve the genuine full length header
+            else:
+                sleep(2.0)  # real delay; original client deadline is 1500 ms
+                output = frame
+            generated_faults.append({"request": request.decode("ascii"),
+                "response": artifact.decode("ascii"), "response_sha256": digest(artifact),
+                "declared_size": len(artifact), "frame_to_send_hex": output.hex(),
+                "delay_ns": monotonic_ns() - started})
+            return output
+
         service._parse_request = capture
+        if cfg["scenario"] in _TRANSPORT_FAULTS and role == "status":
+            wire._frame = fault_frame
         def observe():
             calls.append(role)
             if role == "clock":
@@ -191,7 +220,9 @@ def _worker(role, cfg):
                         assert _read(sys.stdin) == {"kind": "stop"}
         finally:
             service._parse_request = original_parse
-        finished(results=results, authenticated_requests=admitted, observations=len(calls))
+            wire._frame = original_frame
+        finished(results=results, authenticated_requests=admitted, observations=len(calls),
+                 generated_faults=generated_faults)
         return
 
     assert role in ("custody", "verifier") and "signer" not in cfg
@@ -308,7 +339,55 @@ def _worker(role, cfg):
     if scenario in _TLS_FAULTS and role == "custody":
         custody_https.read_request_head = capture_head
     original_request = wire._request
+    original_read_exact = wire._read_exact
     original_unwrap = wire._unwrap_agreed_response
+
+    def capture_fault_request(endpoint, data, *args, **kwargs):
+        obj = json.loads(data)
+        if role != "custody" or endpoint.kind != "status":
+            return original_request(endpoint, data, *args, **kwargs)
+        reads = []
+
+        class ReadProbe:
+            # Observe actual TLS recv bytes, delegating without alteration.
+            def __init__(self, conn, chunks):
+                self.conn, self.chunks = conn, chunks
+
+            def settimeout(self, value):
+                return self.conn.settimeout(value)
+
+            def recv(self, size):
+                chunk = self.conn.recv(size)
+                self.chunks.append(chunk)
+                return chunk
+
+        def traced_read(conn, deadline, size):
+            chunks = []
+            outcome = "COMPLETE"
+            try:
+                return original_read_exact(ReadProbe(conn, chunks), deadline, size)
+            except (OSError, wire.ProviderTransportError) as exc:
+                outcome = type(exc).__name__
+                raise
+            finally:
+                reads.append({"requested_bytes": size, "received_hex": b"".join(chunks).hex(),
+                              "outcome": outcome})
+
+        started = monotonic_ns()
+        wire._read_exact = traced_read
+        try:
+            return original_request(endpoint, data, *args, **kwargs)
+        except (OSError, wire.ProviderTransportError) as exc:
+            transport_faults.append({"kind": endpoint.kind, "caller": role,
+                "port": endpoint.port, "request": data.decode("ascii"),
+                "request_sha256": digest(data), "challenge": obj["challenge"], "nonce": obj["nonce"],
+                "timeout_ms": endpoint.timeout_ms, "elapsed_ns": monotonic_ns() - started,
+                "error": type(exc).__name__, "reason": str(exc) if isinstance(exc, wire.ProviderTransportError) else
+                    "socket_or_absolute_deadline_timeout" if isinstance(exc, TimeoutError) else "other_os_error",
+                "reads": reads})
+            raise
+        finally:
+            wire._read_exact = original_read_exact
 
     def capture_transport(endpoint, data, *args, **kwargs):
         # Delegate to the actual pinned transport; record OS connection
@@ -328,6 +407,8 @@ def _worker(role, cfg):
 
     if cfg["scenario"] in _UNAVAILABLE:
         wire._request = capture_transport
+    elif cfg["scenario"] in _TRANSPORT_FAULTS:
+        wire._request = capture_fault_request
     def capture(response, request, manifest_sha256, policy):
         artifact = original_unwrap(response, request, manifest_sha256, policy)
         transcripts.append({"request": request.decode("ascii"), "response": response.decode("ascii"),
@@ -350,11 +431,15 @@ def _worker(role, cfg):
                     artifact = cb(challenge, nonce)
                     outcome = "ARTIFACT_RETURNED"
                 except wire.ProviderTransportError as exc:
-                    assert str(exc) == "provider_transport_unavailable"
-                    outcome = "TRANSPORT_UNAVAILABLE"
+                    if scenario == "transport_interruption":
+                        assert str(exc) == "provider_frame_incomplete"
+                        outcome = "FRAME_INCOMPLETE"
+                    else:
+                        assert str(exc) == "provider_transport_unavailable"
+                        outcome = "TRANSPORT_UNAVAILABLE"
                     raise
                 finally:
-                    if cfg["scenario"] in _UNAVAILABLE:
+                    if cfg["scenario"] in _UNAVAILABLE or scenario in _TRANSPORT_FAULTS:
                         attempts.append({"kind": kind, "caller": role, "challenge": challenge,
                                          "nonce": nonce, "outcome": outcome,
                                          "elapsed_ns": monotonic_ns() - started})
@@ -445,6 +530,7 @@ def _worker(role, cfg):
     finally:
         wire._unwrap_agreed_response = original_unwrap
         wire._request = original_request
+        wire._read_exact = original_read_exact
         native_status._verify_assertion = original_verify
         CustodyClientIdentity.require_server = original_require_server
         CustodyClientAccess.require_peer = original_require_peer
@@ -517,7 +603,8 @@ def _launch(role, config):
 @pytest.mark.parametrize("scenario", ["active", "second_custody_status_revoked",
                                       "clock_provider_unavailable", "status_provider_unavailable",
                                       "replayed_status", "wrong_server_pin", "unlisted_client",
-                                      "custody_history_rollback", "epoch_history_divergence"])
+                                      "custody_history_rollback", "epoch_history_divergence",
+                                      "transport_interruption", "slow_response"])
 def test_four_process_measured_rehearsal(provision, caller_separated, tmp_path, identities, profile,
                                          identity_profile, scenario, record_property):
     (raw, pin, repo, materials, originals, args, server, epoch, clock,
@@ -598,7 +685,8 @@ def test_four_process_measured_rehearsal(provision, caller_separated, tmp_path, 
                             max_observations=4, max_connections=4)
             service_pin = service.service_identity(**settings)
             config = common | {"role": kind, "policies": {kind: policies[kind]},
-                "signer": signer.private_bytes_raw().hex(), "connections": expected[kind],
+                "signer": signer.private_bytes_raw().hex(),
+                "connections": expected[kind] + int(scenario in _TRANSPORT_FAULTS and kind == "status"),
                 "service": {"cert_path": str(material.cert_path), "key_path": str(material.key_path),
                             "access": asdict(material.access), "port": 0, "timeout_ms": 5000,
                             "max_observations": 4, "max_connections": 4,
@@ -661,14 +749,29 @@ def test_four_process_measured_rehearsal(provision, caller_separated, tmp_path, 
     assert results["verifier"]["verdict"] == verdict
     assert (results["verifier"]["report"] is None) == (verdict == "REFUSE")
     for kind in ("clock", "status"):
-        assert results[kind]["results"] == ["ARTIFACT_SENT"] * expected[kind]
-        assert results[kind]["observations"] == expected[kind]
+        fault_connection = scenario in _TRANSPORT_FAULTS and kind == "status"
+        if fault_connection:
+            assert results[kind]["results"][:2] == ["ARTIFACT_SENT"] * 2
+            assert len(results[kind]["results"]) == 3
+            assert results[kind]["results"][2] in ("ARTIFACT_SENT", "DELIVERY_UNKNOWN")
+        else:
+            assert results[kind]["results"] == ["ARTIFACT_SENT"] * expected[kind]
+        assert results[kind]["observations"] == expected[kind] + int(fault_connection)
         assert len(list((tmp_path / (kind + "-process-session")).iterdir())) == 1
 
     # Correlate by exact request hash, in provider admission order.
     transcripts = [x for role in ("custody", "verifier") for x in results[role]["transcripts"]]
     returned = [x for role in ("custody", "verifier") for x in results[role]["returned"]]
     admitted = [x for kind in ("clock", "status") for x in results[kind]["authenticated_requests"]]
+    fault_admission = None
+    generated_fault = None
+    if scenario in _TRANSPORT_FAULTS:
+        assert results["clock"]["generated_faults"] == []
+        assert len(results["status"]["generated_faults"]) == 1
+        generated_fault = results["status"]["generated_faults"][0]
+        fault_admission = admitted.pop()
+        assert fault_admission["request_sha256"] == digest(generated_fault["request"].encode("ascii"))
+        assert fault_admission["caller"] == "custody"
     by_request = {digest(x["request"].encode("ascii")): x for x in transcripts}
     assert len(transcripts) == len(returned) == len(admitted) == len(by_request) == sum(expected.values())
     assert set(by_request) == {x["request_sha256"] for x in admitted}
@@ -695,7 +798,54 @@ def test_four_process_measured_rehearsal(provision, caller_separated, tmp_path, 
                 "provider_results": {kind: results[kind]["results"] for kind in ("clock", "status")},
                 "execution_authority": False, "independent_administration_verified": False,
                 "same_host_same_user_fixture": True, "input_hashes_unchanged": True}
-    if scenario in _HISTORY_FAULTS:
+    if scenario in _TRANSPORT_FAULTS:
+        assert preflight.SCENARIOS[scenario] == verdict == "REFUSE"
+        assert len(results["custody"]["transport_faults"]) == 1
+        assert results["verifier"]["transport_faults"] == []
+        fault = results["custody"]["transport_faults"][0]
+        assert fault["request"] == generated_fault["request"]
+        assert fault["request_sha256"] == fault_admission["request_sha256"]
+        req = json.loads(fault["request"])
+        assert req["caller"] == fault_admission["caller"] == "custody"
+        assert req["client_leaf_sha256"] == fault_admission["client_leaf_sha256"]
+        assert fault["kind"] == "status" and fault["port"] == ports["status"]
+        assert fault["timeout_ms"] == 1500
+        assert fault["request_sha256"] not in by_request
+        assert generated_fault["response_sha256"] == digest(generated_fault["response"].encode("ascii"))
+        frame = bytes.fromhex(generated_fault["frame_to_send_hex"])
+        response = generated_fault["response"].encode("ascii")
+        assert int.from_bytes(frame[:4], "big") == generated_fault["declared_size"] == len(response)
+        attempts = results["custody"]["attempts"]
+        assert [(x["kind"], x["outcome"]) for x in attempts[:3]] == [
+            ("clock", "ARTIFACT_RETURNED"), ("status", "ARTIFACT_RETURNED"), ("clock", "ARTIFACT_RETURNED")]
+        assert len(attempts) == 4 and attempts[-1]["kind"] == "status"
+        assert (attempts[-1]["challenge"], attempts[-1]["nonce"]) == (req["challenge"], req["nonce"])
+        assert 0 <= fault["elapsed_ns"] <= attempts[-1]["elapsed_ns"]
+        assert len({x["challenge"] for x in returned} | {req["challenge"]}) == 6
+        assert len({x["nonce"] for x in returned} | {req["nonce"]}) == 6
+        if scenario == "transport_interruption":
+            assert frame == len(response).to_bytes(4, "big") + response[:32]
+            assert fault["error"] == "ProviderTransportError" and fault["reason"] == "provider_frame_incomplete"
+            assert fault["reads"] == [
+                {"requested_bytes": 4, "received_hex": frame[:4].hex(), "outcome": "COMPLETE"},
+                {"requested_bytes": len(response), "received_hex": response[:32].hex(),
+                 "outcome": "ProviderTransportError"}]
+            assert attempts[-1]["outcome"] == "FRAME_INCOMPLETE"
+        else:
+            assert frame == len(response).to_bytes(4, "big") + response
+            assert generated_fault["delay_ns"] >= 2_000_000_000
+            assert fault["error"] == "TimeoutError" and fault["reason"] == "socket_or_absolute_deadline_timeout"
+            assert fault["elapsed_ns"] >= 1_490_000_000  # 10ms observation tolerance only
+            assert fault["reads"] == [{"requested_bytes": 4, "received_hex": "", "outcome": "TimeoutError"}]
+            assert attempts[-1]["outcome"] == "TRANSPORT_UNAVAILABLE"
+        assert [(x["kind"], x["outcome"]) for x in results["verifier"]["attempts"]] == [
+            ("clock", "ARTIFACT_RETURNED"), ("status", "ARTIFACT_RETURNED")]
+        evidence.update(format="trustlog-t3d4-synthetic-transcript/v1",
+                        generated_fault=generated_fault, fault_admission=fault_admission,
+                        transport_fault=fault, custody_attempts=attempts,
+                        failed_response_accepted=False)
+        record_property("t3d4_synthetic_transcript", preflight.canonical_plan(evidence).decode("ascii"))
+    elif scenario in _HISTORY_FAULTS:
         assert preflight.SCENARIOS[scenario] == verdict == "REFUSE"
         assert results["verifier"]["history_events"] == []
         events = results["custody"]["history_events"]

@@ -402,3 +402,34 @@ read-path substitution, not bypass of staging or proof of hostile
 same-user isolation. 814 expected, 59 expected receipts, 9/12 fixed
 cases if CI passes. No production runtime change. Remaining three
 fixed cases open. Local execution/CI pending; HOLD unchanged.
+
+
+## T3D4 — interrupted frame and slow response (HOLD)
+
+Exact parent #2770 f1e5727df84d310588e3d802c873cb4216bb569d. Two additional fixed cases using the
+four fresh processes. Both first custody/verifier observations succeed.
+On the third Status admission (second custody status), generate a
+genuine native signed artifact and v3 signed receipt via original
+service. At the test-only frame construction seam, interruption
+returns original declared length plus exactly 32 response bytes,
+then the real TLS connection closes; delay sleeps two seconds before
+returning original complete frame. Actual pinned client transport
+and original 1500 ms endpoint deadline remain unchanged; no fake
+clock or simulated exception. Delegating recv probe records actual
+TLS bytes without modification. Require incomplete frame or actual
+timeout respectively, no usable artifact, no retry, final REFUSE,
+three clock/two successfully received status artifacts per case,
+and all child exits zero. Ten received receipts plus two distinct
+provider-generated but unaccepted receipts; never count the latter
+as received. Server result ARTIFACT_SENT means only its actual
+sendall path returned; for injected truncation this is the shortened
+frame, and for delay delivery may be unknown. No full delivery claim.
+Retain exact generated response, frame supplied to sendall, admitted
+request, observed read bytes, error and elapsed. Delay observation
+allows 10 ms measurement tolerance around 1500 ms, not a change to
+the enforced timeout. Post-suite verifies both generated signatures
+separately, correlation and refusal. Same-host/user synthetic
+fault injection, not independent packet capture or host attestation.
+816 expected, 69 received receipts plus 2 generated/unaccepted.
+11/12 fixed scenarios if CI passes. Local runtime/CI pending.
+No product runtime or audit changes. HOLD.
