@@ -17,3 +17,322 @@ claimed. Both role-local callbacks to a given provider share that
 provider's client identity; per-caller identity separation remains future
 work. No private key digests emitted. No cross-host or production effect.
 No product or CAGE modifications. 8 new cases + 725 retained = 733 expected.
+
+
+## T1 — manifest-bound runtime TLS profile (candidate)
+
+Baseline bc77957c3afa224dd3cde4879538bcd418265122. The two separated network cases now
+use explicit manifest-bound entrypoints on both provider sides. The
+shared baseline retains its original legacy entrypoints and is NOT a
+manifest-bound profile.
+
+The new entrypoints require exact retained manifest bytes and a separate
+expected SHA-256, check canonical closed schema, all twelve distinct DER
+and SPKI identities, and the custody pins in the plan. Only the relevant
+role's manifest identities are used by the existing TLS transport and
+service. No remote private material is needed to parse the manifest.
+
+Client: require the server CA PEM, server leaf DER and client certificate
+PEM to match the manifest and the existing external endpoint pin. Recheck
+at each request and inside the captured-certificate load callback. Server:
+require client CA PEM, exact singleton client leaf allowlist and local
+server certificate PEM to match the manifest and the existing external
+service pin before session consumption and listener creation. Check the
+captured certificate at actual SSLContext loading. Existing peer
+authentication, signer-policy checks, limits and session rules remain.
+
+A newly computed endpoint/service digest alone cannot authorize another
+TLS role against the fixed manifest. Hostname, port, timeouts and budgets
+remain independently pinned by the existing endpoint/service contracts;
+this is not an external endpoint provisioning or host attestation proof.
+Fixture endpoint pins are still computed at startup; both caller roles
+still share each provider's client identity. Custody TLS remains bound by
+its existing plan/profile. No hostile same-user/root, continuous file
+integrity, independent administration, external effect or live authority
+claim. Legacy reference APIs remain callable; the strict profile is
+explicit and does not globally enforce all callers.
+
+13 new negative cases: 4 repinned client-side substitutions, 4 repinned
+server-side substitutions, 4 malformed/missing/mismatched manifest
+contracts and 1 client certificate mutation after binding. Existing
+positive and revoked cases run with the strict profile. 746 expected
+tests (733 retained + 13). Real cross-role socket counterexamples and
+same-SPKI reissue counterexample remain T2. CI evidence is pending.
+
+
+### T1 follow-up: identity metadata consistency
+
+Recompute DER/PEM/SPKI identities for locally held CA and leaf certificates
+on each side, and DER/SPKI for the actual TLS peer before sending or
+processing application data. The captured PEM digest check remains
+mandatory at load. A self-inconsistent manifest is not proof of role
+separation merely because all its digest strings are distinct. Add four
+local SPKI counterexamples, two deterministic captured-certificate
+substitutions at the load callback (not an OS race experiment), and two
+actual TLS peer SPKI refusal cases. No observation callback or usable
+artifact is allowed for these peer failures. 21 added cases in total;
+754 expected tests (733 retained). Full cross-role socket substitution
+and same-key reissue tests remain T2. No new trust enrollment or guarantee.
+
+
+## T2 — actual TLS counterexamples and manifest agreement diagnostic (HOLD)
+
+Exact parent a982225025fb9d1200e21e1896bf9f17e992e130 (unmerged #2762); main bc77957c3afa224dd3cde4879538bcd418265122.
+Only tests, exact expected inventory and this document change relative to T1.
+
+- Two cross-role live-listener connections (clock to status and status to
+  clock): locally valid and pinned source configuration with the other
+  service's actual port. The live service must return REFUSED.
+- Six direct TLS peer negatives: wrong client CA/leaf, a valid but unlisted
+  client leaf signed by the target CA, and wrong protocol request role for
+  each service. Parser and peer gate spies delegate unchanged to the real
+  validators; the wrong-role case must reach the parser. The unlisted case
+  must pass TLS but reach and fail the exact peer leaf gate. For all eight
+  socket negatives the same
+  listener must subsequently send an authentic challenge-bound artifact
+  for a correct role, with exactly one observation total and results
+  REFUSED then ARTIFACT_SENT. No observation for the negative.
+- Two actual OpenSSL reissued certs using a different role's existing CSR
+  and key, with valid CA chains, unique DER identities and equal SPKI.
+  Require rejection by the existing manifest separation contract.
+- One explicit diagnostic: two valid separately pinned manifests agree on
+  the clock role but differ on the status role. Existing clock transport
+  does not send the complete manifest digest, so it is expected to accept
+  the clock request. This is a known limitation, not a security success.
+  The test records the actual discrepancy, both manifest hashes and
+  global_manifest_agreement_verified=False. Do not treat this case as
+  evidence of bilateral manifest agreement. Do not remove it merely to
+  make a future gate green; review its expected outcome when implementing
+  an explicit shared manifest agreement contract.
+
+Ten refusal cases and one limitation observation added; expected 765
+test cases (754 retained + 11). No new provider or production behavior,
+no root enrollment, no independent administration, no execution authority,
+no host attestation. Actual tests not yet executed for this revision.
+The existing protocol binds plan, role and policy but not the whole
+identity manifest across peers. T1/T2 remain Draft/HOLD; full manifest
+agreement and caller identity separation remain open. Do not merge based
+on a green diagnostic suite. CAGE historical review and dependency audits
+remain mandatory, unmodified and unresolved.
+
+
+## T2B — explicit bilateral manifest agreement candidate (HOLD)
+
+Parent #2763 4261646947e053356b1faaed30d2ab94425e682b; no parent modification. The v1 request
+and native Clock/Status signed artifact contracts remain intact. Existing
+T1/T2 entrypoints are historical reference profiles, not agreement
+profiles. Add explicitly selected v2 client/service entrypoints; v2
+requests carry the exact separately pinned manifest digest in a closed
+canonical schema. Server compares to its own pin before challenge
+consumption, observation or signing. No automatic protocol negotiation,
+downgrade or fallback. A v2 response carries an unchanged native artifact
+as ASCII text plus a domain-separated signed receipt over manifest digest,
+exact request digest and exact native artifact digest, using the existing
+pinned provider signer. Client verifies the receipt before returning the
+original artifact bytes to existing native observers. Receipt is not
+authority, not proof of independent administration, and not exposed as
+portable retained evidence by the callback. Both request and response
+frame caps remain unchanged (1024/4096); wrapper overhead reduces the
+available native artifact size in the strict profile, failing closed.
+Existing deadlines, budgets, session marker and TLS checks unchanged.
+Session markers and local endpoint/service pins remain v1 identities,
+not standalone manifest agreement evidence. This is explicit synthetic
+online agreement under provisioned pins and trusted endpoints, not
+global enforcement or independent external pin provenance.
+
+Retain all 765 cases including the v1 historical diagnostic. Add two
+agreed full integration scenarios, four live v2 service negatives
+(mismatched nonlocal manifest and v1 request for each role), two live v2
+client-to-v1 service refusal cases, and eight receipt validation negatives
+with positive exact-byte control. Expected 781 cases (765 + 16).
+No product or authorization modifications. Local execution and CI pending.
+No merge; CAGE and dependency audit requirements unchanged.
+
+
+### T2B follow-up: deadline and admission precision
+
+Verify the response receipt inside the original transport deadline; no
+new timing budget is started. Use the same wire canonicalization for
+receipt signing and envelope serialization on both ends, leaving native
+artifact serialization unchanged. Add three malformed admission controls
+(missing manifest, legacy format with manifest, duplicate manifest)
+followed by a valid request with the same challenge/nonce to demonstrate
+no observation/replay consumption before admission, plus a deterministic
+client deadline refusal after actual TLS and receipt verification. The
+latter can occur after the service has sent an artifact: no usable client
+result, not a claim of no observation or rollback. Expected 785 cases
+(765 retained + 20), superseding 781. HOLD.
+
+
+## T3A — retained receipt transcripts and actual checkout binding (HOLD)
+
+Exact parent #2764 b6c760d3c90de90affc8e4cbfb90ca5eac5841fe. First prepare evidence before expanding
+process topology. No new runtime API or cryptographic protocol. In the
+two existing agreed integration cases, a test-only delegating observer
+retains exact successfully verified v2 requests/responses and correlates
+their native hashes with actually returned artifacts. Preserve plan,
+manifest, public policy preimages, synthetic challenges/nonces, signed
+receipts and native bytes. No private key or TLS session secret. Caller
+labels are fixture observations, not authenticated per-caller identity.
+
+The dedicated CI supplies its actual checked-out commit to the agreed
+fixture rather than a toy source repository. Existing local measurement
+checks source root, exact HEAD, index flags and clean tracked/untracked
+status. Before and after the network integration, 14 explicitly named
+file-backed loaded module origins and actual source bytes must match the
+pinned Git objects. This is bounded source-file/checkout agreement,
+not a measurement of in-memory code, Python/dependency integrity,
+ignored files, hostile administrators, or all transitive imports.
+Ordinary regression contexts without the dedicated external pin retain
+the existing synthetic repository. CI refuses missing capture/source
+binding, and rechecks both scenarios in a separate Python invocation:
+14 exact receipt signatures/bindings, native signatures, request and
+artifact correlations, plan/manifest/policy pins, and status sequence.
+The CI artifact includes a canonical public synthetic transcript JSON.
+The recheck uses existing validators, not an independent trust provider
+or an independent implementation. WORM and external provenance remain
+unproven. No portable authority or live freshness claim.
+
+Keep the existing 785 test identities, add assertions and a mandatory
+post-suite evidence gate; no count inflation. Actual execution pending.
+Separate caller credentials, four-role process composition, fixed 12
+scenarios and separate hosts remain open. No merge; CAGE and dependency
+audits unchanged.
+
+
+## T3B — explicit caller separation (HOLD)
+
+Exact parent #2765 8192ba16ec55cde86766591b4f21bedf161b42ea. Preserve all earlier reference profiles and
+evidence gates. Explicit manifest v2 has fourteen distinct DER and SPKI
+identities: custody unchanged, each of clock/status adds a verifier client
+leaf alongside the custody client leaf. Same provider-specific client CA
+is deliberately retained; four separate leaf keys across the two callers
+and providers. Server allowlist must exactly equal the manifest pair.
+The v3 request binds caller and leaf DER digest. The service derives
+caller and leaf from the actual TLS-authenticated certificate and verifies
+its SPKI before reading/processing the request; the parser requires exact
+agreement before observation or challenge consumption. Receipt continues
+to bind the exact request, including these identities. Native artifacts,
+signatures, deadline, sizes and budgets unchanged. No v2 fallback.
+Caller assertion is an authenticated credential mapping, not proof of
+process identity or independent administration; same OS user still owns
+all synthetic keys. The receipt records the provider's assertion under
+the existing signer, not an independently attested TLS transcript.
+
+Two added full operational scenarios and fourteen negative controls:
+four local wrong-caller repins, four live spoof cases and two live v2
+requests against v3 (each followed by valid same-challenge control),
+two duplicate identity fields and two incomplete server allowlists.
+Retain all 785 cases; 801 expected. Extend actual-checkout capture and
+mandatory post-suite recheck to two caller-separated scenarios (14
+additional receipt originals, four credential identities, test-observed
+authenticated peer correlation). Preserve existing T3A JSON and gate.
+No private material retained, no process or host separation yet.
+No production/authority or audit policy change. CI pending. HOLD.
+
+
+### T3B follow-up — independent field mutations and exact request correlation
+
+Add four actual TLS negatives (caller label only and leaf digest only,
+for both providers). The real parser must refuse each after mTLS; a
+correct request reusing the rejected challenge and nonce must succeed.
+Record the authenticated peer tuple at the successfully validated
+request parser, keyed by exact request SHA-256, and reconcile it with
+the signed receipt transcript and the returned artifact at the
+post-suite gate. This is a test-observed correlation, not external TLS
+attestation. 805 expected cases (785 retained + 20), superseding 801.
+No runtime code changes in this follow-up. HOLD.
+
+
+## T3C — four fresh interpreter rehearsal (HOLD)
+
+Exact parent #2766 e1148dbfd4dbfcbea39640412c42ae7ba2524bd0. Add two synthetic cases, active and
+second_custody_status_revoked, with four fresh Python subprocesses
+(clock, status, custody, verifier). Parent generates the synthetic
+fixtures and supplies role-specific configuration via inherited pipes.
+Only the designated provider receives its own signing seed. Each caller
+receives only its own provider client-key paths and its custody-role TLS
+material. Private keys remain accessible to the same OS user; this
+does NOT establish isolation from a malicious process, independent
+provisioning, independent administration, or remote host identity.
+No signing/observation requests relayed through the parent. The worker
+uses the existing v3 direct loopback TLS transport and measured custody
+and verifier paths; no product runtime modifications. Existing budgets,
+deadlines, frame bounds and trust contracts unchanged.
+
+Bounded readiness/finish waits, role/PID checks, graceful custody stop,
+finite provider loops, explicit zero exit codes, terminate/kill fallback
+on failed fixture, and unchanged role input bytes. The retained 14 new
+receipts are correlated by exact request hash with provider admission
+observations and returned artifacts. Dedicated CI pins real checkout
+and rechecks the 14 previously scoped modules plus this worker file
+in each process before and after operation. This is file/checkout
+agreement, not in-memory attestation. Preserve T3A/T3B artifacts and
+post-suite gates; new T3C JSON includes process observations and public
+synthetic transcripts, no signing seeds or TLS private keys. 807 expected
+cases (805 retained + 2). Only these two scenarios are exercised in this
+topology; remaining fixed scenarios, separate hosts and independent
+operators are open. Local execution/CI pending. CAGE and dependency audit
+remain mandatory; HOLD.
+
+
+### T3C startup coordination
+
+Wait for all four workers to report readiness before releasing the two
+provider accept loops and verifier operation. The startup command is
+fixture lifecycle control only; no observation requests or responses
+flow through the parent. This avoids consuming provider accept time
+during sequential interpreter startup. Existing connection deadlines,
+accept timeout, observation and attempt budgets are unchanged. Require
+all four PIDs to be distinct and alive together at this boundary.
+Expected 807 unchanged. CI pending; HOLD.
+
+
+### T3C RED correction — verifier fixture decryption context
+
+Run 52216147960 (job 161471083132, tested merge
+7965bb69f9e2c3f4f8b295bbcca03a4eb6db5734) reported 805 PASS / 2 FAIL.
+Both new cases reached the verifier worker but reported PinnedLedgerError.
+The existing https_case fixture encrypts the snapshot using a freshly
+generated VERITAS_ENCRYPTION_KEY with provider env. The fresh-interpreter
+environment omitted that key. Restore only that per-case synthetic key
+and env provider to the verifier subprocess; no ambient environment
+copy, no key to custody/clock/status, no key in evidence, no replacement
+snapshot, no decryption bypass. This is a source-supported diagnosis;
+the red diagnostic reports only the exception class, so exact exception
+cause and remediation success still require rerun confirmation.
+No changes to existing validation, deadlines, trial inventory (807),
+or evidence gate. Failed diagnostic ZIP 18018477004, size 51759,
+SHA-256 e7bc04a1b6dcb658b8d95b45a1eda73beb8b659aa5a34f0191f926e5a6dae11d.
+Not passing evidence; post-suite receipt gate skipped. HOLD.
+
+
+## T3D1 — fixed provider-unavailable cases (HOLD)
+
+Exact parent #2767 5f80737f2038cd95a9d42a0527855b85e5ebf8c6. Extend the existing four-process fixture with
+the fixed plan cases clock_provider_unavailable and
+status_provider_unavailable. Start all four workers and verify distinct,
+simultaneously alive PIDs; deliberately stop the designated provider,
+require clean exit and closed listener BEFORE verifier starts. Other
+workers remain alive at that boundary. For clock unavailable, keep the
+unaffected status listener open until operation ends, with no observations.
+For status unavailable, clock must return one genuine signed receipt
+before the status connection refusal. No new runtime path or injected
+fake transport response. A delegating spy at the actual pinned request
+records ConnectionRefusedError, exact request bytes/hash, caller, port,
+challenge/nonce and elapsed time. The caller records the normal
+transport-unavailable error; the existing verifier must refuse, with no
+retry, no verifier provider callback and no usable result.
+
+Clock unavailable: zero receipts, one failed clock attempt, no status
+attempt. Status unavailable: one valid clock receipt, one failed status
+attempt. Require exact counts, correct shutdown ordering, original input
+hashes unchanged, actual source scope, successful worker exit and all
+existing T3A/B/C gates. The new post-suite gate rechecks 2 refusal
+observations plus 1 receipt and native signature, not a signed receipt
+for an unavailable service. Total 809 expected (807 retained + 2).
+Total expected signed receipt count 43 (42 retained + 1).
+Synthetic orderly shutdown, not abrupt host failure, remote network
+partition or independent attestation. Other eight fixed cases remain.
+No changes to product runtime, existing limits or CAGE/dependency audits.
+Local execution/CI pending; HOLD.
