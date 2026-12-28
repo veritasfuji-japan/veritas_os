@@ -148,6 +148,9 @@ def _worker(role, cfg):
                     plan_raw=raw, expected_sha256=pin, policy=policy, signer=signer, observe=observe,
                     manifest_raw=manifest, expected_manifest_sha256=manifest_pin, **settings) as listener:
                 emit("ready", port=listener.port)
+                # Startup coordination is outside the observation/connection
+                # lifetime. The parent never relays observation requests.
+                assert _read(sys.stdin) == {"kind": "start"}
                 for _ in range(cfg["connections"]):
                     results.append(listener.serve_one())
         finally:
@@ -217,6 +220,8 @@ def _worker(role, cfg):
                 "hostname": "localhost", "port": cfg["port"], "ca_pem": cfg["ca"],
                 "client_identity": _decode_identity(cfg["identity"]),
                 "max_operation_elapsed_ms": cfg["max_operation_elapsed_ms"], "require_s3_metadata": False}
+            emit("ready")
+            assert _read(sys.stdin) == {"kind": "start"}
             try:
                 report = measured.verify_bound_configuration(raw, pin, repo, directory, config)
             except SourceObservationError as exc:
@@ -254,7 +259,7 @@ def _launch(role, config):
     assert child.stdin is not None and child.stdout is not None
     def reader():
         try:
-            for _ in range(2 if role != "verifier" else 1):
+            for _ in range(2):
                 messages.put_nowait(_read(child.stdout))
             # Require EOF after the final message; do not silently accept extras.
             messages.put_nowait({"kind": "eof"} if child.stdout.read(1) == "" else {"kind": "extra"})
@@ -348,8 +353,12 @@ def test_four_process_measured_rehearsal(provision, caller_separated, tmp_path,
         launched["verifier"] = stack.enter_context(_launch("verifier", caller_config("verifier") |
             {"port": ports["custody"], "ca": ca, "identity": _identity(approved),
              "max_operation_elapsed_ms": args["max_operation_elapsed_ms"]}))
+        launched["verifier"][1]("ready")
         pids = {role: item[0].pid for role, item in launched.items()}
         assert len(set(pids.values())) == 4 and os.getpid() not in pids.values()
+        assert all(item[0].poll() is None for item in launched.values())
+        for role in ("clock", "status", "verifier"):
+            _write(launched[role][0].stdin, {"kind": "start"})
         results["verifier"] = launched["verifier"][2]()
         _write(launched["custody"][0].stdin, {"kind": "stop"})
         for role in ("custody", "clock", "status"):

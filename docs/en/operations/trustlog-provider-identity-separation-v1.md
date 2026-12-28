@@ -274,3 +274,15 @@ cases (805 retained + 2). Only these two scenarios are exercised in this
 topology; remaining fixed scenarios, separate hosts and independent
 operators are open. Local execution/CI pending. CAGE and dependency audit
 remain mandatory; HOLD.
+
+
+### T3C startup coordination
+
+Wait for all four workers to report readiness before releasing the two
+provider accept loops and verifier operation. The startup command is
+fixture lifecycle control only; no observation requests or responses
+flow through the parent. This avoids consuming provider accept time
+during sequential interpreter startup. Existing connection deadlines,
+accept timeout, observation and attempt budgets are unchanged. Require
+all four PIDs to be distinct and alive together at this boundary.
+Expected 807 unchanged. CI pending; HOLD.
