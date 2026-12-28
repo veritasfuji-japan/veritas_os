@@ -305,3 +305,34 @@ No changes to existing validation, deadlines, trial inventory (807),
 or evidence gate. Failed diagnostic ZIP 18018477004, size 51759,
 SHA-256 e7bc04a1b6dcb658b8d95b45a1eda73beb8b659aa5a34f0191f926e5a6dae11d.
 Not passing evidence; post-suite receipt gate skipped. HOLD.
+
+
+## T3D1 — fixed provider-unavailable cases (HOLD)
+
+Exact parent #2767 5f80737f2038cd95a9d42a0527855b85e5ebf8c6. Extend the existing four-process fixture with
+the fixed plan cases clock_provider_unavailable and
+status_provider_unavailable. Start all four workers and verify distinct,
+simultaneously alive PIDs; deliberately stop the designated provider,
+require clean exit and closed listener BEFORE verifier starts. Other
+workers remain alive at that boundary. For clock unavailable, keep the
+unaffected status listener open until operation ends, with no observations.
+For status unavailable, clock must return one genuine signed receipt
+before the status connection refusal. No new runtime path or injected
+fake transport response. A delegating spy at the actual pinned request
+records ConnectionRefusedError, exact request bytes/hash, caller, port,
+challenge/nonce and elapsed time. The caller records the normal
+transport-unavailable error; the existing verifier must refuse, with no
+retry, no verifier provider callback and no usable result.
+
+Clock unavailable: zero receipts, one failed clock attempt, no status
+attempt. Status unavailable: one valid clock receipt, one failed status
+attempt. Require exact counts, correct shutdown ordering, original input
+hashes unchanged, actual source scope, successful worker exit and all
+existing T3A/B/C gates. The new post-suite gate rechecks 2 refusal
+observations plus 1 receipt and native signature, not a signed receipt
+for an unavailable service. Total 809 expected (807 retained + 2).
+Total expected signed receipt count 43 (42 retained + 1).
+Synthetic orderly shutdown, not abrupt host failure, remote network
+partition or independent attestation. Other eight fixed cases remain.
+No changes to product runtime, existing limits or CAGE/dependency audits.
+Local execution/CI pending; HOLD.
