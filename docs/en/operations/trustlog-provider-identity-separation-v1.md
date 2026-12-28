@@ -475,7 +475,7 @@ SHA-256 0e6ab4830539104327ef32c6424ff34a6947e0b397ed19931b556de8cda9de88.
 Freeze the sorted canonical test identity roster digest and the 60
 source path inventory digest from that original, not just counts.
 After all existing cryptographic and scenario gates succeed, a new
-stdlib index step correlates all 18 JUnit transcript properties with
+stdlib index step correlates all 16 JUnit transcript properties with
 eight reports, normalizes the sole fixed scenario alias
 second_custody_status_revoked -> second_status_revoked, and requires
 exact 12/12 coverage with 2 ACCEPT / 10 REFUSE. Keep 28 reference
