@@ -13,6 +13,7 @@ from pathlib import Path
 from queue import Queue
 import subprocess
 import sys
+from uuid import uuid4
 from threading import Thread
 from time import monotonic_ns, sleep
 
@@ -200,9 +201,32 @@ def _worker(role, cfg):
             settings["key_path"] = Path(settings["key_path"])
             settings["access"] = _access(settings["access"])
             settings["session_directory"] = Path(settings["session_directory"])
-            with service.open_caller_manifest_provider_service(
+            def open_service():
+                return service.open_caller_manifest_provider_service(
                     plan_raw=raw, expected_sha256=pin, policy=policy, signer=signer, observe=observe,
-                    manifest_raw=manifest, expected_manifest_sha256=manifest_pin, **settings) as listener:
+                    manifest_raw=manifest, expected_manifest_sha256=manifest_pin, **settings)
+
+            if cfg.get("expect_session_reuse") is True:
+                # Fresh interpreter, same retained directory and exact old
+                # configuration. The real startup path must refuse before yield.
+                directory = settings["session_directory"]
+                before = {p.name: p.read_bytes().decode("ascii") for p in directory.iterdir()}
+                emit("ready")
+                assert _read(sys.stdin) == {"kind": "start"}
+                try:
+                    with open_service():
+                        raise AssertionError("old session yielded listener")
+                except service.ProviderServiceError as exc:
+                    assert str(exc) == "provider_session_already_used"
+                    error = str(exc)
+                after = {p.name: p.read_bytes().decode("ascii") for p in directory.iterdir()}
+                assert before == after and len(before) == 1
+                assert not calls and not admitted
+                finished(error=error, listener_yielded=False, observations=0,
+                         authenticated_requests=[], markers_before=before, markers_after=after)
+                return
+
+            with open_service() as listener:
                 emit("ready", port=listener.port)
                 # Startup coordination is outside the observation/connection
                 # lifetime. The parent never relays observation requests.
@@ -607,6 +631,13 @@ def _launch(role, config):
                                       "transport_interruption", "slow_response"])
 def test_four_process_measured_rehearsal(provision, caller_separated, tmp_path, identities, profile,
                                          identity_profile, scenario, record_property):
+    _run_four_process(provision, caller_separated, tmp_path, identities, profile,
+                      identity_profile, scenario, record_property)
+
+
+def _run_four_process(provision, caller_separated, tmp_path, identities, profile,
+                      identity_profile, scenario, record_property, *, recovery_state=None,
+                      reuse_session_directories=False):
     (raw, pin, repo, materials, originals, args, server, epoch, clock,
      clock_signer, status, status_signer, access, approved, ca) = provision
     tls, clients, manifest, manifest_pin = caller_separated
@@ -679,7 +710,11 @@ def test_four_process_measured_rehearsal(provision, caller_separated, tmp_path, 
         for kind, policy, signer in (("clock", clock, clock_signer), ("status", status, status_signer)):
             material = tls[kind]
             directory = tmp_path / (kind + "-process-session")
-            directory.mkdir(mode=0o700)
+            if reuse_session_directories:
+                assert recovery_state is not None and directory.is_dir()
+                assert _markers(directory) == recovery_state["old_markers"][kind]
+            else:
+                directory.mkdir(mode=0o700)
             settings = dict(expected_sha256=pin, policy=policy, access=material.access,
                             cert_path=material.cert_path, port=0, timeout_ms=5000,
                             max_observations=4, max_connections=4)
@@ -691,6 +726,9 @@ def test_four_process_measured_rehearsal(provision, caller_separated, tmp_path, 
                             "access": asdict(material.access), "port": 0, "timeout_ms": 5000,
                             "max_observations": 4, "max_connections": 4,
                             "expected_service_sha256": service_pin, "session_directory": str(directory)}}
+            if recovery_state is not None and not reuse_session_directories:
+                # Never serialize this private configuration into evidence.
+                recovery_state["old_configs"][kind] = config
             launched[kind] = stack.enter_context(_launch(kind, config))
             ports[kind] = launched[kind][1]("ready")["port"]
         assert ports["clock"] != ports["status"]
@@ -757,7 +795,15 @@ def test_four_process_measured_rehearsal(provision, caller_separated, tmp_path, 
         else:
             assert results[kind]["results"] == ["ARTIFACT_SENT"] * expected[kind]
         assert results[kind]["observations"] == expected[kind] + int(fault_connection)
-        assert len(list((tmp_path / (kind + "-process-session")).iterdir())) == 1
+        marker_rows = _markers(tmp_path / (kind + "-process-session"))
+        assert len(marker_rows) == (2 if reuse_session_directories else 1)
+        if recovery_state is not None:
+            if reuse_session_directories:
+                old = recovery_state["old_markers"][kind]
+                assert all(marker_rows[name] == value for name, value in old.items())
+                recovery_state["new_markers"][kind] = marker_rows
+            else:
+                recovery_state["old_markers"][kind] = marker_rows
 
     # Correlate by exact request hash, in provider admission order.
     transcripts = [x for role in ("custody", "verifier") for x in results[role]["transcripts"]]
@@ -950,6 +996,112 @@ def test_four_process_measured_rehearsal(provision, caller_separated, tmp_path, 
                         unaffected_provider_listening_at_start=True,
                         verifier_returned_artifacts=0)
         record_property("t3d1_synthetic_transcript", preflight.canonical_plan(evidence).decode("ascii"))
+
+
+
+def _markers(directory):
+    result = {}
+    for path in directory.iterdir():
+        assert path.is_file() and not path.is_symlink() and path.name.endswith(".used")
+        data = path.read_bytes()
+        assert len(data) <= 4096
+        obj = json.loads(data)
+        assert preflight.canonical_plan(obj) == data
+        result[path.name] = data.decode("ascii")
+    return result
+
+
+@pytest.mark.parametrize("identity_profile", ["process_separated"])
+def test_four_process_fresh_session_after_recovery(provision, caller_separated, tmp_path,
+                                                    identities, profile, identity_profile, record_property):
+    # Same input exports, keys, pins, TLS identities and retained session
+    # directories. Only new session ID and dependent plan/manifest digests.
+    state = {"old_configs": {}, "old_markers": {}, "new_markers": {}}
+    captured = {}
+    def retain(phase):
+        def capture(name, value):
+            assert phase not in captured
+            captured[phase] = json.loads(value)
+            assert preflight.canonical_plan(captured[phase]).decode("ascii") == value
+        return capture
+
+    old_raw, old_pin = provision[:2]
+    tls, clients, old_manifest, old_manifest_pin = caller_separated
+    _run_four_process(provision, caller_separated, tmp_path, identities, profile, identity_profile,
+                      "transport_interruption", retain("failed"), recovery_state=state)
+    failed = captured["failed"]
+    assert failed["verdict"] == "REFUSE" and failed["failed_response_accepted"] is False
+    restart = {}
+    for kind in ("clock", "status"):
+        config = state["old_configs"][kind] | {"expect_session_reuse": True}
+        with _launch(kind, config) as (child, receive, finish):
+            receive("ready")
+            _write(child.stdin, {"kind": "start"})
+            result = finish()
+        assert result["error"] == "provider_session_already_used"
+        assert result["markers_before"] == result["markers_after"] == state["old_markers"][kind]
+        assert result["source_bindings"] == failed["source_bindings"]
+        assert result["listener_yielded"] is False and result["observations"] == 0
+        assert result["authenticated_requests"] == []
+        assert child.returncode == 0
+        restart[kind] = result | {"exit_code": child.returncode}
+    state["old_configs"].clear()
+
+    new_plan = json.loads(old_raw)
+    new_plan["session_id"] = "recovery-" + uuid4().hex
+    assert new_plan["session_id"] != json.loads(old_raw)["session_id"]
+    new_raw = preflight.canonical_plan(new_plan)
+    new_pin = digest(new_raw)
+    preflight.validate_plan(new_raw, new_pin)
+    manifest_obj = json.loads(old_manifest)
+    manifest_obj["plan_sha256"] = new_pin
+    new_manifest = preflight.canonical_plan(manifest_obj)
+    new_manifest_pin = digest(new_manifest)
+    separation.validate_caller_manifest(new_raw, new_pin, new_manifest, new_manifest_pin)
+    _run_four_process((new_raw, new_pin, *provision[2:]),
+                      (tls, clients, new_manifest, new_manifest_pin), tmp_path, identities, profile,
+                      identity_profile, "active", retain("fresh"), recovery_state=state,
+                      reuse_session_directories=True)
+    fresh = captured["fresh"]
+    assert fresh["verdict"] == "ACCEPT"
+    assert failed["source_bindings"] == fresh["source_bindings"]
+    old_requests = [json.loads(x["request"]) for x in failed["transcripts"]]
+    old_requests.append(json.loads(failed["generated_fault"]["request"]))
+    fresh_requests = [json.loads(x["request"]) for x in fresh["transcripts"]]
+    for name in ("challenge", "nonce"):
+        assert len({x[name] for x in old_requests + fresh_requests}) == 14
+    assert not ({x["artifact_sha256"] for x in failed["returned"]} |
+                {digest(json.loads(failed["generated_fault"]["response"])["artifact"].encode("ascii"))}
+                ) & {x["artifact_sha256"] for x in fresh["returned"]}
+    prior = failed["generated_fault"]
+    old_request = prior["request"].encode("ascii")
+    old_response = prior["response"].encode("ascii")
+    current = [x for x in fresh["transcripts"] if json.loads(x["request"])["kind"] == "status"
+               and json.loads(x["request"])["caller"] == "custody"][-1]
+    current_request = current["request"].encode("ascii")
+    status = provision[10]
+    roles = separation.validate_caller_manifest(new_raw, new_pin, new_manifest, new_manifest_pin)
+    peer = ("custody", separation.caller_leaf(roles["status"], "custody")["der_sha256"])
+    # Exact old request and old receipt cannot be carried into the fresh session.
+    # These two additional controls are local contract invocations, not wire attempts.
+    with pytest.raises(service.ProviderServiceError, match="^provider_request_binding_mismatch$"):
+        service._parse_request(old_request, new_plan, new_pin, "status", status, new_manifest_pin, peer)
+    with pytest.raises(wire.ProviderTransportError, match="^provider_manifest_receipt_invalid$"):
+        wire._unwrap_agreed_response(old_response, current_request, new_manifest_pin, status)
+    assert wire._unwrap_agreed_response(current["response"].encode("ascii"), current_request,
+                                       new_manifest_pin, status)
+    evidence = {"format": "trustlog-t3d5-synthetic-transcript/v1",
+                "scenario": "fresh_session_after_recovery", "failed": failed, "fresh": fresh,
+                "old_markers": state["old_markers"], "new_markers": state["new_markers"],
+                "restart_refusals": restart,
+                "cross_session_controls": {"old_request_sha256": digest(old_request),
+                    "old_response_sha256": digest(old_response), "fresh_request_sha256": digest(current_request),
+                    "request_error": "provider_request_binding_mismatch",
+                    "receipt_error": "provider_manifest_receipt_invalid",
+                    "local_contract_checks_only": True},
+                "execution_authority": False, "independent_administration_verified": False,
+                "same_host_same_user_fixture": True}
+    record_property("t3d5_synthetic_transcript", preflight.canonical_plan(evidence).decode("ascii"))
 
 
 if __name__ == "__main__":

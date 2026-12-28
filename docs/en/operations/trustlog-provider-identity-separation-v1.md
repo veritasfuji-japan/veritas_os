@@ -433,3 +433,36 @@ fault injection, not independent packet capture or host attestation.
 816 expected, 69 received receipts plus 2 generated/unaccepted.
 11/12 fixed scenarios if CI passes. Local runtime/CI pending.
 No product runtime or audit changes. HOLD.
+
+
+## T3D5 — fresh session after failed transport (HOLD)
+
+Exact parent #2771 900b547bb93be18852fbabf00439616ed4f6f12e. Add one fixed case without changing
+the prior 816 test identities. Reuse the existing four-process
+interruption scenario as session A (REFUSE, five received receipts
+plus one provider-generated unaccepted). Wait for all four workers
+to exit normally. Retain both actual fsynced startup marker files.
+Launch two fresh provider interpreters against the exact old plan,
+manifest, service configuration and retained directories. The
+original service startup must refuse provider_session_already_used,
+without yielding a listener, observations or admitted requests;
+marker bytes unchanged. Then session B has a fresh UUID-based
+session ID, new plan/manifest pins and new endpoint/service pins
+as required; all input exports, history/epoch pins, keys and TLS
+identities unchanged. Run four fresh workers with the healthy
+scenario, using the SAME retained directories, requiring eight
+new received receipts, ACCEPT and clean exits. Preserve both old
+marker bytes; require two new marker files with exact expected
+identity and canonical content. All 14 challenge/nonce pairs unique
+across A/B. Two local contract controls reject the exact prior
+request and prior signed response under B, not wire replay tests.
+The post-suite gate reuses complete T3D4/T3C checks for both
+phases, independently recomputes marker identities/config pins and
+repeats cross-session controls. No automatic restart, no deletion of
+markers, no cached positive result, no production authority.
+817 expected (816+1), 82 received receipts (69+13), three generated
+unaccepted (2+1). Twelve fixed cases implemented if CI passes;
+T3D6 consolidated matrix and independent original-byte review still
+open. Same host/user, local retained marker not rollback-proof or
+external immutable custody, not an actual crash or separate host.
+Local runtime/CI pending; existing product/audit conditions unchanged.
