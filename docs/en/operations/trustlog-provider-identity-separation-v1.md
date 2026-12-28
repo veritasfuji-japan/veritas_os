@@ -336,3 +336,38 @@ Synthetic orderly shutdown, not abrupt host failure, remote network
 partition or independent attestation. Other eight fixed cases remain.
 No changes to product runtime, existing limits or CAGE/dependency audits.
 Local execution/CI pending; HOLD.
+
+
+## T3D2 — replay and TLS identity counterexamples (HOLD)
+
+Exact parent #2768 76d62f1d2dd989fdc9b527d5753c762ebd5e1f11. Add three fixed cases, retain all 809
+identities and previous evidence gates. All four workers ready and alive.
+For replayed_status, the custody callback obtains two genuine v3 status
+responses, but on its second status callback returns the first exact
+native artifact to the existing native observer. Record both digests,
+new challenge/nonce, and actual native epoch_status_binding_mismatch.
+Six genuine transport receipts (three clock, three status); the fresh
+third status response was obtained at the transport boundary, NOT
+accepted by the native observer. This is deliberate callback-boundary
+replay injection, not an assertion that v3 accepted an old wire receipt.
+
+For wrong_server_pin, reissue the same custody server CSR under the
+same synthetic CA (different DER, same SPKI), inject the alternate
+leaf into the actual server SSL context after measured staging; original
+pins and staged bytes unchanged. Existing verifier require_server must
+reject the actual TLS peer with custody_server_pin_mismatch. For
+unlisted_client, after measured configuration deliberately load the
+fixture's CA-valid unlisted client into the actual verifier context;
+the real server require_peer must reject its actual DER with
+custody_client_not_allowed. No modification to the native checks.
+In both TLS cases: zero provider observations, no parsed HTTP head,
+no signed receipts, no usable verification result; both idle provider
+listeners retained until completion. Retain public certificate preimages,
+actual peer DER, pins and refusal reasons. Post-suite gate rechecks
+issuer signatures, certificate digests and same-SPKI property (not
+independent network capture or full chain validation). Preserve original
+input bytes, exit codes and source scope. All fault injections test-only;
+no production code changes or new runtime authority. 812 expected
+(809 + 3), 49 expected receipts (43 + 6); seven of twelve scenarios
+implemented in this topology if CI passes. Remaining five open.
+Local execution/CI pending. Existing audit constraints unchanged. HOLD.

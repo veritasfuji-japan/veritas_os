@@ -4,9 +4,10 @@ Trusted same-user fixture only. No process sandbox, independent administration,
 live UTC, host attestation, production credential or execution authority.
 """
 from contextlib import contextmanager, ExitStack
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 import os
+import ssl
 from pathlib import Path
 from queue import Queue
 import subprocess
@@ -23,6 +24,8 @@ from scripts.validation import trustlog_measured_public_config_v1 as measured
 from scripts.validation import trustlog_provider_identity_separation_v1 as separation
 from scripts.validation import trustlog_rehearsal_provider_service_v1 as service
 from scripts.validation import trustlog_rehearsal_provider_transport_v1 as wire
+from veritas_os.audit import signed_epoch_status as native_status
+from veritas_os.audit import custody_head_https_service as custody_https
 from veritas_os.audit.authenticated_epoch_observation import EpochStatusSource
 from veritas_os.audit.custody_tls_access import CustodyClientAccess, CustodyClientIdentity
 from veritas_os.audit.durable_head_history import CustodyScope, HistoryPin
@@ -34,7 +37,7 @@ from veritas_os.audit.trust_epoch_pins import TrustEpochAnchor
 from veritas_os.tests.test_trustlog_measured_integrated_rehearsal import (
     caller_separated, separated, provision, plan, profile, settings, epoch_case,
     identities, sample, https_case, tls_material,  # noqa: F401
-    digest, _policy_bytes, _t3a_source_bindings, _t3b_endpoint,
+    digest, _policy_bytes, _t3a_source_bindings, _t3b_endpoint, _t2_reissue,
 )
 
 _MODULE = "veritas_os.tests.test_trustlog_four_process_rehearsal"
@@ -43,6 +46,8 @@ _ROLES = ("clock", "status", "custody", "verifier")
 _ROOT = Path(__file__).resolve().parents[2]
 _LIMIT = 131072
 _UNAVAILABLE = {"clock_provider_unavailable": "clock", "status_provider_unavailable": "status"}
+_TLS_FAULTS = {"wrong_server_pin", "unlisted_client"}
+_IDENTITY_FAULTS = _TLS_FAULTS | {"replayed_status"}
 
 
 def _expected_counts(scenario):
@@ -50,6 +55,10 @@ def _expected_counts(scenario):
         return {"clock": 0, "status": 0}
     if scenario == "status_provider_unavailable":
         return {"clock": 1, "status": 0}
+    if scenario in _TLS_FAULTS:
+        return {"clock": 0, "status": 0}
+    if scenario == "replayed_status":
+        return {"clock": 3, "status": 3}
     assert scenario in ("active", "second_custody_status_revoked")
     return dict.fromkeys(("clock", "status"), 4 if scenario == "active" else 3)
 
@@ -169,10 +178,9 @@ def _worker(role, cfg):
                 else:
                     for _ in range(cfg["connections"]):
                         results.append(listener.serve_one())
-                    if cfg["scenario"] == "clock_provider_unavailable":
-                        # The unaffected status provider must remain listening.
-                        # Do not fabricate an observation or wait for a timeout.
-                        assert role == "status" and cfg["connections"] == 0
+                    if cfg["scenario"] == "clock_provider_unavailable" or cfg["scenario"] in _TLS_FAULTS:
+                        # Idle providers remain listening until the operation ends.
+                        assert cfg["connections"] == 0
                         assert _read(sys.stdin) == {"kind": "stop"}
         finally:
             service._parse_request = original_parse
@@ -185,6 +193,69 @@ def _worker(role, cfg):
     status = _policy(cfg["policies"]["status"], EpochStatusPolicy)
     callbacks, transcripts, returned = {}, [], []
     attempts, transport_faults = [], []
+    identity_faults, replay_faults, http_reads = [], [], []
+    prior_status = []
+    original_verify = native_status._verify_assertion
+    original_require_server = CustodyClientIdentity.require_server
+    original_require_peer = CustodyClientAccess.require_peer
+    original_configure = CustodyClientIdentity.configure
+    original_read_head = custody_https.read_request_head
+    scenario = cfg["scenario"]
+
+    def capture_verify(raw_status, **kwargs):
+        try:
+            return original_verify(raw_status, **kwargs)
+        except native_status.EpochStatusError as exc:
+            if scenario == "replayed_status" and role == "custody":
+                replay_faults.append({"artifact_sha256": digest(raw_status),
+                    "challenge": kwargs["challenge"], "nonce": kwargs["nonce"],
+                    "error": str(exc)})
+            raise
+
+    def capture_server(identity, conn):
+        peer = conn.getpeercert(binary_form=True)
+        try:
+            return original_require_server(identity, conn)
+        except ValueError as exc:
+            identity_faults.append({"check": "server_pin", "error": str(exc),
+                "expected_sha256": identity.server_leaf_sha256, "peer_der": peer.hex(),
+                "peer_sha256": digest(peer)})
+            raise
+
+    def capture_peer(access, conn):
+        peer = conn.getpeercert(binary_form=True)
+        try:
+            return original_require_peer(access, conn)
+        except ValueError as exc:
+            identity_faults.append({"check": "client_allowlist", "error": str(exc),
+                "allowed_sha256": list(access.allowed_client_sha256),
+                "peer_der": peer.hex(), "peer_sha256": digest(peer)})
+            raise
+
+    def configure_unlisted(identity, context):
+        # Deliberate test-only fault AFTER measured configuration/staging.
+        # No production verifier or server allowlist is replaced.
+        alternate = _decode_identity(cfg["fault_identity"])
+        assert identity.server_leaf_sha256 == alternate.server_leaf_sha256
+        return original_configure(alternate, context)
+
+    def capture_head(*args, **kwargs):
+        result = original_read_head(*args, **kwargs)
+        if result is not None:
+            http_reads.append("HTTP_HEAD_READ")
+        return result
+
+    if scenario == "replayed_status" and role == "custody":
+        native_status._verify_assertion = capture_verify
+    if scenario == "wrong_server_pin" and role == "verifier":
+        CustodyClientIdentity.require_server = capture_server
+    if scenario == "unlisted_client":
+        if role == "verifier":
+            CustodyClientIdentity.configure = configure_unlisted
+        else:
+            CustodyClientAccess.require_peer = capture_peer
+    if scenario in _TLS_FAULTS and role == "custody":
+        custody_https.read_request_head = capture_head
     original_request = wire._request
     original_unwrap = wire._unwrap_agreed_response
 
@@ -238,6 +309,17 @@ def _worker(role, cfg):
                                          "elapsed_ns": monotonic_ns() - started})
                 returned.append({"kind": kind, "challenge": challenge, "nonce": nonce,
                                  "artifact_sha256": digest(artifact), "fixture_caller": role})
+                if scenario == "replayed_status" and role == "custody" and kind == "status":
+                    if not prior_status:
+                        prior_status.append(artifact)
+                    else:
+                        # Actual new wire receipt verified; deliberately replay
+                        # the earlier native bytes at the observer callback seam.
+                        assert len(prior_status) == 1 and prior_status[0] != artifact
+                        replay_faults.append({"replayed_sha256": digest(prior_status[0]),
+                            "fresh_transport_sha256": digest(artifact),
+                            "challenge": challenge, "nonce": nonce})
+                        return prior_status[0]
                 return artifact
             callbacks[kind] = request
         anchor = dict(cfg["anchor"])
@@ -259,6 +341,11 @@ def _worker(role, cfg):
                 "cert_path": Path(cfg["cert_path"]), "tls_key_path": Path(cfg["tls_key_path"]),
                 "client_access": _access(cfg["access"])}
             with measured.open_bound_custody(raw, pin, repo, directory, config) as listener:
+                if scenario == "wrong_server_pin":
+                    # A real alternate leaf, same trusted CA and key, loaded
+                    # into the already measured synthetic server's TLS context.
+                    # Original staged files and pins are left unchanged.
+                    listener._tls.load_cert_chain(Path(cfg["fault_server_cert"]), config["tls_key_path"])
                 thread = Thread(target=listener.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
                 thread.start()
                 try:
@@ -269,7 +356,8 @@ def _worker(role, cfg):
                     thread.join(timeout=5)
                     assert not thread.is_alive()
             finished(transcripts=transcripts, returned=returned,
-                     attempts=attempts, transport_faults=transport_faults)
+                     attempts=attempts, transport_faults=transport_faults,
+                         identity_faults=identity_faults, replay_faults=replay_faults, http_reads=http_reads)
         else:
             config = common | {"custody_scope": CustodyScope(**scope), "expected_pin": HistoryPin(**cfg["pin"]),
                 "snapshot_path": directory / "input-snapshot", "witness_json_path": directory / "input-witness",
@@ -283,7 +371,8 @@ def _worker(role, cfg):
             except SourceObservationError as exc:
                 assert str(exc) == "head_observation_unavailable"
                 finished(verdict="REFUSE", report=None, transcripts=transcripts, returned=returned,
-                         attempts=attempts, transport_faults=transport_faults)
+                         attempts=attempts, transport_faults=transport_faults,
+                         identity_faults=identity_faults, replay_faults=replay_faults, http_reads=http_reads)
             else:
                 fields = ("bounded_snapshot_checks_ok", "signed_history_and_https_matched_twice",
                           "exact_epoch_histories_matched_twice", "server_leaf_pin_matched_twice",
@@ -297,10 +386,16 @@ def _worker(role, cfg):
                                                             if x["kind"] == "status"]
                 finished(verdict="ACCEPT", report={field: report[field] for field in fields},
                          transcripts=transcripts, returned=returned,
-                         attempts=attempts, transport_faults=transport_faults)
+                         attempts=attempts, transport_faults=transport_faults,
+                         identity_faults=identity_faults, replay_faults=replay_faults, http_reads=http_reads)
     finally:
         wire._unwrap_agreed_response = original_unwrap
         wire._request = original_request
+        native_status._verify_assertion = original_verify
+        CustodyClientIdentity.require_server = original_require_server
+        CustodyClientAccess.require_peer = original_require_peer
+        CustodyClientIdentity.configure = original_configure
+        custody_https.read_request_head = original_read_head
 
 
 @contextmanager
@@ -364,8 +459,9 @@ def _launch(role, config):
 
 @pytest.mark.parametrize("identity_profile", ["process_separated"])
 @pytest.mark.parametrize("scenario", ["active", "second_custody_status_revoked",
-                                      "clock_provider_unavailable", "status_provider_unavailable"])
-def test_four_process_measured_rehearsal(provision, caller_separated, tmp_path,
+                                      "clock_provider_unavailable", "status_provider_unavailable",
+                                      "replayed_status", "wrong_server_pin", "unlisted_client"])
+def test_four_process_measured_rehearsal(provision, caller_separated, tmp_path, identities,
                                          identity_profile, scenario, record_property):
     (raw, pin, repo, materials, originals, args, server, epoch, clock,
      clock_signer, status, status_signer, access, approved, ca) = provision
@@ -380,6 +476,21 @@ def test_four_process_measured_rehearsal(provision, caller_separated, tmp_path,
               "repo": str(repo), "expected_source": source}
     policies = {"clock": _public(clock, "public_key"), "status": _public(status, "public_key")}
     launched, ports, results = {}, {}, {}
+    custody_fault, verifier_fault, fault_public = {}, {}, {}
+    if scenario == "wrong_server_pin":
+        origin = server["cert_path"]
+        alternate = _t2_reissue(origin, origin.parent, tmp_path / "alternate-server.pem", "server")
+        old, new = separation._cert(origin.read_bytes()), separation._cert(alternate.read_bytes())
+        assert old["der_sha256"] != new["der_sha256"] and old["spki_sha256"] == new["spki_sha256"]
+        custody_fault = {"fault_server_cert": str(alternate)}
+        fault_public = {"original_pem": origin.read_text(), "alternate_pem": alternate.read_text(),
+                        "ca_pem": ca}
+    elif scenario == "unlisted_client":
+        unlisted = identities[2]
+        assert digest(ssl.PEM_cert_to_DER_cert(unlisted.cert_path.read_text())) not in access.allowed_client_sha256
+        verifier_fault = {"fault_identity": _identity(unlisted)}
+        fault_public = {"original_pem": approved.cert_path.read_text(),
+                        "alternate_pem": unlisted.cert_path.read_text(), "ca_pem": access.client_ca_pem}
     with ExitStack() as stack:
         for kind, policy, signer in (("clock", clock, clock_signer), ("status", status, status_signer)):
             material = tls[kind]
@@ -417,12 +528,12 @@ def test_four_process_measured_rehearsal(provision, caller_separated, tmp_path,
 
         launched["custody"] = stack.enter_context(_launch("custody", caller_config("custody") |
             {"cert_path": str(server["cert_path"]), "tls_key_path": str(server["tls_key_path"]),
-             "access": asdict(access)}))
+             "access": asdict(access)} | custody_fault))
         ports["custody"] = launched["custody"][1]("ready")["port"]
         assert len(set(ports.values())) == 3
         launched["verifier"] = stack.enter_context(_launch("verifier", caller_config("verifier") |
             {"port": ports["custody"], "ca": ca, "identity": _identity(approved),
-             "max_operation_elapsed_ms": args["max_operation_elapsed_ms"]}))
+             "max_operation_elapsed_ms": args["max_operation_elapsed_ms"]} | verifier_fault))
         launched["verifier"][1]("ready")
         pids = {role: item[0].pid for role, item in launched.items()}
         assert len(set(pids.values())) == 4 and os.getpid() not in pids.values()
@@ -438,9 +549,10 @@ def test_four_process_measured_rehearsal(provision, caller_separated, tmp_path,
                 _write(launched[role][0].stdin, {"kind": "start"})
         results["verifier"] = launched["verifier"][2]()
         _write(launched["custody"][0].stdin, {"kind": "stop"})
-        if unavailable == "clock":
-            assert launched["status"][0].poll() is None
-            _write(launched["status"][0].stdin, {"kind": "stop"})
+        idle = ("clock", "status") if scenario in _TLS_FAULTS else ("status",) if unavailable == "clock" else ()
+        for kind in idle:
+            assert launched[kind][0].poll() is None
+            _write(launched[kind][0].stdin, {"kind": "stop"})
         for role in ("custody", "clock", "status"):
             if role != unavailable:
                 results[role] = launched[role][2]()
@@ -486,7 +598,47 @@ def test_four_process_measured_rehearsal(provision, caller_separated, tmp_path,
                 "provider_results": {kind: results[kind]["results"] for kind in ("clock", "status")},
                 "execution_authority": False, "independent_administration_verified": False,
                 "same_host_same_user_fixture": True, "input_hashes_unchanged": True}
-    if unavailable is None:
+    if scenario in _IDENTITY_FAULTS:
+        evidence.update(format="trustlog-t3d2-synthetic-transcript/v1")
+        assert preflight.SCENARIOS[scenario] == verdict == "REFUSE"
+        if scenario == "replayed_status":
+            assert results["verifier"]["replay_faults"] == []
+            replay = results["custody"]["replay_faults"]
+            assert len(replay) == 2
+            injected, rejection = replay
+            custody_status = [x for x in returned if x["kind"] == "status" and x["fixture_caller"] == "custody"]
+            assert len(custody_status) == 2
+            assert injected == {"replayed_sha256": custody_status[0]["artifact_sha256"],
+                                "fresh_transport_sha256": custody_status[1]["artifact_sha256"],
+                                "challenge": custody_status[1]["challenge"], "nonce": custody_status[1]["nonce"]}
+            assert rejection == {"artifact_sha256": injected["replayed_sha256"],
+                                 "challenge": injected["challenge"], "nonce": injected["nonce"],
+                                 "error": "epoch_status_binding_mismatch"}
+            assert custody_status[0]["challenge"] != injected["challenge"]
+            assert custody_status[0]["nonce"] != injected["nonce"]
+            evidence.update(replay_faults=replay, fault_public={})
+        else:
+            assert results["custody"]["http_reads"] == []
+            assert not transcripts and not returned and not admitted
+            if scenario == "wrong_server_pin":
+                faults = results["verifier"]["identity_faults"]
+                assert results["custody"]["identity_faults"] == []
+                assert len(faults) == 1
+                fault = faults[0]
+                assert fault["check"] == "server_pin" and fault["error"] == "custody_server_pin_mismatch"
+                assert fault["expected_sha256"] == json.loads(raw)["pins"]["server_leaf_sha256"]
+            else:
+                faults = results["custody"]["identity_faults"]
+                assert results["verifier"]["identity_faults"] == []
+                assert len(faults) == 1
+                fault = faults[0]
+                assert fault["check"] == "client_allowlist" and fault["error"] == "custody_client_not_allowed"
+                assert fault["allowed_sha256"] == [json.loads(raw)["pins"]["client_leaf_sha256"]]
+            assert bytes.fromhex(fault["peer_der"]) == ssl.PEM_cert_to_DER_cert(fault_public["alternate_pem"])
+            assert digest(bytes.fromhex(fault["peer_der"])) == fault["peer_sha256"]
+            evidence.update(identity_faults=faults, fault_public=fault_public, custody_http_heads_read=0)
+        record_property("t3d2_synthetic_transcript", preflight.canonical_plan(evidence).decode("ascii"))
+    elif unavailable is None:
         record_property("t3c_synthetic_transcript", preflight.canonical_plan(evidence).decode("ascii"))
     else:
         attempts = results["custody"]["attempts"]

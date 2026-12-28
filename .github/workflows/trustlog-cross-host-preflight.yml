@@ -112,7 +112,7 @@ jobs:
           python - <<'PY'
           from xml.etree import ElementTree
           cases = list(ElementTree.parse("reports/cross-host-preflight-tests.xml").iter("testcase"))
-          expected = {"test_trustlog_four_process_rehearsal": 4, "test_trustlog_measured_integrated_rehearsal": 82, "test_trustlog_measured_public_config": 35, "test_trustlog_measured_role_inputs": 20, "test_trustlog_measured_tls_identity": 23, "test_trustlog_rehearsal_provider_service": 44, "test_trustlog_rehearsal_provider_transport": 29, "test_trustlog_cross_host_local_measurement": 48, "test_trustlog_cross_host_preflight": 55, "test_trustlog_cross_process_rehearsal": 4, "test_verifier_transport_deadline": 16, "test_custody_transport_deadline": 22, "test_custody_mtls_access": 19, "test_bounded_clock_lifecycle": 17, "test_authenticated_revocation_enforcement": 21, "test_signed_epoch_status": 36, "test_epoch_bound_operational_snapshot": 21, "test_independent_pin_adoption": 21, "test_durable_epoch_store": 23, "test_trust_epoch_pins": 29, "test_custody_head_https_service": 21, "test_operational_snapshot_verification": 18, "test_signed_clock_observation": 27, "test_external_clock_evidence": 13, "test_durable_head_history": 24, "test_https_pinned_head_observer": 27, "test_composed_snapshot_verification": 20, "test_observed_ledger_linkage": 25, "test_freshness_bound_snapshot": 26, "test_pinned_ledger_linkage": 26, "test_trustlog_verification_scaling": 13}
+          expected = {"test_trustlog_four_process_rehearsal": 7, "test_trustlog_measured_integrated_rehearsal": 82, "test_trustlog_measured_public_config": 35, "test_trustlog_measured_role_inputs": 20, "test_trustlog_measured_tls_identity": 23, "test_trustlog_rehearsal_provider_service": 44, "test_trustlog_rehearsal_provider_transport": 29, "test_trustlog_cross_host_local_measurement": 48, "test_trustlog_cross_host_preflight": 55, "test_trustlog_cross_process_rehearsal": 4, "test_verifier_transport_deadline": 16, "test_custody_transport_deadline": 22, "test_custody_mtls_access": 19, "test_bounded_clock_lifecycle": 17, "test_authenticated_revocation_enforcement": 21, "test_signed_epoch_status": 36, "test_epoch_bound_operational_snapshot": 21, "test_independent_pin_adoption": 21, "test_durable_epoch_store": 23, "test_trust_epoch_pins": 29, "test_custody_head_https_service": 21, "test_operational_snapshot_verification": 18, "test_signed_clock_observation": 27, "test_external_clock_evidence": 13, "test_durable_head_history": 24, "test_https_pinned_head_observer": 27, "test_composed_snapshot_verification": 20, "test_observed_ledger_linkage": 25, "test_freshness_bound_snapshot": 26, "test_pinned_ledger_linkage": 26, "test_trustlog_verification_scaling": 13}
           assert len(cases) == len({(c.get("classname"), c.get("name")) for c in cases}) == sum(expected.values())
           for name, count in expected.items():
               assert sum(name in c.get("classname", "") for c in cases) == count
@@ -150,32 +150,37 @@ jobs:
           caller_evidence = {}
           process_evidence = {}
           unavailable_evidence = {}
+          identity_evidence = {}
           repo = Path.cwd().resolve()
           expected_source = os.environ["GITHUB_SHA"]
           local._check_source(repo, expected_source)
           for case in cases:
               props = [(p.get("name"), p.get("value")) for p in case.findall("properties/property")
                        if p.get("name") in ("t3a_synthetic_transcript", "t3b_synthetic_transcript", "t3c_synthetic_transcript",
-                                            "t3d1_synthetic_transcript")]
+                                            "t3d1_synthetic_transcript", "t3d2_synthetic_transcript")]
               if not props:
                   continue
               assert len(props) == 1
               unavailable_profile = props[0][0] == "t3d1_synthetic_transcript"
-              process_profile = unavailable_profile or props[0][0] == "t3c_synthetic_transcript"
+              identity_profile = props[0][0] == "t3d2_synthetic_transcript"
+              process_profile = identity_profile or unavailable_profile or props[0][0] == "t3c_synthetic_transcript"
               caller_profile = props[0][0] != "t3a_synthetic_transcript"
-              target = (unavailable_evidence if unavailable_profile else process_evidence if process_profile
+              target = (identity_evidence if identity_profile else unavailable_evidence if unavailable_profile else process_evidence if process_profile
                         else caller_evidence if caller_profile else evidence)
               row = decode(props[0][1].encode("ascii"))
-              assert row["format"] == ("trustlog-t3d1-synthetic-transcript/v1" if unavailable_profile else
+              assert row["format"] == ("trustlog-t3d2-synthetic-transcript/v1" if identity_profile else
+                                       "trustlog-t3d1-synthetic-transcript/v1" if unavailable_profile else
                                        "trustlog-t3c-synthetic-transcript/v1" if process_profile else
                                        "trustlog-t3b-synthetic-transcript/v1" if caller_profile else
                                        "trustlog-t3a-synthetic-transcript/v1")
               scenario = row["scenario"]
-              assert scenario in (("clock_provider_unavailable", "status_provider_unavailable")
+              assert scenario in (("replayed_status", "wrong_server_pin", "unlisted_client") if identity_profile else
+                                  ("clock_provider_unavailable", "status_provider_unavailable")
                                   if unavailable_profile else ("active", "second_custody_status_revoked"))
               assert scenario not in target
               expected = ({"clock": int(scenario == "status_provider_unavailable"), "status": 0}
-                          if unavailable_profile else dict.fromkeys(("clock", "status"), 4 if scenario == "active" else 3))
+                          if unavailable_profile else dict.fromkeys(("clock", "status"),
+                              3 if scenario == "replayed_status" else 0 if identity_profile else 4 if scenario == "active" else 3))
               profile = "process_separated" if process_profile else "caller_separated" if caller_profile else "agreed"
               function = "test_four_process_measured_rehearsal" if process_profile else "test_full_measured_network_path"
               assert case.get("name") == function + "[" + scenario + "-" + profile + "]"
@@ -255,15 +260,18 @@ jobs:
               assert len({x[1] for x in observed}) == len(observed)
               assert len({x[2] for x in observed}) == len(observed)
               assert all(sum(x[0] == kind for x in observed) == count for kind, count in expected.items())
-              assert status_values == ([] if unavailable_profile else ["ACTIVE"] * 4 if scenario == "active"
+              assert status_values == (["ACTIVE"] * expected["status"] if identity_profile else
+                                       [] if unavailable_profile else ["ACTIVE"] * 4 if scenario == "active"
                                        else ["ACTIVE", "ACTIVE", "REVOKED"])
               assert set(observed) == {(x["kind"], x["challenge"], x["nonce"], x["artifact_sha256"]) for x in row["returned"]}
               # Caller labels are fixture observations, not authenticated identities.
               assert {x["fixture_caller"] for x in row["returned"]} == (
-                  ({"custody"} if expected["clock"] else set()) if unavailable_profile else {"custody", "verifier"})
+                  ({"custody"} if expected["clock"] else set()) if unavailable_profile else
+                  set() if identity_profile and scenario != "replayed_status" else {"custody", "verifier"})
               if caller_profile:
                   assert sorted(claimed_peers) == sorted(row["authenticated_peers"])
-                  assert len({x[1] for x in claimed_peers}) == (expected["clock"] if unavailable_profile else 4)
+                  assert len({x[1] for x in claimed_peers}) == (expected["clock"] if unavailable_profile else
+                      0 if identity_profile and scenario != "replayed_status" else 4)
                   assert len(row["authenticated_requests"]) == len(claimed_requests)
                   assert {x["request_sha256"]: (x["caller"], x["client_leaf_sha256"])
                           for x in row["authenticated_requests"]} == claimed_requests
@@ -294,9 +302,53 @@ jobs:
                   assert len({x["nonce"] for x in attempts}) == len(attempts)
                   assert {(x["kind"], x["challenge"], x["nonce"]) for x in attempts[:-1]} == {
                       (x["kind"], x["challenge"], x["nonce"]) for x in row["returned"]}
+              if identity_profile:
+                  import ssl
+                  from cryptography import x509
+                  from cryptography.hazmat.primitives import serialization
+                  assert row["verdict"] == preflight.SCENARIOS[scenario] == "REFUSE"
+                  if scenario == "replayed_status":
+                      injected, rejected = row["replay_faults"]
+                      custody_status = [x for x in row["returned"] if x["kind"] == "status" and x["fixture_caller"] == "custody"]
+                      assert len(custody_status) == 2
+                      assert injected == {"replayed_sha256": custody_status[0]["artifact_sha256"],
+                                          "fresh_transport_sha256": custody_status[1]["artifact_sha256"],
+                                          "challenge": custody_status[1]["challenge"], "nonce": custody_status[1]["nonce"]}
+                      assert rejected == {"artifact_sha256": injected["replayed_sha256"],
+                                         "challenge": injected["challenge"], "nonce": injected["nonce"],
+                                         "error": "epoch_status_binding_mismatch"}
+                      assert custody_status[0]["challenge"] != injected["challenge"]
+                      assert custody_status[0]["nonce"] != injected["nonce"]
+                      assert row["fault_public"] == {}
+                  else:
+                      assert row["custody_http_heads_read"] == 0
+                      assert len(row["identity_faults"]) == 1
+                      fault = row["identity_faults"][0]
+                      certs = row["fault_public"]
+                      old = ssl.PEM_cert_to_DER_cert(certs["original_pem"])
+                      new = ssl.PEM_cert_to_DER_cert(certs["alternate_pem"])
+                      assert old != new and bytes.fromhex(fault["peer_der"]) == new
+                      assert digest(new) == fault["peer_sha256"]
+                      issuer = x509.load_pem_x509_certificate(certs["ca_pem"].encode("ascii"))
+                      for raw_cert in (old, new):
+                          x509.load_der_x509_certificate(raw_cert).verify_directly_issued_by(issuer)
+                      if scenario == "wrong_server_pin":
+                          assert fault["check"] == "server_pin" and fault["error"] == "custody_server_pin_mismatch"
+                          assert digest(old) == fault["expected_sha256"] == plan["pins"]["server_leaf_sha256"]
+                          assert digest(certs["ca_pem"].encode("ascii")) == plan["pins"]["server_ca_sha256"]
+                          def spki(raw_cert):
+                              return x509.load_der_x509_certificate(raw_cert).public_key().public_bytes(
+                                  serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+                          assert spki(old) == spki(new)
+                      else:
+                          assert fault["check"] == "client_allowlist" and fault["error"] == "custody_client_not_allowed"
+                          assert fault["allowed_sha256"] == [digest(old)] == [plan["pins"]["client_leaf_sha256"]]
+                          assert digest(certs["ca_pem"].encode("ascii")) == plan["pins"]["client_ca_sha256"]
+                          assert digest(new) not in fault["allowed_sha256"]
               target[scenario] = row
           assert set(evidence) == set(caller_evidence) == set(process_evidence) == {"active", "second_custody_status_revoked"}
           assert set(unavailable_evidence) == {"clock_provider_unavailable", "status_provider_unavailable"}
+          assert set(identity_evidence) == {"replayed_status", "wrong_server_pin", "unlisted_client"}
           local._check_source(repo, expected_source)
           result = {"format": "trustlog-t3a-synthetic-evidence/v1",
                     "source_commit": expected_source, "scenarios": evidence,
@@ -319,6 +371,11 @@ jobs:
                                     full_fixed_scenario_matrix_verified=False)
           Path("reports/t3d1-synthetic-transcripts.json").write_bytes(preflight.canonical_plan(unavailable_result))
           print("T3D1 provider-unavailable cases rechecked: 2/2, retained receipts: 1/1")
+          identity_result = dict(result, format="trustlog-t3d2-synthetic-evidence/v1",
+                                 scenarios=identity_evidence, receipt_count=6,
+                                 covered_fixed_scenarios=3, full_fixed_scenario_matrix_verified=False)
+          Path("reports/t3d2-synthetic-transcripts.json").write_bytes(preflight.canonical_plan(identity_result))
+          print("T3D2 replay and TLS cases rechecked: 3/3, retained receipts: 6/6")
           PY
       - uses: actions/upload-artifact@v4
         with:
