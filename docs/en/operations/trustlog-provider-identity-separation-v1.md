@@ -286,3 +286,22 @@ during sequential interpreter startup. Existing connection deadlines,
 accept timeout, observation and attempt budgets are unchanged. Require
 all four PIDs to be distinct and alive together at this boundary.
 Expected 807 unchanged. CI pending; HOLD.
+
+
+### T3C RED correction — verifier fixture decryption context
+
+Run 52216147960 (job 161471083132, tested merge
+7965bb69f9e2c3f4f8b295bbcca03a4eb6db5734) reported 805 PASS / 2 FAIL.
+Both new cases reached the verifier worker but reported PinnedLedgerError.
+The existing https_case fixture encrypts the snapshot using a freshly
+generated VERITAS_ENCRYPTION_KEY with provider env. The fresh-interpreter
+environment omitted that key. Restore only that per-case synthetic key
+and env provider to the verifier subprocess; no ambient environment
+copy, no key to custody/clock/status, no key in evidence, no replacement
+snapshot, no decryption bypass. This is a source-supported diagnosis;
+the red diagnostic reports only the exception class, so exact exception
+cause and remediation success still require rerun confirmation.
+No changes to existing validation, deadlines, trial inventory (807),
+or evidence gate. Failed diagnostic ZIP 18018477004, size 51759,
+SHA-256 e7bc04a1b6dcb658b8d95b45a1eda73beb8b659aa5a34f0191f926e5a6dae11d.
+Not passing evidence; post-suite receipt gate skipped. HOLD.

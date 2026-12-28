@@ -252,6 +252,14 @@ def _launch(role, config):
     for key in ("PATH", "SYSTEMROOT", "LANG", "LC_ALL"):
         if key in os.environ:
             env[key] = os.environ[key]
+    if role == "verifier":
+        # The https_case fixture generates a fresh synthetic at-rest key
+        # per case. The child must decrypt the exact original snapshot
+        # using that key, not plaintext, a new key or inherited ambient
+        # production configuration. Only this verifier receives it.
+        assert os.environ.get("VERITAS_ENCRYPTION_KEY_PROVIDER") == "env"
+        env["VERITAS_ENCRYPTION_KEY_PROVIDER"] = "env"
+        env["VERITAS_ENCRYPTION_KEY"] = os.environ["VERITAS_ENCRYPTION_KEY"]
     messages = Queue(maxsize=4)
     child = subprocess.Popen([sys.executable, "-m", _MODULE, role], cwd=_ROOT,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
