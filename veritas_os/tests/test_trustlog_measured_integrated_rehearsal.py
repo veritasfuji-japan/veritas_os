@@ -112,7 +112,19 @@ def _t3a_source_bindings(repo, expected):
 def provision(tmp_path, plan, profile, settings, epoch_case, identities, sample, request):
     args, receipt, _, _, _, _ = profile
     server, ca, _ = settings
-    epoch, genesis, _ = epoch_case()
+    epoch, genesis, advance = epoch_case()
+    callspec = getattr(request.node, "callspec", None)
+    if (callspec is not None and callspec.params.get("identity_profile") == "process_separated"
+            and callspec.params.get("scenario") == "epoch_history_divergence"):
+        # Two genuine root-signed renewals of the same genesis. Pin only
+        # branch A; keep branch B as an untrusted, separate fault fixture.
+        alternate = tmp_path / "t3d3-epoch-alternate.sqlite"
+        alternate.write_bytes(epoch.retained_path.read_bytes())
+        epoch = advance(epoch.source_path, epoch.retained_path, expires_at=201)
+        other = advance(alternate, expires_at=202)
+        assert epoch.anchor.expected_epoch == other.anchor.expected_epoch == 2
+        assert epoch.anchor.expected_sha256 != other.anchor.expected_sha256
+        alternate.chmod(0o400)
     access, approved, _, _ = identities
     clock, signed = sample
     status_signer = Ed25519PrivateKey.generate()
@@ -148,10 +160,13 @@ def provision(tmp_path, plan, profile, settings, epoch_case, identities, sample,
             "status": status.public_key}
     with closing(sqlite3.connect(args["history_path"].as_uri() + "?mode=ro", uri=True)) as db:
         transition = db.execute("SELECT transition FROM history WHERE sequence=?", (head.sequence,)).fetchone()[0]
+    with closing(sqlite3.connect(epoch.source_path.as_uri() + "?mode=ro", uri=True)) as db:
+        current_epoch_record = db.execute("SELECT record FROM epoch_records WHERE epoch=?",
+                                         (anchor.expected_epoch,)).fetchone()[0]
     # Use exact DER certificate bytes, not PEM text, for leaf pins.
     import ssl
     pins = {"receipt_sha256": receipt, "transition_sha256": transition,
-            "genesis_sha256": genesis, "epoch_sha256": genesis,
+            "genesis_sha256": genesis, "epoch_sha256": current_epoch_record,
             "clock_policy_sha256": _policy_bytes(clock),
             "status_policy_sha256": _policy_bytes(status),
             "server_leaf_sha256": ssl.PEM_cert_to_DER_cert(server["cert_path"].read_text()),

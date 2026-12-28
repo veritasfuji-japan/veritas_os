@@ -371,3 +371,34 @@ no production code changes or new runtime authority. 812 expected
 (809 + 3), 49 expected receipts (43 + 6); seven of twelve scenarios
 implemented in this topology if CI passes. Remaining five open.
 Local execution/CI pending. Existing audit constraints unchanged. HOLD.
+
+
+## T3D3 — rollback and divergent signed history (HOLD)
+
+Exact parent #2769 326ed1576f101a7c1c36cceb7920dc82d4498f62. Retain 812 tests. Add two four-process
+fixed cases. First custody observation reads the measured original
+and succeeds. On the second, inject only the alternate database path
+at the native read boundary; existing measured source/staged bytes,
+expected pin and native verifier remain unchanged. Rollback alternate
+is the existing genuine sequence-1 SQLite backup; exact fixed
+sequence-2 head required. Native current_pin_mismatch required.
+Epoch divergence uses two genuine root-signed epoch-2 renewals of
+the same genesis, with differing expiry, independently valid under
+their own exact anchors; only branch A is pinned, branch B substituted
+for retained input at the second custody observation. Native
+trust_epoch_current_pin_mismatch required, not a claim that two
+different histories both satisfy the same exact anchor. Source
+history remains A. Positive fixture validation of alternate histories
+under their own pins occurs before the operation. Both cases must
+REFUSE at second custody observation, with three clock and two status
+receipts, no second verifier observation, all four child exits zero,
+originals and alternate export bytes unchanged. Retain signed history
+record preimages, expected/alternate pins, measured and selected file
+digests, first successful read and exact rejection. Post-suite
+rechecks signed chains using existing validators and correlates
+observations and receipt originals; not an independent DB export
+attestation (raw SQLite alternates not retained). Deliberate test-only
+read-path substitution, not bypass of staging or proof of hostile
+same-user isolation. 814 expected, 59 expected receipts, 9/12 fixed
+cases if CI passes. No production runtime change. Remaining three
+fixed cases open. Local execution/CI pending; HOLD unchanged.

@@ -3,11 +3,12 @@
 Trusted same-user fixture only. No process sandbox, independent administration,
 live UTC, host attestation, production credential or execution authority.
 """
-from contextlib import contextmanager, ExitStack
+from contextlib import closing, contextmanager, ExitStack
 from dataclasses import asdict, replace
 import json
 import os
 import ssl
+import sqlite3
 from pathlib import Path
 from queue import Queue
 import subprocess
@@ -26,6 +27,9 @@ from scripts.validation import trustlog_rehearsal_provider_service_v1 as service
 from scripts.validation import trustlog_rehearsal_provider_transport_v1 as wire
 from veritas_os.audit import signed_epoch_status as native_status
 from veritas_os.audit import custody_head_https_service as custody_https
+from veritas_os.audit import durable_head_history as native_history
+from veritas_os.audit import durable_epoch_store as epoch_store
+from veritas_os.audit.trust_epoch_pins import TrustEpochError
 from veritas_os.audit.authenticated_epoch_observation import EpochStatusSource
 from veritas_os.audit.custody_tls_access import CustodyClientAccess, CustodyClientIdentity
 from veritas_os.audit.durable_head_history import CustodyScope, HistoryPin
@@ -48,6 +52,7 @@ _LIMIT = 131072
 _UNAVAILABLE = {"clock_provider_unavailable": "clock", "status_provider_unavailable": "status"}
 _TLS_FAULTS = {"wrong_server_pin", "unlisted_client"}
 _IDENTITY_FAULTS = _TLS_FAULTS | {"replayed_status"}
+_HISTORY_FAULTS = {"custody_history_rollback", "epoch_history_divergence"}
 
 
 def _expected_counts(scenario):
@@ -59,6 +64,8 @@ def _expected_counts(scenario):
         return {"clock": 0, "status": 0}
     if scenario == "replayed_status":
         return {"clock": 3, "status": 3}
+    if scenario in _HISTORY_FAULTS:
+        return {"clock": 3, "status": 2}
     assert scenario in ("active", "second_custody_status_revoked")
     return dict.fromkeys(("clock", "status"), 4 if scenario == "active" else 3)
 
@@ -195,6 +202,9 @@ def _worker(role, cfg):
     attempts, transport_faults = [], []
     identity_faults, replay_faults, http_reads = [], [], []
     prior_status = []
+    history_events = []
+    original_read_history = custody_https.read_pinned_head
+    original_epoch = custody_https.observe_authenticated_epoch
     original_verify = native_status._verify_assertion
     original_require_server = CustodyClientIdentity.require_server
     original_require_peer = CustodyClientAccess.require_peer
@@ -245,6 +255,47 @@ def _worker(role, cfg):
             http_reads.append("HTTP_HEAD_READ")
         return result
 
+    def capture_history(path, **kwargs):
+        # First observation is genuine measured input. Only the second
+        # read uses the separate, genuine older SQLite export.
+        call = len(history_events) + 1
+        assert call in (1, 2)
+        selected = path if call == 1 else Path(cfg["fault_history_path"])
+        event = {"call": call, "check": "custody_history",
+                 "measured_sha256": digest(path.read_bytes()),
+                 "selected_sha256": digest(selected.read_bytes()),
+                 "expected_pin": asdict(kwargs["expected_head"])}
+        try:
+            receipt = original_read_history(selected, **kwargs)
+        except native_history.CustodyHistoryError as exc:
+            history_events.append(event | {"result": "REFUSE", "error": str(exc)})
+            raise
+        history_events.append(event | {"result": "ACCEPT", "receipt_sha256": digest(receipt)})
+        return receipt
+
+    def capture_epoch(context, source):
+        call = len(history_events) + 1
+        assert call in (1, 2)
+        selected = context.retained_path if call == 1 else Path(cfg["fault_history_path"])
+        event = {"call": call, "check": "epoch_history",
+                 "source_sha256": digest(context.source_path.read_bytes()),
+                 "measured_sha256": digest(context.retained_path.read_bytes()),
+                 "selected_sha256": digest(selected.read_bytes()),
+                 "expected_epoch": context.anchor.expected_epoch,
+                 "expected_sha256": context.anchor.expected_sha256}
+        try:
+            records, assertion = original_epoch(replace(context, retained_path=selected), source)
+        except TrustEpochError as exc:
+            history_events.append(event | {"result": "REFUSE", "error": str(exc)})
+            raise
+        history_events.append(event | {"result": "ACCEPT", "records_sha256": [digest(x) for x in records],
+                                      "status_artifact_sha256": assertion.assertion_sha256})
+        return records, assertion
+
+    if scenario == "custody_history_rollback" and role == "custody":
+        custody_https.read_pinned_head = capture_history
+    if scenario == "epoch_history_divergence" and role == "custody":
+        custody_https.observe_authenticated_epoch = capture_epoch
     if scenario == "replayed_status" and role == "custody":
         native_status._verify_assertion = capture_verify
     if scenario == "wrong_server_pin" and role == "verifier":
@@ -357,7 +408,8 @@ def _worker(role, cfg):
                     assert not thread.is_alive()
             finished(transcripts=transcripts, returned=returned,
                      attempts=attempts, transport_faults=transport_faults,
-                         identity_faults=identity_faults, replay_faults=replay_faults, http_reads=http_reads)
+                         identity_faults=identity_faults, replay_faults=replay_faults, http_reads=http_reads,
+                         history_events=history_events)
         else:
             config = common | {"custody_scope": CustodyScope(**scope), "expected_pin": HistoryPin(**cfg["pin"]),
                 "snapshot_path": directory / "input-snapshot", "witness_json_path": directory / "input-witness",
@@ -372,7 +424,8 @@ def _worker(role, cfg):
                 assert str(exc) == "head_observation_unavailable"
                 finished(verdict="REFUSE", report=None, transcripts=transcripts, returned=returned,
                          attempts=attempts, transport_faults=transport_faults,
-                         identity_faults=identity_faults, replay_faults=replay_faults, http_reads=http_reads)
+                         identity_faults=identity_faults, replay_faults=replay_faults, http_reads=http_reads,
+                         history_events=history_events)
             else:
                 fields = ("bounded_snapshot_checks_ok", "signed_history_and_https_matched_twice",
                           "exact_epoch_histories_matched_twice", "server_leaf_pin_matched_twice",
@@ -387,7 +440,8 @@ def _worker(role, cfg):
                 finished(verdict="ACCEPT", report={field: report[field] for field in fields},
                          transcripts=transcripts, returned=returned,
                          attempts=attempts, transport_faults=transport_faults,
-                         identity_faults=identity_faults, replay_faults=replay_faults, http_reads=http_reads)
+                         identity_faults=identity_faults, replay_faults=replay_faults, http_reads=http_reads,
+                         history_events=history_events)
     finally:
         wire._unwrap_agreed_response = original_unwrap
         wire._request = original_request
@@ -396,6 +450,8 @@ def _worker(role, cfg):
         CustodyClientAccess.require_peer = original_require_peer
         CustodyClientIdentity.configure = original_configure
         custody_https.read_request_head = original_read_head
+        custody_https.read_pinned_head = original_read_history
+        custody_https.observe_authenticated_epoch = original_epoch
 
 
 @contextmanager
@@ -460,8 +516,9 @@ def _launch(role, config):
 @pytest.mark.parametrize("identity_profile", ["process_separated"])
 @pytest.mark.parametrize("scenario", ["active", "second_custody_status_revoked",
                                       "clock_provider_unavailable", "status_provider_unavailable",
-                                      "replayed_status", "wrong_server_pin", "unlisted_client"])
-def test_four_process_measured_rehearsal(provision, caller_separated, tmp_path, identities,
+                                      "replayed_status", "wrong_server_pin", "unlisted_client",
+                                      "custody_history_rollback", "epoch_history_divergence"])
+def test_four_process_measured_rehearsal(provision, caller_separated, tmp_path, identities, profile,
                                          identity_profile, scenario, record_property):
     (raw, pin, repo, materials, originals, args, server, epoch, clock,
      clock_signer, status, status_signer, access, approved, ca) = provision
@@ -491,6 +548,46 @@ def test_four_process_measured_rehearsal(provision, caller_separated, tmp_path, 
         verifier_fault = {"fault_identity": _identity(unlisted)}
         fault_public = {"original_pem": approved.cert_path.read_text(),
                         "alternate_pem": unlisted.cert_path.read_text(), "ca_pem": access.client_ca_pem}
+    elif scenario == "custody_history_rollback":
+        alternate = tmp_path / "t3d3-older-history.sqlite"
+        alternate.write_bytes(profile[3])
+        alternate.chmod(0o400)
+        def history_rows(path):
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+                pin_value, _, _ = native_history._history(db, args["custody_scope"])
+                rows = [{"receipt": receipt.decode("ascii"), "transition": transition.decode("ascii")}
+                        for receipt, transition in db.execute(
+                            "SELECT receipt, transition FROM history ORDER BY sequence")]
+            return asdict(pin_value), rows
+        current_pin, current_rows = history_rows(materials["custody"] / "input-custody_history")
+        old_pin, old_rows = history_rows(alternate)
+        assert current_pin == asdict(args["expected_pin"])
+        assert old_pin["sequence"] == 1 and current_pin["sequence"] == 2
+        assert old_rows == current_rows[:1]
+        fault_public = {"current_pin": current_pin, "alternate_pin": old_pin,
+                        "current_rows": current_rows, "alternate_rows": old_rows,
+                        "custody_public_key": args["custody_scope"].public_key.hex(),
+                        "alternate_sha256": digest(alternate.read_bytes())}
+        custody_fault = {"fault_history_path": str(alternate)}
+    elif scenario == "epoch_history_divergence":
+        alternate = tmp_path / "t3d3-epoch-alternate.sqlite"
+        def epoch_rows(path):
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+                return tuple(x[0] for x in db.execute("SELECT record FROM epoch_records ORDER BY epoch"))
+        current_records = epoch_rows(epoch.source_path)
+        other_records = epoch_rows(alternate)
+        assert len(current_records) == len(other_records) == 2
+        assert current_records[0] == other_records[0] and current_records[1] != other_records[1]
+        other_anchor = replace(epoch.anchor, expected_sha256=digest(other_records[-1]))
+        for path, anchor, records in ((epoch.source_path, epoch.anchor, current_records),
+                                      (alternate, other_anchor, other_records)):
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+                assert epoch_store._records(db, anchor) == records
+        fault_public = {"current_records": [x.decode("ascii") for x in current_records],
+                        "alternate_records": [x.decode("ascii") for x in other_records],
+                        "root_public_key": epoch.anchor.root_public_key.hex(),
+                        "alternate_sha256": digest(alternate.read_bytes())}
+        custody_fault = {"fault_history_path": str(alternate)}
     with ExitStack() as stack:
         for kind, policy, signer in (("clock", clock, clock_signer), ("status", status, status_signer)):
             material = tls[kind]
@@ -598,7 +695,41 @@ def test_four_process_measured_rehearsal(provision, caller_separated, tmp_path, 
                 "provider_results": {kind: results[kind]["results"] for kind in ("clock", "status")},
                 "execution_authority": False, "independent_administration_verified": False,
                 "same_host_same_user_fixture": True, "input_hashes_unchanged": True}
-    if scenario in _IDENTITY_FAULTS:
+    if scenario in _HISTORY_FAULTS:
+        assert preflight.SCENARIOS[scenario] == verdict == "REFUSE"
+        assert results["verifier"]["history_events"] == []
+        events = results["custody"]["history_events"]
+        assert len(events) == 2
+        first, second = events
+        assert (first["call"], first["result"], second["call"], second["result"]) == (1, "ACCEPT", 2, "REFUSE")
+        plan_obj = json.loads(raw)
+        input_name = "custody_history" if scenario == "custody_history_rollback" else "custody_epoch_retained"
+        assert first["measured_sha256"] == second["measured_sha256"] == plan_obj["input_sha256"][input_name]
+        assert first["selected_sha256"] == first["measured_sha256"]
+        assert second["selected_sha256"] == fault_public["alternate_sha256"] != first["selected_sha256"]
+        assert digest(Path(custody_fault["fault_history_path"]).read_bytes()) == fault_public["alternate_sha256"]
+        if scenario == "custody_history_rollback":
+            assert first["check"] == second["check"] == "custody_history"
+            assert first["expected_pin"] == second["expected_pin"] == fault_public["current_pin"]
+            assert first["receipt_sha256"] == plan_obj["pins"]["receipt_sha256"]
+            assert second["error"] == "current_pin_mismatch"
+        else:
+            assert first["check"] == second["check"] == "epoch_history"
+            assert first["source_sha256"] == second["source_sha256"] == plan_obj["input_sha256"]["custody_epoch_source"]
+            assert first["expected_epoch"] == second["expected_epoch"] == plan_obj["epoch"] == 2
+            assert first["expected_sha256"] == second["expected_sha256"] == plan_obj["pins"]["epoch_sha256"]
+            assert first["records_sha256"] == [plan_obj["pins"]["genesis_sha256"], plan_obj["pins"]["epoch_sha256"]]
+            assert first["status_artifact_sha256"] == next(x["artifact_sha256"] for x in returned
+                if x["kind"] == "status" and x["fixture_caller"] == "custody")
+            assert second["error"] == "trust_epoch_current_pin_mismatch"
+        assert [(x["kind"], x["fixture_caller"]) for x in results["custody"]["returned"]] == [
+            ("clock", "custody"), ("status", "custody"), ("clock", "custody")]
+        assert [(x["kind"], x["fixture_caller"]) for x in results["verifier"]["returned"]] == [
+            ("clock", "verifier"), ("status", "verifier")]
+        evidence.update(format="trustlog-t3d3-synthetic-transcript/v1",
+                        history_events=events, fault_public=fault_public)
+        record_property("t3d3_synthetic_transcript", preflight.canonical_plan(evidence).decode("ascii"))
+    elif scenario in _IDENTITY_FAULTS:
         evidence.update(format="trustlog-t3d2-synthetic-transcript/v1")
         assert preflight.SCENARIOS[scenario] == verdict == "REFUSE"
         if scenario == "replayed_status":
