@@ -123,7 +123,7 @@ def provision(tmp_path, plan, profile, settings, epoch_case, identities, sample,
     # repositories for historical/ordinary regression contexts.
     expected_source = os.environ.get("VERITAS_TRUSTLOG_REHEARSAL_SOURCE_COMMIT")
     callspec = getattr(request.node, "callspec", None)
-    agreed = callspec is not None and callspec.params.get("identity_profile") in ("agreed", "caller_separated")
+    agreed = callspec is not None and callspec.params.get("identity_profile") in ("agreed", "caller_separated", "process_separated")
     if agreed and expected_source is not None:
         repo = Path(__file__).resolve().parents[2]
         assert preflight._COMMIT.fullmatch(expected_source)

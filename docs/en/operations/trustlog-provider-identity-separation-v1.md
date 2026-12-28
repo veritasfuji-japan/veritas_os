@@ -242,3 +242,35 @@ the signed receipt transcript and the returned artifact at the
 post-suite gate. This is a test-observed correlation, not external TLS
 attestation. 805 expected cases (785 retained + 20), superseding 801.
 No runtime code changes in this follow-up. HOLD.
+
+
+## T3C — four fresh interpreter rehearsal (HOLD)
+
+Exact parent #2766 e1148dbfd4dbfcbea39640412c42ae7ba2524bd0. Add two synthetic cases, active and
+second_custody_status_revoked, with four fresh Python subprocesses
+(clock, status, custody, verifier). Parent generates the synthetic
+fixtures and supplies role-specific configuration via inherited pipes.
+Only the designated provider receives its own signing seed. Each caller
+receives only its own provider client-key paths and its custody-role TLS
+material. Private keys remain accessible to the same OS user; this
+does NOT establish isolation from a malicious process, independent
+provisioning, independent administration, or remote host identity.
+No signing/observation requests relayed through the parent. The worker
+uses the existing v3 direct loopback TLS transport and measured custody
+and verifier paths; no product runtime modifications. Existing budgets,
+deadlines, frame bounds and trust contracts unchanged.
+
+Bounded readiness/finish waits, role/PID checks, graceful custody stop,
+finite provider loops, explicit zero exit codes, terminate/kill fallback
+on failed fixture, and unchanged role input bytes. The retained 14 new
+receipts are correlated by exact request hash with provider admission
+observations and returned artifacts. Dedicated CI pins real checkout
+and rechecks the 14 previously scoped modules plus this worker file
+in each process before and after operation. This is file/checkout
+agreement, not in-memory attestation. Preserve T3A/T3B artifacts and
+post-suite gates; new T3C JSON includes process observations and public
+synthetic transcripts, no signing seeds or TLS private keys. 807 expected
+cases (805 retained + 2). Only these two scenarios are exercised in this
+topology; remaining fixed scenarios, separate hosts and independent
+operators are open. Local execution/CI pending. CAGE and dependency audit
+remain mandatory; HOLD.
