@@ -56,7 +56,7 @@ jobs:
           assert certifi.__version__ == "2026.10.19"
           assert pip.__version__ == "26.2.2"
           assert pip_certifi.__version__ == "2026.10.19"
-          assert pillow_version == "13.0.0"
+          assert pillow_version == "13.1.0"
           for bundle in (certifi.where(), pip_certifi.where()):
               context = ssl.create_default_context(cafile=bundle)
               assert context.cert_store_stats()["x509_ca"] > 0

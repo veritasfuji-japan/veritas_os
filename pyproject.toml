@@ -62,11 +62,11 @@ ml = [
   # SEC-03/04: paired transport candidate; full-profile audit remains blocking.
   "httpx2==2.18.1",
   "httpcore2==2.18.1",
-  "pillow==13.0.0",
+  "pillow==13.1.0",
 ]
 reports = [
   "matplotlib==3.9.2",
-  "pillow==13.0.0",
+  "pillow==13.1.0",
   "pandas==2.2.3",
   "pdfplumber==0.11.9",
   "pdfminer.six==20251230",
