@@ -128,3 +128,25 @@ def test_idna_transport_candidate_pins_are_aligned() -> None:
         pins = (ROOT / "veritas_os" / name).read_text(encoding="utf-8").splitlines()
         assert [line for line in pins if line.startswith("idna==")] == ["idna==3.22"]
     assert "idna==3.15" not in PYPROJECT.read_text(encoding="utf-8")
+
+def test_pillow_fixed_release_pins_are_aligned() -> None:
+    """SEC-02: keep the fixed pin consistent without adding Pillow to core."""
+    import tomllib
+
+    project = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["project"]
+    expected = "pillow==13.1.0"
+    for extra in ("ml", "reports"):
+        assert [
+            pin for pin in project["optional-dependencies"][extra]
+            if pin.lower().startswith("pillow==")
+        ] == [expected]
+    assert not any(pin.lower().startswith("pillow") for pin in project["dependencies"])
+    for name in ("requirements.txt", "requirements-ci.txt", "requirements-cpu.txt"):
+        rows = (ROOT / "veritas_os" / name).read_text(encoding="utf-8").splitlines()
+        assert [row for row in rows if row.lower().startswith("pillow==")] == [expected]
+    core = (ROOT / "veritas_os" / "requirements-core.txt").read_text(encoding="utf-8")
+    assert not any(row.lower().startswith("pillow") for row in core.splitlines())
+    docker = (ROOT / ".github" / "workflows" / "docker-security-pr.yml").read_text(
+        encoding="utf-8"
+    )
+    assert 'assert pillow_version == "13.1.0"' in docker
